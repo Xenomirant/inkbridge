@@ -12,7 +12,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
 
 /// Where adb usually is, after `PATH`.
 fn adb_candidates() -> Vec<PathBuf> {
@@ -61,44 +60,41 @@ fn ready_devices(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// Keeps `adb reverse` set up for every tablet plugged in with USB
-/// debugging, on a background thread, for as long as the host runs.
-pub fn keep_reversed(adb: PathBuf, port: u16) {
+/// One pass: sets up `adb reverse` for tablets with USB debugging that
+/// `known` doesn't list yet, and returns the tablets now set up (a tablet
+/// unplugged and plugged in again needs it again). Blocks on adb.
+pub(crate) fn reverse_new(
+    adb: &std::path::Path,
+    port: u16,
+    known: &HashSet<String>,
+) -> HashSet<String> {
     let spec = format!("tcp:{port}");
-    let run = move || {
-        let mut reversed: HashSet<String> = HashSet::new();
-        loop {
-            let listing = Command::new(&adb).arg("devices").output();
-            let devices = listing.map_or_else(
-                |_| Vec::new(),
-                |o| ready_devices(&String::from_utf8_lossy(&o.stdout)),
-            );
-            // A tablet unplugged and plugged in again needs it again.
-            reversed.retain(|s| devices.contains(s));
-            for serial in devices {
-                if reversed.contains(&serial) {
-                    continue;
-                }
-                let done = Command::new(&adb)
-                    .args(["-s", &serial, "reverse", &spec, &spec])
-                    .output()
-                    .is_ok_and(|o| o.status.success());
-                if done {
-                    tracing::info!(%serial, "tablet on USB through adb: it connects over the cable");
-                    reversed.insert(serial);
-                } else {
-                    tracing::debug!(%serial, "adb reverse failed (USB debugging not allowed yet?)");
-                }
-            }
-            std::thread::sleep(Duration::from_secs(2));
+    let listing = Command::new(adb).arg("devices").output();
+    let devices = listing.map_or_else(
+        |_| Vec::new(),
+        |o| ready_devices(&String::from_utf8_lossy(&o.stdout)),
+    );
+    let mut reversed: HashSet<String> = known
+        .iter()
+        .filter(|s| devices.contains(s))
+        .cloned()
+        .collect();
+    for serial in devices {
+        if reversed.contains(&serial) {
+            continue;
         }
-    };
-    if let Err(e) = std::thread::Builder::new()
-        .name("inkbridge-adb".into())
-        .spawn(run)
-    {
-        tracing::warn!("--adb: could not start: {e}");
+        let done = Command::new(adb)
+            .args(["-s", &serial, "reverse", &spec, &spec])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if done {
+            tracing::info!(%serial, "tablet on USB through adb: it connects over the cable");
+            reversed.insert(serial);
+        } else {
+            tracing::debug!(%serial, "adb reverse failed (USB debugging not allowed yet?)");
+        }
     }
+    reversed
 }
 
 #[cfg(test)]

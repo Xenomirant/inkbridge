@@ -1,4 +1,5 @@
-//! iPads on a USB cable, through `usbmuxd`.
+//! The `usbmuxd` protocol (iPads on a USB cable); the link that uses it is
+//! [`crate::links::UsbmuxLink`].
 //!
 //! `usbmuxd` is the system service that carries connections to iPhones and
 //! iPads over USB: built into macOS, part of Apple's free "Apple Devices"
@@ -15,11 +16,9 @@
 //! lists the devices; `Connect` with a device id and a port (in network
 //! byte order) turns the socket into a raw stream to that port.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use plist::{Dictionary, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -202,55 +201,10 @@ async fn connect(address: &MuxAddress, device: u64, port: u16) -> Result<Stream,
 
 /// The connections a session needs: control, video, pen.
 const CHANNELS: usize = 3;
-/// How often attached devices are looked at.
-const POLL: Duration = Duration::from_secs(1);
-
-/// Dials every iPad on USB whose Inkbridge app is waiting, for as long as
-/// the host runs, and relays each connection to the host's TLS listener at
-/// `local`. `port` is the app's port on the device ([`IPAD_PORT`]). Quiet
-/// where usbmuxd doesn't exist.
-pub fn keep_dialing(address: MuxAddress, port: u16, local: SocketAddr) {
-    tokio::spawn(async move {
-        // Live relays per device: a device is dialled again once its
-        // session's connections are all closed.
-        let mut live: HashMap<u64, Arc<AtomicUsize>> = HashMap::new();
-        let mut said_unavailable = false;
-        loop {
-            tokio::time::sleep(POLL).await;
-            let devices = match list_devices(&address).await {
-                Ok(d) => d,
-                Err(e) => {
-                    if !said_unavailable {
-                        tracing::debug!("iPads over USB: {e}");
-                        said_unavailable = true;
-                    }
-                    continue;
-                }
-            };
-            live.retain(|id, n| {
-                devices.iter().any(|d| d.id == *id) && n.load(Ordering::Acquire) > 0
-            });
-            for device in devices {
-                if live.contains_key(&device.id) {
-                    continue;
-                }
-                match dial(&address, &device, port, local).await {
-                    Ok(relays) => {
-                        tracing::info!(serial = %device.serial, "iPad on USB: connecting over the cable");
-                        live.insert(device.id, relays);
-                    }
-                    // The app isn't waiting for a USB session.
-                    Err(MuxError::Refused) => {}
-                    Err(e) => tracing::debug!(serial = %device.serial, "iPad on USB: {e}"),
-                }
-            }
-        }
-    });
-}
 
 /// Opens a session's connections to the device and relays them; returns
 /// the count of relays still running.
-async fn dial(
+pub(crate) async fn dial(
     address: &MuxAddress,
     device: &Device,
     port: u16,

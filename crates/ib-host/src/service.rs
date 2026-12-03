@@ -126,6 +126,10 @@ impl Service {
         };
         let host = Host::new(identity, config, store, pen_tx.clone())?;
         tracing::info!(addr = %host.local_addr()?, ?region, config = %dir.display(), "host listening");
+        // Cable links: tethering and iPads (usbmuxd) need no setup.
+        for link in crate::links::defaults() {
+            host.add_link(link);
+        }
         if options.adb {
             let adb = crate::adb::find_adb().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -134,15 +138,10 @@ impl Service {
                 )
             })?;
             tracing::info!(adb = %adb.display(), "tablets on a USB cable with USB debugging connect through adb");
-            crate::adb::keep_reversed(adb, host.local_addr()?.port());
-        }
-        // iPads on a USB cable: no setup where usbmuxd runs (built into macOS).
-        if let Some(tcp) = host.tcp_addr() {
-            crate::usbmux::keep_dialing(
-                crate::usbmux::MuxAddress::system(),
-                crate::usbmux::IPAD_PORT,
-                SocketAddr::from(([127, 0, 0, 1], tcp.port())),
-            );
+            host.add_link(Arc::new(crate::links::AdbLink::new(
+                adb,
+                host.local_addr()?.port(),
+            )));
         }
         let task = tokio::spawn(host.clone().run(|name| {
             tracing::info!(device = name, "paired; pairing is closed");

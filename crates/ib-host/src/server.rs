@@ -159,7 +159,8 @@ pub struct Host {
     session: Mutex<()>,
     /// Bounds of the display being shown; the tablet can change it.
     display: std::sync::Mutex<Region>,
-    usb_tip_shown: std::sync::atomic::AtomicBool,
+    /// What brings tablets on a cable here (tethering, usbmuxd, adb).
+    links: std::sync::Mutex<Vec<Arc<dyn crate::links::CableLink>>>,
     /// Tablets reached by dialling over USB, handed to the accept loop,
     /// which runs their session (or moves the running one onto the cable).
     dialed_tx: tokio::sync::mpsc::Sender<Connection>,
@@ -200,7 +201,7 @@ impl Host {
             pairing: Mutex::new(None),
             session: Mutex::new(()),
             display,
-            usb_tip_shown: std::sync::atomic::AtomicBool::new(false),
+            links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
             pen,
@@ -294,7 +295,7 @@ impl Host {
     /// Serves tablets until the endpoint closes: tablets connecting over
     /// Wi-Fi, and tablets on USB tethering, which this host dials.
     pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync) {
-        tokio::join!(self.accept_loop(&on_paired), self.usb_loop());
+        tokio::join!(self.accept_loop(&on_paired), self.links_loop());
     }
 
     async fn accept_loop(&self, on_paired: &(impl Fn(&str) + Send + Sync)) {
@@ -370,78 +371,69 @@ impl Host {
         }
     }
 
-    /// Dials tablets on USB tethering links (the tablet is our gateway
-    /// there; outgoing connections need no firewall rule). Paired tablets
-    /// only; the session itself is the same as over Wi-Fi. With no session,
-    /// any paired tablet every second; during a Wi-Fi session, the same
-    /// tablet every [`USB_UPGRADE_EVERY`], so plugging in the cable moves
-    /// the session onto it.
-    async fn usb_loop(&self) {
+    /// Adds a way to reach tablets on a cable (see [`crate::links`]).
+    pub fn add_link(&self, link: Arc<dyn crate::links::CableLink>) {
+        tracing::debug!(link = link.name(), "cable link");
+        self.links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(link);
+    }
+
+    /// Every second, asks each cable link to reach the tablets wanted
+    /// there: any paired tablet while no session runs, or the current
+    /// tablet every [`USB_UPGRADE_EVERY`] while its session runs over the
+    /// network, so plugging in the cable moves the session.
+    async fn links_loop(&self) {
         let mut last_upgrade_try: Option<std::time::Instant> = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let idle = self.session.try_lock().is_ok();
-            let paired: Vec<_> = if idle {
-                self.store
-                    .lock()
-                    .await
-                    .devices()
-                    .iter()
-                    .map(|d| d.fingerprint)
-                    .collect()
-            } else {
-                let on_usb = self.status.borrow().tablet.as_ref().map(|t| t.usb);
-                let current = self
-                    .link
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(Connection::peer_fingerprint);
-                match (on_usb, current) {
-                    (Some(false), Some(fp))
-                        if last_upgrade_try.is_none_or(|t| t.elapsed() >= USB_UPGRADE_EVERY) =>
-                    {
-                        vec![fp]
-                    }
-                    _ => continue,
-                }
-            };
-            if paired.is_empty() {
+            let links: Vec<_> = self
+                .links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if links.is_empty() {
                 continue;
             }
-            let links = crate::usb::tether_links();
-            if !idle && !links.is_empty() {
-                last_upgrade_try = Some(std::time::Instant::now());
-            }
+            let want = self.cable_want(&mut last_upgrade_try).await;
             for link in links {
-                if !self
-                    .usb_tip_shown
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    tracing::info!(
-                        tablet = %link.tablet,
-                        "USB tethering link found. Tip: run `inkbridge-host --fix-usb-routing` once so this PC's \
-                         internet traffic doesn't go through the tablet."
-                    );
-                }
-                let addr = SocketAddr::new(IpAddr::V4(link.tablet), ib_protocol::DEFAULT_PORT);
-                let dial = self.endpoint.dial(addr, paired.clone());
-                match tokio::time::timeout(std::time::Duration::from_millis(1500), dial).await {
-                    Ok(Ok(conn)) => {
-                        tracing::info!(%addr, "tablet reached over USB");
-                        if self.dialed_tx.send(conn).await.is_err() {
-                            return; // the host is shutting down
-                        }
-                        // Let the accept loop start that session before
-                        // looking again, so the tablet isn't dialled twice.
-                        tokio::time::sleep(USB_UPGRADE_EVERY).await;
-                        break;
-                    }
-                    // The tablet isn't listening (app closed) or refused us.
-                    Ok(Err(e)) => tracing::debug!(%addr, "USB dial failed: {e}"),
-                    Err(_) => tracing::debug!(%addr, "USB dial timed out"),
-                }
+                link.reach(&want, self).await;
             }
+        }
+    }
+
+    async fn cable_want(
+        &self,
+        last_upgrade_try: &mut Option<std::time::Instant>,
+    ) -> crate::links::Want {
+        use crate::links::Want;
+        if self.session.try_lock().is_ok() {
+            let paired = self
+                .store
+                .lock()
+                .await
+                .devices()
+                .iter()
+                .map(|d| d.fingerprint)
+                .collect();
+            return Want::Any(paired);
+        }
+        let on_usb = self.status.borrow().tablet.as_ref().map(|t| t.usb);
+        let current = self
+            .link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Connection::peer_fingerprint);
+        match (on_usb, current) {
+            (Some(false), Some(fp))
+                if last_upgrade_try.is_none_or(|t| t.elapsed() >= USB_UPGRADE_EVERY) =>
+            {
+                *last_upgrade_try = Some(std::time::Instant::now());
+                Want::Upgrade(fp)
+            }
+            _ => Want::Nothing,
         }
     }
 
@@ -1004,6 +996,33 @@ impl Host {
     }
 }
 
+impl crate::links::LinkHost for Host {
+    fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.endpoint.tcp_addr()
+    }
+
+    fn dial<'a>(
+        &'a self,
+        addr: SocketAddr,
+        tablets: Vec<ib_transport::Fingerprint>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let dial = self.endpoint.dial(addr, tablets);
+            let conn = tokio::time::timeout(std::time::Duration::from_millis(1500), dial)
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out"))??;
+            if self.dialed_tx.send(conn).await.is_err() {
+                return Ok(false); // the host is shutting down
+            }
+            // Let the accept loop start that session before looking again,
+            // so the tablet isn't dialled twice.
+            tokio::time::sleep(USB_UPGRADE_EVERY).await;
+            Ok(true)
+        })
+    }
+}
+
 /// Addresses to put in the QR code: every non-loopback IPv4 address, with
 /// likely USB-tethering links first (Android's tether ranges), so a tablet
 /// on a cable connects over it.
@@ -1106,7 +1125,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ipad_on_usb_pairs_through_usbmuxd() {
-        let (_host, identity, addr, offer) = running_host().await;
+        let (host, identity, addr, offer) = running_host().await;
         let dir = std::env::temp_dir().join(format!("ib-ipad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mux = crate::usbmux::tests::fake_usbmuxd(&dir.join("mux.sock"));
@@ -1117,7 +1136,8 @@ mod tests {
         )
         .unwrap();
         let port = tablet.local_addr().unwrap().port();
-        crate::usbmux::keep_dialing(mux, port, SocketAddr::from(([127, 0, 0, 1], addr.port())));
+        let _ = addr;
+        host.add_link(Arc::new(crate::links::UsbmuxLink::new(mux, port)));
         let conn = tokio::time::timeout(std::time::Duration::from_secs(10), tablet.accept())
             .await
             .expect("the host dialled")
@@ -1155,6 +1175,40 @@ mod tests {
         let offer = host.open_pairing().await.unwrap();
         tokio::spawn(host.clone().run(|_| {}));
         (host, identity, addr, offer)
+    }
+
+    /// The cable links are asked for any paired tablet while no session
+    /// runs, and for the current tablet while its session is on Wi-Fi.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cable_links_are_asked_for_the_tablets_the_host_wants() {
+        use crate::links::{CableLink, LinkFuture, LinkHost, Want};
+        #[derive(Debug, Default)]
+        struct Recorder(std::sync::Mutex<Vec<Want>>);
+        impl CableLink for Recorder {
+            fn name(&self) -> &'static str {
+                "recorder"
+            }
+            fn reach<'a>(&'a self, want: &'a Want, _host: &'a dyn LinkHost) -> LinkFuture<'a> {
+                self.0.lock().unwrap().push(want.clone());
+                Box::pin(async {})
+            }
+        }
+        let (host, identity, addr, offer) = running_host().await;
+        let recorder = Arc::new(Recorder::default());
+        host.add_link(recorder.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert_eq!(recorder.0.lock().unwrap().last(), Some(&Want::Any(vec![])));
+
+        let tablet = Identity::generate().unwrap();
+        let wifi = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
+        let conn = wifi.connect(addr, identity.fingerprint()).await.unwrap();
+        join(&conn, Some(offer.secret)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        let asked = recorder.0.lock().unwrap().clone();
+        assert!(
+            asked.contains(&Want::Upgrade(tablet.fingerprint())),
+            "{asked:?}"
+        );
     }
 
     /// A tablet in a Wi-Fi session plugs in the USB cable: the host dials it

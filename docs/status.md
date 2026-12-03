@@ -235,6 +235,13 @@ Android: 2,277 → 2,004 lines; iPad: 1,237 → 1,030. Existing identities and p
 imported once. Checked on the iPad (reconnected over USB without pairing again); the Android app
 builds and passes its tests but hasn't run on the tablet since.
 
+## Host backends by capability (ADR-0011, 2026-12-04)
+Input backends report what they have (`pointer()`, `keys()`) instead of a twelve-method trait;
+display choice and the extra screen are one model (`crate::displays`) over per-OS backends, tested
+with a fake (`platform.rs` 841 → 469 lines); tethering, `usbmuxd` and adb are cable links driven by
+one loop that decides whom to reach. Checked on the Mac: the real extra-screen test and the iPad over
+USB; Linux and Windows through CI.
+
 ## Open issues
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
 - Possible brief flicker on the tablet after switching the View (zoom) mode.
