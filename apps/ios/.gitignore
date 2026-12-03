@@ -1,0 +1,5 @@
+build/
+Generated/
+Inkbridge.xcodeproj/
+*.xcuserstate
+xcuserdata/

@@ -485,16 +485,19 @@ impl Session {
         Self::establish(runtime, keep, connection, device_name, None, screen)
     }
 
-    /// iPad on a USB cable: waits up to `timeout_ms` for the paired
-    /// computer (from `code`) to dial in through `usbmuxd`, which carries
-    /// connections from the computer to a port on the iPad only. Listens on
-    /// loopback port 27840, where `usbmuxd` delivers them. Blocks; call
-    /// from a background thread. Returns `Unreachable` on timeout.
+    /// iPad on a USB cable: waits up to `timeout_ms` for the computer
+    /// (from `code`) to dial in through `usbmuxd`, which carries connections
+    /// from the computer to a port on the iPad only. Listens on loopback
+    /// port 27840, where `usbmuxd` delivers them. With `pair`, pairs using
+    /// the code's secret (a first pairing over the cable, where Wi-Fi keeps
+    /// devices apart). Blocks; call from a background thread. Returns
+    /// `Unreachable` on timeout.
     #[uniffi::constructor]
     pub fn accept_usbmux(
         code: String,
         identity: DeviceIdentity,
         device_name: String,
+        pair: bool,
         timeout_ms: u32,
         screen: ClientScreen,
     ) -> Result<Arc<Self>, InkbridgeError> {
@@ -513,7 +516,8 @@ impl Session {
                 Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
             }
         })?;
-        Self::establish(runtime, keep, connection, device_name, None, screen)
+        let pairing = pair.then(|| (offer.secret.0, device_name.clone()));
+        Self::establish(runtime, keep, connection, device_name, pairing, screen)
     }
 
     /// Host details; `region_*` reflect the current mapped desktop area.

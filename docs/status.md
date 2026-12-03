@@ -211,6 +211,21 @@ Still to do for M4:
 Checked on Windows: start, window, pairing list, resizing. To do: installers (M6), macOS and Linux
 runs, the tablet's display choice and keyboard state in the window, a first-run guide.
 
+## In progress — iPad client (M4)
+`apps/ios` (Swift, XcodeGen project; the Rust core as an XCFramework, `apps/ios/build-core.sh`).
+Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:
+- Pairing by QR (VisionKit scanner) or a pasted code; paired over Wi-Fi on 2026-12-04. Connecting
+  tries Wi-Fi and the USB cable at once (`Session.acceptUsbmux`, which can also pair).
+- Video: H.264 through `AVSampleBufferDisplayLayer` with "display immediately"; the core splits
+  frames for VideoToolbox (`avcFrame`). **19 ms** capture-to-screen over home Wi-Fi in the first
+  session.
+- Apple Pencil: coalesced touches, pressure, tilt from altitude/azimuth (`pencilTilt`), Pencil
+  Pro roll, hover. Two-finger scroll, pinch frames, the display menu, keyboard with the key row.
+- USB: the host dials the app through `usbmuxd` (`ib-host/src/usbmux.rs`); not yet tried with
+  the app.
+- To check: the pen on the Mac, USB, first-connection delay (iPadOS asks for local-network access
+  on the first connection), rotation.
+
 ## Open issues
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
 - Possible brief flicker on the tablet after switching the View (zoom) mode.

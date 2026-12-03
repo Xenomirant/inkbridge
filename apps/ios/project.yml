@@ -1,0 +1,58 @@
+# XcodeGen project: `xcodegen` here generates Inkbridge.xcodeproj (not in git).
+# Build the Rust core first: ./build-core.sh  (see README.md).
+name: Inkbridge
+options:
+  bundleIdPrefix: org.inkbridge
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Inkbridge:
+    type: application
+    platform: iOS
+    sources:
+      - path: Inkbridge
+      - path: Generated
+        optional: true
+    dependencies:
+      - framework: build/InkbridgeCore.xcframework
+        embed: false
+      - sdk: VideoToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: VisionKit.framework
+    info:
+      path: Inkbridge/Info.plist
+      properties:
+        CFBundleDisplayName: Inkbridge
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: true
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Inkbridge scans the pairing QR code your computer shows.
+        NSLocalNetworkUsageDescription: Inkbridge connects to your computer on the local network.
+        CFBundleURLTypes:
+          - CFBundleURLName: org.inkbridge.pair
+            CFBundleURLSchemes: [inkbridge]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.inkbridge.ipad
+        TARGETED_DEVICE_FAMILY: "2"
+        # The core is a static Rust library; it needs these system libraries.
+        OTHER_LDFLAGS: -lc++ -lresolv
+        # Your team: INKBRIDGE_TEAM=<team id> xcodegen, or pick it in Xcode
+        # (Signing & Capabilities); a free Apple ID works.
+        DEVELOPMENT_TEAM: ${INKBRIDGE_TEAM}
+        CODE_SIGN_STYLE: Automatic
+        # The core is built for Apple silicon only (iPad, and the simulator
+        # on Apple-silicon Macs).
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
