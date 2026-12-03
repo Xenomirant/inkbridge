@@ -22,7 +22,7 @@ struct PadView: UIViewControllerRepresentable {
 ///   turns into its own zoom where it can.
 /// - The picture keeps the computer's aspect; pen positions are relative to
 ///   it, as on Android.
-final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
+final class PadViewController: UIViewController {
     private let session: Session
     private weak var model: AppModel?
     private let video: VideoRenderer
@@ -34,17 +34,19 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
     /// The stroke drawn on the iPad at once, until the computer's arrives.
     private let ink = InkView()
 
-    /// The part of the view the computer's region fills (view points).
+    /// Pen and fingers, handled by the core like on every client.
+    private lazy var input = PenInput(session: session)
+    /// The part of the view the computer's picture fills (view points).
     private var area = CGRect.zero
-    private var regionSize = CGSize(width: 16, height: 9)
     private var lastViewport = CGSize.zero
     private var ticker: Timer?
     private var detailed = false
 
-    /// Pen state: in contact, hovering (pencil near the screen), or away.
+    /// Whether the Pencil touches the screen (for local ink).
     private var inContact = false
-    private var hovering = false
-    private var outOfRange: DispatchWorkItem?
+    /// Fingers on the screen, with the ids the core sees.
+    private var fingers: [ObjectIdentifier: (id: UInt32, touch: UITouch)] = [:]
+    private var nextFingerId: UInt32 = 0
 
     init(session: Session, model: AppModel) {
         self.session = session
@@ -71,16 +73,6 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         setUpToolbar()
         view.addSubview(keyInput)
 
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(twoFingerPan(_:)))
-        pan.minimumNumberOfTouches = 2
-        pan.maximumNumberOfTouches = 2
-        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        pan.delegate = self
-        view.addGestureRecognizer(pan)
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:)))
-        pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        pinch.delegate = self
-        view.addGestureRecognizer(pinch)
         view.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
 
         if session.hasVideo() { video.start() }
@@ -106,14 +98,16 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         layoutArea()
     }
 
-    /// The computer's region, aspect-fitted into the view.
+    /// The picture where the core puts it (the computer's region,
+    /// aspect-fitted and centred); pen positions are relative to it.
     private func layoutArea() {
         let bounds = view.bounds
-        guard regionSize.width > 0, regionSize.height > 0, bounds.width > 0 else { return }
-        let scale = min(bounds.width / regionSize.width, bounds.height / regionSize.height)
-        let size = CGSize(width: regionSize.width * scale, height: regionSize.height * scale)
-        area = CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2,
-                      width: size.width, height: size.height)
+        // About 5.2 points per millimetre on iPads (132 points per inch).
+        input.setView(width: Float(bounds.width), height: Float(bounds.height), unitsPerMm: 5.2)
+        let a = input.area()
+        let rect = CGRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(a.width), height: CGFloat(a.height))
+        guard rect != area else { return }
+        area = rect
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         video.layer.frame = area
@@ -125,16 +119,12 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
 
     private func tick() {
         guard session.isConnected() else {
+            // The app's keeper reconnects and brings a new pad.
             statusLabel.text = "Connection lost, reconnecting…"
-            model?.connectionLost()
             return
         }
         let host = session.host()
-        let region = CGSize(width: CGFloat(host.regionWidth), height: CGFloat(host.regionHeight))
-        if region != regionSize, region.width > 0 {
-            regionSize = region
-            layoutArea()
-        }
+        layoutArea() // follows the computer's region
         screenButton.isHidden = session.displays().count < 2
         keysButton.isHidden = !session.keyboardAvailable()
         let link = host.usb ? "USB" : "Wi-Fi"
@@ -201,54 +191,85 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         if keyInput.isFirstResponder { keyInput.resignFirstResponder() } else { keyInput.becomeFirstResponder() }
     }
 
-    // MARK: Apple Pencil
+    // MARK: Apple Pencil and fingers
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        pencil(touches, event, contact: .contact)
+        handle(touches, event, ended: false)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        pencil(touches, event, contact: .contact)
+        handle(touches, event, ended: false)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        pencil(touches, event, contact: .hover)
+        handle(touches, event, ended: true)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        pencil(touches, event, contact: .hover)
+        if touches.contains(where: { $0.type == .direct }) {
+            for t in touches where t.type == .direct { fingers[ObjectIdentifier(t)] = nil }
+            input.fingersCancelled(tUs: Self.now())
+        }
+        handle(touches.filter { $0.type == .pencil }, event, ended: true)
     }
 
-    private func pencil(_ touches: Set<UITouch>, _ event: UIEvent?, contact: PenContact) {
-        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
-        outOfRange?.cancel()
+    private func handle(_ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {
+        if let pencil = touches.first(where: { $0.type == .pencil }) {
+            self.pencil(pencil, event, ended: ended)
+        }
+        let direct = touches.filter { $0.type == .direct }
+        guard !direct.isEmpty else { return }
+        for t in direct {
+            let key = ObjectIdentifier(t)
+            if ended {
+                fingers[key] = nil
+            } else if fingers[key] == nil {
+                fingers[key] = (nextFingerId, t)
+                nextFingerId &+= 1
+            }
+        }
+        let touching = fingers.values.map { f -> RawFinger in
+            let p = f.touch.location(in: view)
+            return RawFinger(id: f.id, x: Float(p.x), y: Float(p.y))
+        }
+        input.fingers(touching: touching, tUs: Self.now())
+    }
+
+    /// Every coalesced touch (240 Hz on Pencil 2 and Pro) goes to the core.
+    private func pencil(_ touch: UITouch, _ event: UIEvent?, ended: Bool) {
         let all = event?.coalescedTouches(for: touch) ?? [touch]
-        var samples = all.map { sample($0, contact: .contact) }
-        if contact != .contact, var last = samples.last {
-            last.contact = contact
-            last.pressure = 0
-            samples[samples.count - 1] = last
+        var events = all.map { raw($0, contact: .contact) }
+        if ended, let last = events.popLast() {
+            events.append(RawPen(tUs: last.tUs, x: last.x, y: last.y, pressure: 0, tilt: last.tilt,
+                                 rotation: last.rotation, contact: .hover, eraser: false, barrelButton: false))
         }
-        try? session.sendPen(samples: samples)
-        drawInk(all, event, touch: touch, contact: contact)
-        // Touching down and lifting also go on the reliable control stream.
-        let touching = contact == .contact
-        if touching != inContact, let edge = touching ? samples.first : samples.last {
-            inContact = touching
-            try? session.sendTransition(sample: edge)
+        input.pen(events: events)
+        drawInk(all, event, touch: touch, ended: ended)
+        inContact = !ended
+    }
+
+    private func raw(_ touch: UITouch, contact: PenContact) -> RawPen {
+        let at = touch.preciseLocation(in: view)
+        var roll: Float = 0
+        if #available(iOS 17.5, *) {
+            roll = Float(touch.rollAngle * 180 / .pi)
         }
-        hovering = !touching
-        if !touching { scheduleOutOfRange(after: samples.last) }
+        return RawPen(
+            tUs: UInt64(touch.timestamp * 1_000_000), x: Float(at.x), y: Float(at.y),
+            pressure: Self.pressure(touch),
+            tilt: .altitudeAzimuth(altitude: Float(touch.altitudeAngle), azimuth: Float(touch.azimuthAngle(in: view))),
+            rotation: roll, contact: contact, eraser: false, barrelButton: false
+        )
     }
 
     /// Local ink for this batch of touches, with iPadOS's prediction of
     /// where the pen goes next.
-    private func drawInk(_ touches: [UITouch], _ event: UIEvent?, touch: UITouch, contact: PenContact) {
+    private func drawInk(_ touches: [UITouch], _ event: UIEvent?, touch: UITouch, ended: Bool) {
         guard session.hasVideo(), let first = touches.first else { return }
-        if !inContact && contact == .contact {
+        if !inContact && !ended {
             ink.begin(at: first.preciseLocation(in: ink))
         }
-        guard contact == .contact else {
+        guard !ended else {
             ink.end()
             return
         }
@@ -268,114 +289,28 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         return Float(min(max(touch.force / touch.maximumPossibleForce, 0), 1)).squareRoot()
     }
 
-    private func sample(_ touch: UITouch, contact: PenContact) -> StylusSample {
-        let at = touch.preciseLocation(in: view)
-        let tilt = pencilTilt(altitude: Float(touch.altitudeAngle), azimuth: Float(touch.azimuthAngle(in: view)))
-        var roll: Float = 0
-        if #available(iOS 17.5, *) {
-            roll = Float(touch.rollAngle * 180 / .pi)
-        }
-        return StylusSample(
-            tUs: UInt64(touch.timestamp * 1_000_000),
-            x: normalised(at.x, area.minX, area.width),
-            y: normalised(at.y, area.minY, area.height),
-            pressure: contact == .contact ? Self.pressure(touch) : 0,
-            tiltX: tilt.x, tiltY: tilt.y, rotation: roll,
-            contact: contact, eraser: false, barrelButton: false
-        )
-    }
-
-    private func normalised(_ v: CGFloat, _ origin: CGFloat, _ size: CGFloat) -> Float {
-        size > 0 ? Float(min(max((v - origin) / size, 0), 1)) : 0
-    }
-
     /// The pencil near the screen (iPads with hover): the pointer follows.
     @objc private func hover(_ r: UIHoverGestureRecognizer) {
-        guard r.zOffset > 0 || hovering, !inContact else { return }
-        let at = r.location(in: view)
-        let tilt = pencilTilt(altitude: Float(r.altitudeAngle), azimuth: Float(r.azimuthAngle(in: view)))
-        let s = StylusSample(
-            tUs: UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000),
-            x: normalised(at.x, area.minX, area.width), y: normalised(at.y, area.minY, area.height),
-            pressure: 0, tiltX: tilt.x, tiltY: tilt.y, rotation: 0,
-            contact: .hover, eraser: false, barrelButton: false
-        )
+        guard r.zOffset > 0, !inContact else {
+            if r.state == .ended || r.state == .cancelled { input.penAway() }
+            return
+        }
         switch r.state {
         case .began, .changed:
-            outOfRange?.cancel()
-            hovering = true
-            try? session.sendPen(samples: [s])
+            let at = r.location(in: view)
+            input.pen(events: [RawPen(
+                tUs: Self.now(), x: Float(at.x), y: Float(at.y), pressure: 0,
+                tilt: .altitudeAzimuth(altitude: Float(r.altitudeAngle), azimuth: Float(r.azimuthAngle(in: view))),
+                rotation: 0, contact: .hover, eraser: false, barrelButton: false
+            )])
         case .ended, .cancelled:
-            scheduleOutOfRange(after: s)
+            input.penAway()
         default:
             break
         }
     }
 
-    /// The pencil left: after a moment (it may be touching down), tell the
-    /// computer it is out of range.
-    private func scheduleOutOfRange(after last: StylusSample?) {
-        guard var s = last else { return }
-        outOfRange?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.inContact else { return }
-            s.contact = .outOfRange
-            s.pressure = 0
-            self.hovering = false
-            try? self.session.sendTransition(sample: s)
-        }
-        outOfRange = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    private static func now() -> UInt64 {
+        UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000)
     }
-
-    // MARK: Fingers
-
-    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        touch.type == .direct
-    }
-
-    private var lastPan = CGPoint.zero
-
-    @objc private func twoFingerPan(_ g: UIPanGestureRecognizer) {
-        guard area.width > 0 else { return }
-        let at = g.location(in: view)
-        let t = UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000)
-        let x = normalised(at.x, area.minX, area.width), y = normalised(at.y, area.minY, area.height)
-        switch g.state {
-        case .began:
-            lastPan = at
-        case .changed:
-            let dx = Float((at.x - lastPan.x) / area.width), dy = Float((at.y - lastPan.y) / area.height)
-            lastPan = at
-            try? session.sendScroll(x: x, y: y, dx: dx, dy: dy, tUs: t, end: false)
-        case .ended, .cancelled, .failed:
-            try? session.sendScroll(x: x, y: y, dx: 0, dy: 0, tUs: t, end: true)
-        default:
-            break
-        }
-    }
-
-    @objc private func pinch(_ g: UIPinchGestureRecognizer) {
-        guard g.numberOfTouches >= 2 || g.state == .ended || g.state == .cancelled else { return }
-        let phase: FingerPhase
-        switch g.state {
-        case .began: phase = .down
-        case .changed: phase = .move
-        case .ended: phase = .up
-        default: phase = .cancel
-        }
-        var fingers: [Finger] = []
-        for i in 0..<min(g.numberOfTouches, 2) {
-            let p = g.location(ofTouch: i, in: view)
-            fingers.append(Finger(id: UInt8(i), x: normalised(p.x, area.minX, area.width),
-                                  y: normalised(p.y, area.minY, area.height), phase: phase))
-        }
-        if fingers.isEmpty, let last = lastFingers {
-            fingers = last.map { Finger(id: $0.id, x: $0.x, y: $0.y, phase: phase) }
-        }
-        lastFingers = phase == .move || phase == .down ? fingers : nil
-        if !fingers.isEmpty { try? session.sendTouch(fingers: fingers) }
-    }
-
-    private var lastFingers: [Finger]?
 }

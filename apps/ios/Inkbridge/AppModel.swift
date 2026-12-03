@@ -1,9 +1,10 @@
 import Foundation
 import UIKit
 
-/// The app's state: paired computers, and the live session if any.
-/// Blocking core calls (connecting, waiting for USB) run off the main
-/// thread; results come back here.
+/// The app's state: paired computers, and the live session if any. The
+/// core's `Client` does the work (identity, pairing list, connecting by any
+/// link, reconnecting, moving onto the USB cable); blocking calls run off
+/// the main thread and their results come back here.
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var hosts: [PairedHost] = []
@@ -12,18 +13,18 @@ final class AppModel: ObservableObject {
     /// Set while the pad is shown.
     @Published private(set) var session: Session?
 
-    private let store = Store()
-    /// The code of the current session, to connect again if it drops.
-    private var code: String?
+    private let client: Client?
     private var usbWatch: Task<Void, Never>?
-    private var reconnecting: Task<Void, Never>?
+    private var keeper: Task<Void, Never>?
 
     init() {
+        client = try? Client(dataDir: Self.dataDir.path, deviceName: Self.deviceName)
+        if let client { Self.importOldData(into: client) }
         refresh()
     }
 
     func refresh() {
-        hosts = store.hosts()
+        hosts = client?.pairedHosts() ?? []
         if !busy && session == nil {
             status = hosts.isEmpty ? "Start Inkbridge on your computer and scan its QR code." : ""
         }
@@ -45,181 +46,88 @@ final class AppModel: ObservableObject {
     }
 
     func forget(_ host: PairedHost) {
-        store.forget(host)
+        try? client?.forget(fingerprint: host.fingerprint)
         refresh()
     }
 
     private func connect(code: String, pair: Bool, label: String) {
-        guard !busy, session == nil else { return }
+        guard let client, !busy, session == nil else { return }
         busy = true
         status = pair ? "Pairing with \(label)…" : "Connecting to \(label)…"
-        let name = Self.deviceName
+        stopWatching()
         let screen = Self.screen()
-        guard let identity = try? store.identity() else {
-            fail("This iPad couldn't create its identity.")
-            return
-        }
-        stopWatching()
-        // Wi-Fi and the USB cable at once: the first to answer is used
-        // (some Wi-Fi networks keep devices apart; a cable always works).
-        let race = Race()
         Task.detached {
-            let result = Result { try Session.connect(code: code, identity: identity, deviceName: name, pair: pair, screen: screen) }
-            await self.finish(race, result, code: code)
-        }
-        Task.detached {
-            let result = Result {
-                try Session.acceptUsbmux(code: code, identity: identity, deviceName: name, pair: pair, timeoutMs: 8000, screen: screen)
-            }
-            await self.finish(race, result, code: code)
-        }
-    }
-
-    /// Two attempts at one connection: the first success wins; a failure
-    /// counts only once both have failed.
-    private final class Race {
-        var done = false
-        var failures = 0
-    }
-
-    private func finish(_ race: Race, _ result: Result<Session, Error>, code: String) {
-        switch result {
-        case .success(let s):
-            if race.done {
-                Task.detached { s.disconnect() }
-                return
-            }
-            race.done = true
-            busy = false
-            connected(s, code: code)
-        case .failure(let e):
-            race.failures += 1
-            if race.failures == 2 && !race.done {
-                race.done = true
-                busy = false
-                fail(Self.describe(e))
-                watchUsb()
+            // Wi-Fi and the USB cable at once; the first to answer is used.
+            let result = Result { try client.connect(code: code, pair: pair, screen: screen) }
+            await MainActor.run {
+                self.busy = false
+                switch result {
+                case .success(let s): self.show(s)
+                case .failure(let e):
+                    self.status = Self.describe(e)
+                    self.watchUsb()
+                }
             }
         }
     }
 
-    private func connected(_ session: Session, code: String) {
+    private func show(_ session: Session) {
         stopWatching()
-        store.remember(code: code, name: session.host().name)
-        self.code = code
         self.session = session
         status = ""
         refresh()
-        preferUsb()
+        keepGoing()
     }
 
-    private var upgrade: Task<Void, Never>?
-
-    /// On Wi-Fi, keep listening for the USB cable: the computer dials an
-    /// iPad on the cable, and the session moves there (steadier, and no
-    /// Wi-Fi jitter). The computer ends the Wi-Fi session when the new one
-    /// starts.
-    private func preferUsb() {
-        upgrade?.cancel()
-        guard let current = session, !current.host().usb, let code,
-              let identity = try? store.identity() else { return }
-        let name = Self.deviceName
+    /// While the pad shows: reconnect if the session drops, and move it
+    /// onto the USB cable when the computer answers there.
+    private func keepGoing() {
+        keeper?.cancel()
+        guard let client else { return }
         let screen = Self.screen()
-        upgrade = Task.detached {
+        keeper = Task.detached {
             while !Task.isCancelled {
-                guard let usb = try? Session.acceptUsbmux(code: code, identity: identity, deviceName: name, pair: false, timeoutMs: 2000, screen: screen) else {
-                    if await MainActor.run(body: { self.session !== current }) { return }
-                    continue
-                }
+                guard let current = await MainActor.run(body: { self.session }) else { return }
+                guard let better = client.betterSession(current: current, screen: screen, timeoutMs: 1500) else { continue }
                 await MainActor.run {
-                    self.upgrade = nil
                     if self.session === current {
-                        self.session = usb
+                        self.session = better
+                        self.status = ""
                         Task.detached { current.disconnect() }
                     } else {
-                        Task.detached { usb.disconnect() }
+                        Task.detached { better.disconnect() }
                     }
                 }
-                return
             }
         }
-    }
-
-    private func fail(_ message: String) {
-        busy = false
-        status = message
-        refresh()
-        status = message
     }
 
     /// Back to the home screen; the session ends.
     func leave() {
-        reconnecting?.cancel()
-        reconnecting = nil
-        upgrade?.cancel()
-        upgrade = nil
+        keeper?.cancel()
+        keeper = nil
         if let s = session {
             Task.detached { s.disconnect() }
         }
         session = nil
-        code = nil
         refresh()
         watchUsb()
     }
 
-    /// The connection dropped: keep trying to get it back while the app
-    /// is in front, over USB or Wi-Fi, whichever comes first.
-    func connectionLost() {
-        guard let code, let old = session, reconnecting == nil else { return }
-        status = "Connection lost, reconnecting…"
-        let identity = try? store.identity()
-        let name = Self.deviceName
-        let screen = Self.screen()
-        reconnecting = Task.detached {
-            while !Task.isCancelled {
-                if let identity,
-                   let fresh = (try? Session.acceptUsbmux(code: code, identity: identity, deviceName: name, pair: false, timeoutMs: 1000, screen: screen))
-                    ?? (try? Session.connect(code: code, identity: identity, deviceName: name, pair: false, screen: screen)) {
-                    await MainActor.run {
-                        self.reconnecting = nil
-                        if self.session === old {
-                            old.disconnect()
-                            self.session = fresh
-                            self.status = ""
-                            self.preferUsb()
-                        } else {
-                            fresh.disconnect()
-                        }
-                    }
-                    return
-                }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-    }
-
     // MARK: USB
 
-    /// While the home screen shows, waits for a paired computer to dial in
-    /// over the USB cable (usbmuxd), taking turns between them.
+    /// While the home screen shows, waits for a paired computer to connect
+    /// over the USB cable (it dials the iPad through usbmuxd).
     func watchUsb() {
-        guard usbWatch == nil, session == nil, !hosts.isEmpty,
-              let identity = try? store.identity() else { return }
-        let codes = hosts.map(\.code)
-        let name = Self.deviceName
+        guard let client, usbWatch == nil, session == nil, !hosts.isEmpty else { return }
         let screen = Self.screen()
         usbWatch = Task.detached {
-            var turn = 0
             while !Task.isCancelled {
-                let code = codes[turn % codes.count]
-                turn += 1
-                guard let s = try? Session.acceptUsbmux(code: code, identity: identity, deviceName: name, pair: false, timeoutMs: 2000, screen: screen) else {
-                    continue
-                }
+                guard let s = client.waitUsb(screen: screen, timeoutMs: 2000) else { continue }
                 await MainActor.run {
                     self.usbWatch = nil
                     if self.session == nil && !self.busy {
-                        self.connected(s, code: code)
+                        self.show(s)
                     } else {
                         s.disconnect()
                     }
@@ -235,6 +143,11 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: This iPad
+
+    private static var dataDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Inkbridge", isDirectory: true)
+    }
 
     nonisolated static var deviceName: String {
         MainActor.assumeIsolated { UIDevice.current.name }
@@ -252,5 +165,27 @@ final class AppModel: ObservableObject {
             return "\(e)"
         }
         return "Connection failed: \(error.localizedDescription)"
+    }
+
+    /// Versions before the core kept the data hold the identity and paired
+    /// computers in their own files: hand them to the core once, so the
+    /// computer still knows this iPad.
+    private static func importOldData(into client: Client) {
+        let identityURL = dataDir.appendingPathComponent("identity.json")
+        let hostsURL = dataDir.appendingPathComponent("hosts.json")
+        struct OldIdentity: Codable { var cert: Data; var key: Data }
+        struct OldHost: Codable { var code: String; var name: String; var lastUsed: Date }
+        if let data = try? Data(contentsOf: identityURL),
+           let old = try? JSONDecoder().decode(OldIdentity.self, from: data),
+           (try? client.importIdentity(identity: DeviceIdentity(certDer: old.cert, keyDer: old.key))) != nil {
+            try? FileManager.default.removeItem(at: identityURL)
+        }
+        if let data = try? Data(contentsOf: hostsURL),
+           let old = try? JSONDecoder().decode([OldHost].self, from: data) {
+            for h in old {
+                try? client.importHost(code: h.code, name: h.name, lastUsedMs: UInt64(h.lastUsed.timeIntervalSince1970 * 1000))
+            }
+            try? FileManager.default.removeItem(at: hostsURL)
+        }
     }
 }

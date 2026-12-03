@@ -9,7 +9,8 @@ import UIKit
 /// competing with the app's real colours. Same look and widths as on
 /// Android.
 final class InkView: UIView {
-    static let fadeAfter: TimeInterval = 0.7
+    /// From the core, the same on every client.
+    static let fadeAfter = TimeInterval(inkFadeMs()) / 1000
     /// Opaque grey, made see-through for the whole view at once (so
     /// overlapping pieces of a stroke don't add up to darker spots).
     private static let color = UIColor(white: 0.5, alpha: 1).cgColor

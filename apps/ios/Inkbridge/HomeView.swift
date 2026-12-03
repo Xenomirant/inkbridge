@@ -16,11 +16,11 @@ struct HomeView: View {
                 if !model.status.isEmpty {
                     Text(model.status).foregroundStyle(.tint)
                 }
-                ForEach(model.hosts) { host in
+                ForEach(model.hosts, id: \.fingerprint) { host in
                     Button { model.connect(to: host) } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(host.name).font(.title3.weight(.semibold))
-                            Text("Used \(host.lastUsed.formatted(.relative(presentation: .named))) · tap to connect")
+                            Text("Used \(Date(timeIntervalSince1970: Double(host.lastUsedMs) / 1000).formatted(.relative(presentation: .named))) · tap to connect")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
