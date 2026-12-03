@@ -21,10 +21,15 @@ use ib_protocol::{
     PenSample, PenState, Tool, TouchContact, TouchPhase, VideoChunk, VideoCodec,
 };
 use ib_session::{SessionError, client_handshake};
-use ib_transport::{ClientEndpoint, Connection, Identity, PairingOffer, PenChannel, UsbListener};
+use ib_transport::{
+    ClientEndpoint, Connection, Identity, PairingOffer, PenChannel, UsbListener, UsbmuxListener,
+};
 use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
+
+mod apple;
+pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
 
 // ----- Errors ---------------------------------------------------------------
 
@@ -480,6 +485,37 @@ impl Session {
         Self::establish(runtime, keep, connection, device_name, None, screen)
     }
 
+    /// iPad on a USB cable: waits up to `timeout_ms` for the paired
+    /// computer (from `code`) to dial in through `usbmuxd`, which carries
+    /// connections from the computer to a port on the iPad only. Listens on
+    /// loopback port 27840, where `usbmuxd` delivers them. Blocks; call
+    /// from a background thread. Returns `Unreachable` on timeout.
+    #[uniffi::constructor]
+    pub fn accept_usbmux(
+        code: String,
+        identity: DeviceIdentity,
+        device_name: String,
+        timeout_ms: u32,
+        screen: ClientScreen,
+    ) -> Result<Arc<Self>, InkbridgeError> {
+        let offer =
+            PairingOffer::parse(&code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
+        let runtime = new_runtime()?;
+        let identity = Identity::from_der(identity.cert_der, identity.key_der);
+        let (keep, connection) = runtime.block_on(async {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
+            let listener = UsbmuxListener::bind(&identity, addr, offer.fingerprint)
+                .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+            let wait = Duration::from_millis(u64::from(timeout_ms));
+            match tokio::time::timeout(wait, listener.accept()).await {
+                Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
+                Ok(Err(e)) => Err(InkbridgeError::Transport(e.to_string())),
+                Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
+            }
+        })?;
+        Self::establish(runtime, keep, connection, device_name, None, screen)
+    }
+
     /// Host details; `region_*` reflect the current mapped desktop area.
     pub fn host(&self) -> HostInfo {
         let mut h = self.host.clone();
@@ -755,6 +791,7 @@ impl Session {
 enum KeepAlive {
     Client(ClientEndpoint),
     Usb(UsbListener),
+    Usbmux(UsbmuxListener),
 }
 
 impl std::fmt::Debug for KeepAlive {
@@ -762,6 +799,7 @@ impl std::fmt::Debug for KeepAlive {
         f.write_str(match self {
             Self::Client(_) => "KeepAlive::Client",
             Self::Usb(_) => "KeepAlive::Usb",
+            Self::Usbmux(_) => "KeepAlive::Usbmux",
         })
     }
 }
