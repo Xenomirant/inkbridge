@@ -36,8 +36,15 @@ class InkLayer(context: Context) {
 
     private var renderer: CanvasFrontBufferedRenderer<Segment>? = null
 
+    /**
+     * A faint see-through grey: it shows where the stroke goes without
+     * competing with the app's real colours (artists need those exact).
+     * Drawn with SRC so overlapping segments replace each other instead of
+     * adding up to darker spots.
+     */
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(60, 120, 255); strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE
+        color = Color.argb(90, 128, 128, 128); blendMode = BlendMode.SRC
+        strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE
     }
     private val eraser = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         blendMode = BlendMode.CLEAR; strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE

@@ -110,6 +110,39 @@ final class AppModel: ObservableObject {
         self.session = session
         status = ""
         refresh()
+        preferUsb()
+    }
+
+    private var upgrade: Task<Void, Never>?
+
+    /// On Wi-Fi, keep listening for the USB cable: the computer dials an
+    /// iPad on the cable, and the session moves there (steadier, and no
+    /// Wi-Fi jitter). The computer ends the Wi-Fi session when the new one
+    /// starts.
+    private func preferUsb() {
+        upgrade?.cancel()
+        guard let current = session, !current.host().usb, let code,
+              let identity = try? store.identity() else { return }
+        let name = Self.deviceName
+        let screen = Self.screen()
+        upgrade = Task.detached {
+            while !Task.isCancelled {
+                guard let usb = try? Session.acceptUsbmux(code: code, identity: identity, deviceName: name, pair: false, timeoutMs: 2000, screen: screen) else {
+                    if await MainActor.run(body: { self.session !== current }) { return }
+                    continue
+                }
+                await MainActor.run {
+                    self.upgrade = nil
+                    if self.session === current {
+                        self.session = usb
+                        Task.detached { current.disconnect() }
+                    } else {
+                        Task.detached { usb.disconnect() }
+                    }
+                }
+                return
+            }
+        }
     }
 
     private func fail(_ message: String) {
@@ -123,6 +156,8 @@ final class AppModel: ObservableObject {
     func leave() {
         reconnecting?.cancel()
         reconnecting = nil
+        upgrade?.cancel()
+        upgrade = nil
         if let s = session {
             Task.detached { s.disconnect() }
         }
@@ -151,6 +186,7 @@ final class AppModel: ObservableObject {
                             old.disconnect()
                             self.session = fresh
                             self.status = ""
+                            self.preferUsb()
                         } else {
                             fresh.disconnect()
                         }

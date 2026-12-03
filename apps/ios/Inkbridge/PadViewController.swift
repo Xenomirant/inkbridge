@@ -31,6 +31,8 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
     private let screenButton = UIButton(type: .system)
     private let keysButton = UIButton(type: .system)
     private lazy var keyInput = KeyInputView(session: session)
+    /// The stroke drawn on the iPad at once, until the computer's arrives.
+    private let ink = InkView()
 
     /// The part of the view the computer's region fills (view points).
     private var area = CGRect.zero
@@ -62,7 +64,10 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         super.viewDidLoad()
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = true
-        if session.hasVideo() { view.layer.addSublayer(video.layer) }
+        if session.hasVideo() {
+            view.layer.addSublayer(video.layer)
+            view.addSubview(ink)
+        }
         setUpToolbar()
         view.addSubview(keyInput)
 
@@ -113,6 +118,7 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         CATransaction.setDisableActions(true)
         video.layer.frame = area
         CATransaction.commit()
+        ink.frame = view.bounds
     }
 
     // MARK: Status, displays, connection
@@ -224,6 +230,7 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
             samples[samples.count - 1] = last
         }
         try? session.sendPen(samples: samples)
+        drawInk(all, event, touch: touch, contact: contact)
         // Touching down and lifting also go on the reliable control stream.
         let touching = contact == .contact
         if touching != inContact, let edge = touching ? samples.first : samples.last {
@@ -234,6 +241,33 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         if !touching { scheduleOutOfRange(after: samples.last) }
     }
 
+    /// Local ink for this batch of touches, with iPadOS's prediction of
+    /// where the pen goes next.
+    private func drawInk(_ touches: [UITouch], _ event: UIEvent?, touch: UITouch, contact: PenContact) {
+        guard session.hasVideo(), let first = touches.first else { return }
+        if !inContact && contact == .contact {
+            ink.begin(at: first.preciseLocation(in: ink))
+        }
+        guard contact == .contact else {
+            ink.end()
+            return
+        }
+        for t in touches {
+            ink.add(t.preciseLocation(in: ink), pressure: CGFloat(Self.pressure(t)))
+        }
+        let predicted = event?.predictedTouches(for: touch) ?? []
+        ink.predict(predicted.map { $0.preciseLocation(in: ink) },
+                    pressure: CGFloat(touches.last.map(Self.pressure) ?? 0.5))
+    }
+
+    /// Pressure 0…1. Writing uses little of the Pencil's force range
+    /// (about a tenth to a half of the maximum), so the square root spreads
+    /// it over the scale, as a pressure curve in a drawing app would.
+    static func pressure(_ touch: UITouch) -> Float {
+        guard touch.maximumPossibleForce > 0 else { return 0.5 }
+        return Float(min(max(touch.force / touch.maximumPossibleForce, 0), 1)).squareRoot()
+    }
+
     private func sample(_ touch: UITouch, contact: PenContact) -> StylusSample {
         let at = touch.preciseLocation(in: view)
         let tilt = pencilTilt(altitude: Float(touch.altitudeAngle), azimuth: Float(touch.azimuthAngle(in: view)))
@@ -241,12 +275,11 @@ final class PadViewController: UIViewController, UIGestureRecognizerDelegate {
         if #available(iOS 17.5, *) {
             roll = Float(touch.rollAngle * 180 / .pi)
         }
-        let force = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0.5
         return StylusSample(
             tUs: UInt64(touch.timestamp * 1_000_000),
             x: normalised(at.x, area.minX, area.width),
             y: normalised(at.y, area.minY, area.height),
-            pressure: contact == .contact ? Float(min(max(force, 0), 1)) : 0,
+            pressure: contact == .contact ? Self.pressure(touch) : 0,
             tiltX: tilt.x, tiltY: tilt.y, rotation: roll,
             contact: contact, eraser: false, barrelButton: false
         )
