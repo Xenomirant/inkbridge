@@ -231,7 +231,7 @@ Both tablet apps now use the core's `Client` (identity, paired computers, connec
 waiting for USB, reconnecting, moving onto the cable) and `PenInput` (picture area, tilt
 conventions, pen states and transitions, scroll versus pinch). The apps keep UI, video, raw input
 reading and platform extras (Android's hand-based tilt direction, its zoomable view, local ink).
-Android: about 2,280 → 1,980 lines; iPad: 1,240 → 1,030. Existing identities and paired computers are
+Android: 2,277 → 2,004 lines; iPad: 1,237 → 1,030. Existing identities and paired computers are
 imported once. Checked on the iPad (reconnected over USB without pairing again); the Android app
 builds and passes its tests but hasn't run on the tablet since.
 
