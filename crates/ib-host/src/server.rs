@@ -746,7 +746,7 @@ impl Host {
                 ("larger text", extra.step.checked_sub(1)),
                 (
                     "more space",
-                    Some(extra.step + 1).filter(|&s| s < crate::platform::SIZE_STEPS),
+                    Some(extra.step + 1).filter(|&s| s < crate::platform::size_steps()),
                 ),
             ] {
                 let Some(step) = step else { continue };

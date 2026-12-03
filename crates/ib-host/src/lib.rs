@@ -6,6 +6,7 @@
 
 pub mod adb;
 pub mod clock;
+pub mod displays;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod linux_sink;
 pub mod pairing_page;

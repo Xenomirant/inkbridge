@@ -133,13 +133,8 @@ pub fn raise_thread_priority() {
 pub fn capture_source() -> Result<Box<dyn ib_capture::ScreenSource>, ib_capture::CaptureError> {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     {
-        if chosen_display() == Some(LINUX_EXTRA_ID)
-            && let Some((extra, _)) = LINUX_EXTRA
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-        {
-            return Ok(extra.capture());
+        if let Some(extra) = Displays::get().extra_capture() {
+            return Ok(extra);
         }
         if let Some(d) = crate::wayland::desktop() {
             return Ok(d.capture());
@@ -232,483 +227,116 @@ pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_injec
     sink
 }
 
-/// The display being shown (its capture id), if it isn't the main one.
-/// Set by `--display` and by the tablet's display menu.
-static DISPLAY: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+// The displays and the extra screen: `crate::displays` (the logic and the
+// per-OS backends). These are its entry points for the rest of the host.
+
+use crate::displays::Displays;
+pub use crate::displays::{EXTRA_NAME, ExtraScreen};
 
 fn chosen_display() -> Option<u64> {
-    *DISPLAY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    Displays::get().chosen()
 }
 
 /// Position in [`displays`] of the display being shown.
 pub fn current_display() -> usize {
-    let chosen = chosen_display();
-    displays()
-        .iter()
-        .position(|d| Some(d.id) == chosen)
-        .unwrap_or(0)
+    Displays::get().current()
 }
 
 /// Makes the display at `index` of [`displays`] the one new captures and
 /// the pen use. The caller restarts capture and tells the pen thread.
 pub fn switch_display(index: usize) -> anyhow::Result<ib_capture::Display> {
-    let all = displays();
-    let Some(display) = all.get(index) else {
-        anyhow::bail!(
-            "there is no display {}. Connected displays:\n{}",
-            index + 1,
-            describe_displays()
-        );
-    };
-    if !display.primary {
-        anyhow::ensure!(
-            cfg!(any(target_os = "macos", windows)) || is_extra_display(display.id),
-            "choosing a display works on macOS and Windows only so far"
-        );
-    }
-    *DISPLAY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        (!display.primary).then_some(display.id);
-    Ok(display.clone())
+    Displays::get().switch(index)
 }
 
 /// The displays the host could show, main display first.
 pub fn displays() -> Vec<ib_capture::Display> {
-    #[cfg(target_os = "macos")]
-    {
-        let extra = extra_display_id();
-        let mut all = ib_capture::mac_displays();
-        for d in &mut all {
-            if Some(d.id) == extra {
-                EXTRA_NAME.clone_into(&mut d.name);
-            }
-        }
-        all
-    }
-    #[cfg(windows)]
-    match ib_capture::windows_displays() {
-        Ok(mut all) if !all.is_empty() => {
-            let extra = extra_display_id();
-            for d in &mut all {
-                if Some(d.id) == extra {
-                    EXTRA_NAME.clone_into(&mut d.name);
-                }
-            }
-            return all;
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("could not list the displays: {e}"),
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        #[allow(unused_mut, reason = "the extra screen is added on Linux only")]
-        let mut all = vec![ib_capture::Display {
-            id: 0,
-            name: "Main display".into(),
-            bounds: primary_display(),
-            primary: true,
-        }];
-        // The extra screen: a stream of its own, so its bounds start at 0,0.
-        #[cfg(all(target_os = "linux", feature = "wayland"))]
-        if let Some((extra, _)) = LINUX_EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            let (width, height) = extra.size();
-            all.push(ib_capture::Display {
-                id: LINUX_EXTRA_ID,
-                name: EXTRA_NAME.into(),
-                bounds: Region {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                primary: false,
-            });
-        }
-        all
-    }
+    Displays::get().all()
 }
-
-/// Name of the tablet's own display in the display list.
-pub const EXTRA_NAME: &str = "This tablet (extra screen)";
-
-/// How long the extra display outlives a session, so a tablet that
-/// reconnects finds its windows where they were.
-const EXTRA_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// The OS's virtual display: `CGVirtualDisplay` on macOS, the Virtual
-/// Display Driver on Windows (an Advanced option).
-#[cfg(target_os = "macos")]
-type VirtualDisplay = ib_capture::MacVirtualDisplay;
-#[cfg(windows)]
-type VirtualDisplay = ib_capture::WindowsVirtualDisplay;
-
-/// The extra display the tablet is, while it is one.
-#[cfg(any(target_os = "macos", windows))]
-static EXTRA: std::sync::Mutex<Option<(VirtualDisplay, ExtraScreen)>> = std::sync::Mutex::new(None);
-/// The extra screen on Linux (Wayland): a virtual monitor with its own
-/// portal session.
-#[cfg(all(target_os = "linux", feature = "wayland"))]
-static LINUX_EXTRA: std::sync::Mutex<Option<(crate::wayland::ExtraMonitor, ExtraScreen)>> =
-    std::sync::Mutex::new(None);
-/// Its id in [`displays`] (the main display is 0).
-#[cfg(all(target_os = "linux", feature = "wayland"))]
-const LINUX_EXTRA_ID: u64 = 1;
 
 /// Whether `id` is the extra screen.
 pub fn is_extra_display(id: u64) -> bool {
-    extra_display_id() == Some(id)
+    Displays::get().is_extra(id)
 }
 
-/// Linux: pen (as a mouse), touch and keyboard on the extra screen.
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+/// Input that must go through the extra screen's own session (Linux).
 pub fn extra_input_sink() -> Option<Box<dyn ib_inject::PenSink>> {
-    LINUX_EXTRA
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|(extra, _)| extra.input_sink())
+    Displays::get().extra_input_sink()
 }
 
-/// Whether new sessions should make the tablet an extra display.
-static EXTEND_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Whether that display should be the pixel-for-pixel kind.
-static SHARP_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The size step chosen on the tablet; `usize::MAX`: the kind's default.
-static STEP_WANTED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
-/// Counts sessions, so an old session's clean-up can't undo a newer one.
-static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn extra_display_id() -> Option<u64> {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(d, _)| u64::from(d.id()))
-    }
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    {
-        LINUX_EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-            .then_some(LINUX_EXTRA_ID)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        windows,
-        all(target_os = "linux", feature = "wayland")
-    )))]
-    {
-        None
-    }
-}
-
-/// What the extra display is made for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExtraScreen {
-    /// The tablet's drawing area in its pixels.
-    pub viewport: (u32, u32),
-    /// The part of it the display covers: all of it, or (`sharp`) as much
-    /// as the tablet can show pixel for pixel.
-    pub area: (u32, u32),
-    /// The size of the picture the tablet is sent.
-    pub picture: (u32, u32),
-    /// Pixel for pixel on the tablet, with bars where the area is smaller
-    /// than the drawing area; otherwise the picture is stretched to fill.
-    pub sharp: bool,
-    /// macOS: the size step (`ib_capture::SIZE_STEPS`), from larger text
-    /// to more space. Windows sizes its displays with its own scaling.
-    pub step: usize,
-}
-
-/// Whether the extra display's size can be changed from the tablet (macOS;
-/// Windows uses its own display scaling, in Settings > Display).
-pub const SIZE_STEPS: usize = if cfg!(target_os = "macos") { 6 } else { 1 };
-
-/// The size step a kind of extra display starts at: pixel for pixel for
-/// the sharp kind, the Mac's usual 1.5 for the one that fills the tablet.
-pub const fn default_step(sharp: bool) -> usize {
-    if sharp || SIZE_STEPS < 3 { 0 } else { 2 }
+/// How many size steps the extra screen has (1 where the OS scales).
+pub fn size_steps() -> usize {
+    Displays::get().size_steps()
 }
 
 /// Whether this computer can make the tablet an extra display.
 pub fn extend_supported() -> bool {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        VirtualDisplay::supported()
-    }
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    {
-        crate::wayland::extra_screen_supported()
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        windows,
-        all(target_os = "linux", feature = "wayland")
-    )))]
-    {
-        false
-    }
+    Displays::get().extend_supported()
 }
 
 /// Whether the tablet is an extra display right now.
 pub fn extending() -> bool {
-    extra_display_id().is_some()
+    Displays::get().extending()
 }
 
 /// Whether new sessions start with the tablet as an extra display.
 pub fn extend_wanted() -> bool {
-    EXTEND_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+    Displays::get().extend_wanted()
 }
 
 /// `--extend`, or the tablet's choice in its display menu.
 pub fn set_extend_wanted(wanted: bool) {
-    EXTEND_WANTED.store(wanted, std::sync::atomic::Ordering::Relaxed);
+    Displays::get().set_extend_wanted(wanted);
 }
 
 /// Whether the extra display for new sessions is the pixel-for-pixel kind.
 pub fn sharp_wanted() -> bool {
-    SHARP_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+    Displays::get().sharp_wanted()
 }
 
-/// `--extend sharp`, or the tablet's choice in its display menu.
+/// `--sharp`, or the tablet's choice in its display menu.
 pub fn set_sharp_wanted(wanted: bool) {
-    SHARP_WANTED.store(wanted, std::sync::atomic::Ordering::Relaxed);
+    Displays::get().set_sharp_wanted(wanted);
 }
 
 /// The size step for the extra display of kind `sharp`.
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(
-        clippy::unnecessary_min_or_max,
-        reason = "one size step off macOS, so the bound is always 0"
-    )
-)]
 pub fn step_wanted(sharp: bool) -> usize {
-    match STEP_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
-        usize::MAX => default_step(sharp),
-        step => step.min(SIZE_STEPS - 1),
-    }
+    Displays::get().step_wanted(sharp)
 }
 
 /// The tablet chose a size step; `None` goes back to the kind's default.
 pub fn set_step_wanted(step: Option<usize>) {
-    STEP_WANTED.store(
-        step.unwrap_or(usize::MAX),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    Displays::get().set_step_wanted(step);
 }
 
 /// What the extra display was made for, while there is one.
 pub fn extra_screen() -> Option<ExtraScreen> {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(_, made_for)| *made_for)
-    }
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    {
-        LINUX_EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(_, made_for)| *made_for)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        windows,
-        all(target_os = "linux", feature = "wayland")
-    )))]
-    {
-        None
-    }
+    Displays::get().extra_screen()
 }
 
-/// Makes the tablet an extra display as `wanted` describes, or changes
-/// the existing one to that (the tablet was rotated, or the other kind
-/// was chosen). Returns its position in [`displays`]; the caller switches
-/// to it.
+/// Makes the tablet an extra display as `wanted` describes, or changes it.
+/// Returns its position in [`displays`]; the caller switches to it.
 pub fn extend(wanted: ExtraScreen) -> anyhow::Result<usize> {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let (width, height) = wanted.area;
-        anyhow::ensure!(width > 0 && height > 0, "the tablet's size isn't known yet");
-        // The two kinds are different displays to the system.
-        if extra_screen().is_some_and(|e| e.sharp != wanted.sharp) {
-            stop_extending();
-        }
-        let id = {
-            let mut extra = EXTRA
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // macOS sizes the display in steps; Windows only needs the picture.
-            #[cfg(target_os = "macos")]
-            let size = wanted.step;
-            #[cfg(windows)]
-            let size = wanted.picture;
-            if let Some((display, made_for)) = extra.as_mut() {
-                display.resize(width, height, size)?;
-                *made_for = wanted;
-            } else {
-                let display =
-                    VirtualDisplay::new("Inkbridge tablet", width, height, size, wanted.sharp)?;
-                *extra = Some((display, wanted));
-            }
-            extra.as_ref().map(|(d, _)| u64::from(d.id()))
-        };
-        // The system adds the display, and changes its shape, a moment later.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let found = displays().into_iter().position(|d| {
-                Some(d.id) == id && (d.bounds.width >= d.bounds.height) == (width >= height)
-            });
-            if let Some(index) = found {
-                return Ok(index);
-            }
-            if std::time::Instant::now() > deadline {
-                stop_extending();
-                anyhow::bail!("the extra display didn't appear");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    {
-        let (width, height) = wanted.area;
-        anyhow::ensure!(width > 0 && height > 0, "the tablet's size isn't known yet");
-        let mut extra = LINUX_EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match extra.as_mut() {
-            Some((monitor, made_for)) if monitor.size() == (width, height) => *made_for = wanted,
-            _ => {
-                // Another shape: the desktop makes a new virtual monitor
-                // (the old one goes first, so its windows move back).
-                *extra = None;
-                *extra = Some((crate::wayland::ExtraMonitor::new(width, height)?, wanted));
-            }
-        }
-        drop(extra);
-        displays()
-            .into_iter()
-            .position(|d| d.id == LINUX_EXTRA_ID)
-            .ok_or_else(|| anyhow::anyhow!("the extra screen didn't appear"))
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        windows,
-        all(target_os = "linux", feature = "wayland")
-    )))]
-    {
-        let _ = wanted;
-        anyhow::bail!(
-            "using the tablet as an extra screen works on macOS, Windows and GNOME only so far"
-        )
-    }
+    Displays::get().extend(wanted)
 }
 
 /// Removes the extra display. Windows on it move to the other displays.
 pub fn stop_extending() {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let gone = EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some((display, _)) = gone {
-            let mut chosen = DISPLAY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *chosen == Some(u64::from(display.id())) {
-                *chosen = None;
-            }
-        }
-    }
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    {
-        let gone = LINUX_EXTRA
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if gone.is_some() {
-            let mut chosen = DISPLAY
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *chosen == Some(LINUX_EXTRA_ID) {
-                *chosen = None;
-            }
-        }
-    }
+    Displays::get().stop_extending();
 }
 
-/// A session begins. Returns the main display if the display that was
-/// being shown is gone (unplugged, or the extra display was removed), so
-/// the caller shows that one instead.
+/// A session begins; the main display if the one shown is gone.
 pub fn session_started() -> Option<ib_capture::Display> {
-    SESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let mut chosen = DISPLAY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let id = (*chosen)?;
-    let all = displays();
-    if all.iter().any(|d| d.id == id) {
-        return None;
-    }
-    *chosen = None;
-    all.into_iter().next()
+    Displays::get().session_started()
 }
 
-/// A session ended: the extra display stays for a short while, then goes
-/// unless a session started in between.
+/// A session ended: the extra display stays a moment for a reconnect.
 pub fn session_ended() {
-    if !extending() {
-        return;
-    }
-    let session = SESSIONS.load(std::sync::atomic::Ordering::SeqCst);
-    let spawned = std::thread::Builder::new()
-        .name("inkbridge-extra-display".into())
-        .spawn(move || {
-            std::thread::sleep(EXTRA_GRACE);
-            if SESSIONS.load(std::sync::atomic::Ordering::SeqCst) == session {
-                tracing::info!("no tablet came back, removing the extra display");
-                stop_extending();
-            }
-        });
-    if spawned.is_err() {
-        stop_extending();
-    }
+    Displays::get().session_ended();
 }
 
 /// One line per display for `--list-displays`, numbered as `--display` counts.
 pub fn describe_displays() -> String {
-    let lines: Vec<String> = displays()
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            format!(
-                "{}: {}, {}x{}{}",
-                i + 1,
-                d.name,
-                d.bounds.width,
-                d.bounds.height,
-                if d.primary { " (main)" } else { "" }
-            )
-        })
-        .collect();
-    lines.join("\n")
+    Displays::get().describe()
 }
 
 /// `--display N`: display `number` (1-based, as listed) is shown and drawn
