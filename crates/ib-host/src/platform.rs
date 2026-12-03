@@ -233,6 +233,9 @@ pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_injec
 use crate::displays::Displays;
 pub use crate::displays::{EXTRA_NAME, ExtraScreen};
 
+/// The display shown, if not the main one (for the pen and capture on
+/// macOS and Windows; Linux routes through the display model itself).
+#[cfg(any(target_os = "macos", windows))]
 fn chosen_display() -> Option<u64> {
     Displays::get().chosen()
 }
