@@ -136,6 +136,14 @@ impl Service {
             tracing::info!(adb = %adb.display(), "tablets on a USB cable with USB debugging connect through adb");
             crate::adb::keep_reversed(adb, host.local_addr()?.port());
         }
+        // iPads on a USB cable: no setup where usbmuxd runs (built into macOS).
+        if let Some(tcp) = host.tcp_addr() {
+            crate::usbmux::keep_dialing(
+                crate::usbmux::MuxAddress::system(),
+                crate::usbmux::IPAD_PORT,
+                SocketAddr::from(([127, 0, 0, 1], tcp.port())),
+            );
+        }
         let task = tokio::spawn(host.clone().run(|name| {
             tracing::info!(device = name, "paired; pairing is closed");
         }));

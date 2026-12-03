@@ -26,6 +26,7 @@ mod video;
 
 pub use endpoint::{
     ALPN, ClientEndpoint, Connection, HostEndpoint, LinkStats, PenChannel, UsbListener,
+    UsbmuxListener,
 };
 pub use framing::{Control, ControlReceiver, ControlSender};
 pub use identity::{Fingerprint, Identity};

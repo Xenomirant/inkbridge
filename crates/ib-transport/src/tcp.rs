@@ -293,34 +293,84 @@ fn tcp_error(e: impl std::fmt::Display) -> TransportError {
     TransportError::Tcp(e.to_string())
 }
 
+fn new_token() -> Result<Token, TransportError> {
+    let mut token: Token = [0; TOKEN_LEN];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token)
+        .map_err(|_| tcp_error("no random numbers"))?;
+    Ok(token)
+}
+
+/// Tablet side of one connection, whoever opened it: TLS client handshake,
+/// then the preamble naming the channel and the session.
+async fn start_channel(
+    tcp: TcpStream,
+    channel: Channel,
+    token: Token,
+    connector: TlsConnector,
+) -> Result<Tls, TransportError> {
+    tcp.set_nodelay(true)?;
+    let name = ServerName::try_from("inkbridge").map_err(tcp_error)?;
+    let mut tls = connector.connect(name, tcp).await?;
+    let mut preamble = [0u8; 1 + TOKEN_LEN];
+    preamble[0] = channel as u8;
+    preamble[1..].copy_from_slice(&token);
+    tls.write_all(&preamble).await?;
+    tls.flush().await?;
+    Ok(TlsStream::Client(tls))
+}
+
 /// Tablet side: opens the three connections of a session to `addr`.
 pub(crate) async fn connect(
     addr: SocketAddr,
     config: Arc<rustls::ClientConfig>,
 ) -> Result<Arc<TcpSession>, TransportError> {
-    let mut token: Token = [0; TOKEN_LEN];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token)
-        .map_err(|_| tcp_error("no random numbers"))?;
+    let token = new_token()?;
     let connector = TlsConnector::from(config);
     let open = |channel: Channel| {
         let connector = connector.clone();
         async move {
             let tcp = TcpStream::connect(addr).await?;
-            tcp.set_nodelay(true)?;
-            let name = ServerName::try_from("inkbridge").map_err(tcp_error)?;
-            let mut tls = connector.connect(name, tcp).await?;
-            let mut preamble = [0u8; 1 + TOKEN_LEN];
-            preamble[0] = channel as u8;
-            preamble[1..].copy_from_slice(&token);
-            tls.write_all(&preamble).await?;
-            tls.flush().await?;
-            Ok::<Tls, TransportError>(TlsStream::Client(tls))
+            start_channel(tcp, channel, token, connector).await
         }
     };
     // Control first: a refused or wrong host fails before more connections.
     let control = open(Channel::Control).await?;
     let (video, pen) = tokio::try_join!(open(Channel::Video), open(Channel::Pen))?;
     Ok(TcpSession::start(addr, control, video, pen))
+}
+
+/// Tablet side, when the host dials: over USB to an iPad, the computer can
+/// only open connections to the tablet (`usbmuxd`). The tablet accepts the
+/// three connections of a session on `listener` and takes the same TLS
+/// client role as when it dials, so the host's side is unchanged. The
+/// connections become control, video and pen in the order they arrive.
+pub(crate) async fn accept_from_host(
+    listener: &TcpListener,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<Arc<TcpSession>, TransportError> {
+    let token = new_token()?;
+    let connector = TlsConnector::from(config);
+    let accept = async |channel: Channel| {
+        let (tcp, remote) = listener.accept().await?;
+        let tls = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            start_channel(tcp, channel, token, connector.clone()),
+        )
+        .await
+        .map_err(|_| tcp_error("the computer didn't finish the handshake"))??;
+        Ok::<_, TransportError>((tls, remote))
+    };
+    let (control, remote) = accept(Channel::Control).await?;
+    // The rest follow at once, or the attempt is over.
+    let rest = async {
+        let (video, _) = accept(Channel::Video).await?;
+        let (pen, _) = accept(Channel::Pen).await?;
+        Ok::<_, TransportError>((video, pen))
+    };
+    let (video, pen) = tokio::time::timeout(HANDSHAKE_TIMEOUT, rest)
+        .await
+        .map_err(|_| tcp_error("the computer opened only part of a session"))??;
+    Ok(TcpSession::start(remote, control, video, pen))
 }
 
 /// Connections of a session that isn't complete yet.

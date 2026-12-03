@@ -48,6 +48,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 if-addrs = "0.15"
+# iPads over USB: the usbmuxd protocol speaks property lists.
+plist = "1.10"
 # Software H.264 (Cisco, BSD-2-Clause), built from source: universal fallback encoder.
 openh264 = "0.9.10"
 windows-capture = "2.0.1"

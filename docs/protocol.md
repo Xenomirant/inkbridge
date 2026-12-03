@@ -71,3 +71,12 @@ silence ends the session (QUIC's idle timeout). Unknown pen frame kinds are skip
 The tablet tries `127.0.0.1` over TCP first (a computer reached through `adb reverse`; nothing
 listening there fails at once), then each address from the QR code with QUIC, adding TCP if QUIC
 hasn't connected within 500 ms. The host reports a tablet on its loopback as `TransportKind::Usb`.
+
+**iPad over USB (`usbmuxd`):** `usbmuxd` (built into macOS; Apple's "Apple Devices" app on Windows; the
+`usbmuxd` package on Linux) only lets the computer open connections *to* the device. While the iPad
+app waits for a USB session it listens on TCP port 27840 on its loopback. The host lists the devices
+on the USB cable every second (`ListDevices`), opens three connections to that port (`Connect`) and
+relays each into its own TLS listener on `127.0.0.1`. The tablet takes the TLS client role on the
+connections it accepted and sends the usual preambles, the first connection becoming control, then
+video, then pen; nothing else changes, and the host reports the session as `TransportKind::Usb`. A
+device whose app isn't listening refuses the connection, and the host tries again a second later.

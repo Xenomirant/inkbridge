@@ -322,6 +322,47 @@ impl UsbListener {
     }
 }
 
+/// Tablet side, USB through `usbmuxd` (an iPad): the computer can only
+/// open connections to the tablet there, so the tablet listens (on
+/// loopback, where `usbmuxd` delivers them) and the session runs over TLS
+/// over TCP with the usual roles. Accepts only the paired computer.
+#[derive(Debug)]
+pub struct UsbmuxListener {
+    listener: tokio::net::TcpListener,
+    config: Arc<rustls::ClientConfig>,
+    host: Fingerprint,
+}
+
+impl UsbmuxListener {
+    /// Listens on `addr`; call from within a Tokio runtime.
+    pub fn bind(
+        identity: &Identity,
+        addr: SocketAddr,
+        host: Fingerprint,
+    ) -> Result<Self, TransportError> {
+        let std = std::net::TcpListener::bind(addr)?;
+        std.set_nonblocking(true)?;
+        Ok(Self {
+            listener: tokio::net::TcpListener::from_std(std)?,
+            config: Arc::new(tls_client_config(identity, vec![host])?),
+            host,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Waits for the computer to open a session.
+    pub async fn accept(&self) -> Result<Connection, TransportError> {
+        let session = crate::tcp::accept_from_host(&self.listener, self.config.clone()).await?;
+        Ok(Connection {
+            inner: Inner::Tcp(session),
+            peer: self.host,
+        })
+    }
+}
+
 /// What QUIC knows about the path to the peer. Counters are totals since
 /// the connection started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,6 +792,65 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), host_conn.closed())
             .await
             .expect("the host notices the tablet left");
+    }
+
+    /// USB to an iPad: `usbmuxd` lets the computer open connections only
+    /// to the tablet. A stand-in relays three host-dialled connections into
+    /// the host's ordinary TCP listener; the session works as if the
+    /// tablet had dialled.
+    #[tokio::test]
+    async fn a_session_the_host_dials_works_like_one_the_tablet_dials() {
+        let (host, host_id, _client, client_id) = pair();
+        let host_addr = host.tcp_addr().expect("TCP listening");
+        let tablet = UsbmuxListener::bind(
+            &client_id,
+            "127.0.0.1:0".parse().unwrap(),
+            host_id.fingerprint(),
+        )
+        .unwrap();
+        let tablet_addr = tablet.local_addr().unwrap();
+        // What the host's usbmuxd dialler does: three connections to the
+        // tablet, each relayed to the host's own listener.
+        let relay = tokio::spawn(async move {
+            for _ in 0..3 {
+                let mut to_tablet = tokio::net::TcpStream::connect(tablet_addr).await.unwrap();
+                let mut to_host = tokio::net::TcpStream::connect(host_addr).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut to_tablet, &mut to_host).await;
+                });
+            }
+        });
+        let server = tokio::spawn(async move {
+            let conn = host.accept().await.unwrap().unwrap();
+            assert!(conn.is_tcp());
+            assert_eq!(conn.peer_fingerprint(), client_id.fingerprint());
+            let mut ctl = conn.accept_control().await.unwrap();
+            assert_eq!(ctl.recv().await.unwrap(), ControlMessage::Ping { t0_us: 9 });
+            let mut video = conn.open_video().await.unwrap();
+            video
+                .send(&ib_protocol::VideoChunk {
+                    frame_no: 1,
+                    kind: ib_protocol::FrameKind::Key,
+                    width: 64,
+                    height: 64,
+                    capture_t_us: 2,
+                    encode_done_t_us: 3,
+                    payload: vec![7; 100_000],
+                })
+                .await
+                .unwrap();
+            let batch = conn.pen().recv().await.unwrap();
+            (batch, conn)
+        });
+        let conn = tablet.accept().await.unwrap();
+        relay.await.unwrap();
+        let mut ctl = conn.open_control().await.unwrap();
+        ctl.send(&ControlMessage::Ping { t0_us: 9 }).await.unwrap();
+        let chunk = conn.accept_video().await.unwrap().recv().await.unwrap();
+        assert_eq!(chunk.payload.len(), 100_000);
+        conn.pen().send(&sample_batch()).unwrap();
+        let (batch, _host_conn) = server.await.unwrap();
+        assert_eq!(batch, sample_batch());
     }
 
     /// Where UDP is blocked QUIC never answers: after its head start the

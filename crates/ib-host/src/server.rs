@@ -211,6 +211,11 @@ impl Host {
         Ok(self.endpoint.local_addr()?)
     }
 
+    /// The TCP fallback's address, if it listens.
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.endpoint.tcp_addr()
+    }
+
     /// Opens pairing with a fresh one-time secret and returns the QR offer.
     pub async fn open_pairing(&self) -> anyhow::Result<PairingOffer> {
         let secret = PairingSecret::random();
@@ -1093,6 +1098,32 @@ mod tests {
         // The control stream must outlive the handshake.
         std::mem::forget(ctl);
         r
+    }
+
+    /// An iPad on the USB cable: the host dials it through usbmuxd (a
+    /// stand-in here), relays into its own TCP listener, and the tablet
+    /// pairs and runs its session as a USB one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ipad_on_usb_pairs_through_usbmuxd() {
+        let (_host, identity, addr, offer) = running_host().await;
+        let dir = std::env::temp_dir().join(format!("ib-ipad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mux = crate::usbmux::tests::fake_usbmuxd(&dir.join("mux.sock"));
+        let tablet = ib_transport::UsbmuxListener::bind(
+            &Identity::generate().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            identity.fingerprint(),
+        )
+        .unwrap();
+        let port = tablet.local_addr().unwrap().port();
+        crate::usbmux::keep_dialing(mux, port, SocketAddr::from(([127, 0, 0, 1], addr.port())));
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(10), tablet.accept())
+            .await
+            .expect("the host dialled")
+            .unwrap();
+        let hello = join(&conn, Some(offer.secret)).await.unwrap();
+        assert_eq!(hello.transport, ib_protocol::TransportKind::Usb);
     }
 
     /// A host on a loopback port with pairing open.

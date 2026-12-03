@@ -19,6 +19,7 @@ pub mod service;
 pub mod storage;
 pub mod touch;
 pub mod usb;
+pub mod usbmux;
 #[cfg(windows)]
 mod vdd_device;
 #[cfg(windows)]
