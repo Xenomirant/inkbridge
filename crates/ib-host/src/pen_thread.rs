@@ -177,13 +177,19 @@ impl PenThread {
             PenInput::Text(text) => {
                 // Content isn't logged; it is what the user types.
                 tracing::debug!(chars = text.chars().count(), "typing text from the tablet");
-                if let Err(e) = self.sink.type_text(&text) {
+                if let Err(e) = self.sink.keys().map_or_else(
+                    || Err(InjectError::unsupported("typing")),
+                    |k| k.type_text(&text),
+                ) {
                     tracing::warn!("{e}");
                 }
             }
             PenInput::Key(key, modifiers) => {
                 tracing::debug!(?key, ?modifiers, "key from the tablet");
-                if let Err(e) = self.sink.key(key, modifiers) {
+                if let Err(e) = self.sink.keys().map_or_else(
+                    || Err(InjectError::unsupported("keys")),
+                    |k| k.key(key, modifiers),
+                ) {
                     tracing::warn!("{e}");
                 }
             }
@@ -237,7 +243,7 @@ impl PenThread {
                     x.clamp(0.0, 1.0),
                     y.clamp(0.0, 1.0),
                 );
-                if let Err(e) = self.sink.move_pointer(at) {
+                if let Err(e) = self.sink.pointer().map_or(Ok(()), |p| p.move_pointer(at)) {
                     tracing::debug!("{e}");
                 }
             }
@@ -259,7 +265,10 @@ impl PenThread {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        match self.sink.scroll(dx, dy) {
+        match self.sink.pointer().map_or_else(
+            || Err(InjectError::unsupported("scrolling")),
+            |p| p.scroll(dx, dy),
+        ) {
             Ok(()) => self.scroll_open = true,
             Err(e) => tracing::debug!("{e}"),
         }
@@ -270,14 +279,21 @@ impl PenThread {
     fn finish_scroll_if_over(&mut self) {
         if self.scroll_open && !self.scrolling && !self.scroll.is_flinging() {
             self.scroll_open = false;
-            if let Err(e) = self.sink.scroll_end() {
+            if let Err(e) = self
+                .sink
+                .pointer()
+                .map_or(Ok(()), ib_inject::PointerSink::scroll_end)
+            {
                 tracing::debug!("{e}");
             }
         }
     }
 
     fn inject_touch(&mut self, frame: &[TouchPoint]) {
-        if let Err(e) = self.sink.touch(frame) {
+        if let Err(e) = self.sink.pointer().map_or_else(
+            || Err(InjectError::unsupported("touch")),
+            |p| p.touch(frame),
+        ) {
             tracing::debug!("{e}");
         }
     }
@@ -318,7 +334,7 @@ fn emit(sink: &mut Box<dyn PenSink>, s: PenSample, region: Region) -> DesktopPoi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ib_inject::{FakePenSink, InjectError};
+    use ib_inject::{FakePenSink, InjectError, PointerSink};
     use ib_protocol::PenState;
     use std::sync::{Arc, Mutex};
 
@@ -329,9 +345,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "shared-fake"
         }
+
         fn features(&self) -> ib_protocol::PenFeatures {
             self.0.lock().unwrap().features()
         }
+
         fn emit(
             &mut self,
             s: &PenSample,
@@ -339,15 +357,25 @@ mod tests {
         ) -> Result<(), InjectError> {
             self.0.lock().unwrap().emit(s, at)
         }
+
         fn release(&mut self) -> Result<(), InjectError> {
             self.0.lock().unwrap().release()
         }
+
+        fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+            Some(self)
+        }
+    }
+
+    impl PointerSink for Shared {
         fn scroll(&mut self, dx: f64, dy: f64) -> Result<(), InjectError> {
             self.0.lock().unwrap().scroll(dx, dy)
         }
+
         fn scroll_end(&mut self) -> Result<(), InjectError> {
             self.0.lock().unwrap().scroll_end()
         }
+
         fn move_pointer(&mut self, at: ib_geometry::DesktopPoint) -> Result<(), InjectError> {
             self.0.lock().unwrap().move_pointer(at)
         }

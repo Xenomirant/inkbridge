@@ -15,7 +15,7 @@ use ib_portal::{BTN_LEFT, Pointer};
 use ib_protocol::{Key, Modifiers, PenFeatures, PenSample, PenState, TouchPhase};
 
 use crate::tracker::PenTracker;
-use crate::{InjectError, PenSink, TouchPoint};
+use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 
 pub struct PortalPointerSink {
     pointer: Pointer,
@@ -115,6 +115,30 @@ impl PenSink for PortalPointerSink {
         Ok(())
     }
 
+    fn release(&mut self) -> Result<(), InjectError> {
+        let _ = self.tracker.step(PenState::OutOfRange);
+        let mut lifted = true;
+        for (id, _) in self.fingers.drain() {
+            lifted &= self.pointer.touch_up(u32::from(id));
+        }
+        self.button(false)?;
+        lifted.then_some(()).ok_or_else(gone)
+    }
+
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        Some(self)
+    }
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        if self.pointer.has_keyboard() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl PointerSink for PortalPointerSink {
     fn move_pointer(&mut self, at: DesktopPoint) -> Result<(), InjectError> {
         let (x, y) = self.logical(at);
         self.pointer.move_to(x, y).then_some(()).ok_or_else(gone)
@@ -164,10 +188,15 @@ impl PenSink for PortalPointerSink {
         Ok(())
     }
 
-    fn keyboard(&self) -> bool {
-        self.pointer.has_keyboard()
+    fn scroll_end(&mut self) -> Result<(), InjectError> {
+        self.pointer
+            .axis(0.0, 0.0, true)
+            .then_some(())
+            .ok_or_else(gone)
     }
+}
 
+impl KeySink for PortalPointerSink {
     fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
         let (strokes, skipped) = crate::linux_keys::text_strokes(text);
         self.strokes(&strokes)?;
@@ -183,23 +212,6 @@ impl PenSink for PortalPointerSink {
         let strokes = crate::linux_keys::key_strokes(key, modifiers)
             .ok_or_else(|| crate::linux_keys::unknown_key(key))?;
         self.strokes(&strokes)
-    }
-
-    fn scroll_end(&mut self) -> Result<(), InjectError> {
-        self.pointer
-            .axis(0.0, 0.0, true)
-            .then_some(())
-            .ok_or_else(gone)
-    }
-
-    fn release(&mut self) -> Result<(), InjectError> {
-        let _ = self.tracker.step(PenState::OutOfRange);
-        let mut lifted = true;
-        for (id, _) in self.fingers.drain() {
-            lifted &= self.pointer.touch_up(u32::from(id));
-        }
-        self.button(false)?;
-        lifted.then_some(()).ok_or_else(gone)
     }
 }
 

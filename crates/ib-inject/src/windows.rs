@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::tracker::{PenTracker, Step};
-use crate::{InjectError, PenSink, TouchPoint};
+use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 use ib_protocol::TouchPhase;
 
 /// Windows reports pen pressure in `0..=1024`.
@@ -278,6 +278,33 @@ impl PenSink for WindowsPenSink {
         Ok(())
     }
 
+    fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
+        // A display that is gone leaves the pen on the main one, where
+        // the host's capture falls back too.
+        self.origin = monitor_origin(id).map_or((0.0, 0.0), |(x, y)| (f64::from(x), f64::from(y)));
+    }
+
+    fn release(&mut self) -> Result<(), InjectError> {
+        let leave = PenSample {
+            state: ib_protocol::PenState::OutOfRange,
+            ..PenSample::default()
+        };
+        for step in self.tracker.step(leave.state) {
+            self.inject(step, &leave, self.last_point)?;
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        Some(self)
+    }
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        Some(self)
+    }
+}
+
+impl PointerSink for WindowsPenSink {
     fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
         if frame.is_empty() {
             return Ok(());
@@ -364,30 +391,6 @@ impl PenSink for WindowsPenSink {
         send_inputs(&inputs)
     }
 
-    fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
-        // A display that is gone leaves the pen on the main one, where
-        // the host's capture falls back too.
-        self.origin = monitor_origin(id).map_or((0.0, 0.0), |(x, y)| (f64::from(x), f64::from(y)));
-    }
-
-    fn keyboard(&self) -> bool {
-        true
-    }
-
-    fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
-        send_inputs(&crate::windows_keys::text_inputs(text))
-    }
-
-    fn key(
-        &mut self,
-        key: ib_protocol::Key,
-        modifiers: ib_protocol::Modifiers,
-    ) -> Result<(), InjectError> {
-        let inputs = crate::windows_keys::key_inputs(key, modifiers)
-            .ok_or_else(|| crate::windows_keys::unknown_key(key))?;
-        send_inputs(&inputs)
-    }
-
     fn move_pointer(&mut self, at: DesktopPoint) -> Result<(), InjectError> {
         let at = DesktopPoint {
             x: at.x + self.origin.0,
@@ -412,16 +415,21 @@ impl PenSink for WindowsPenSink {
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )])
     }
+}
 
-    fn release(&mut self) -> Result<(), InjectError> {
-        let leave = PenSample {
-            state: ib_protocol::PenState::OutOfRange,
-            ..PenSample::default()
-        };
-        for step in self.tracker.step(leave.state) {
-            self.inject(step, &leave, self.last_point)?;
-        }
-        Ok(())
+impl KeySink for WindowsPenSink {
+    fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
+        send_inputs(&crate::windows_keys::text_inputs(text))
+    }
+
+    fn key(
+        &mut self,
+        key: ib_protocol::Key,
+        modifiers: ib_protocol::Modifiers,
+    ) -> Result<(), InjectError> {
+        let inputs = crate::windows_keys::key_inputs(key, modifiers)
+            .ok_or_else(|| crate::windows_keys::unknown_key(key))?;
+        send_inputs(&inputs)
     }
 }
 

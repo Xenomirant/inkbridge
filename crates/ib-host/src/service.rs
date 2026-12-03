@@ -9,7 +9,7 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ib_inject::{FakePenSink, PenSink};
+use ib_inject::{FakePenSink, KeySink, PenSink};
 use ib_session::PairingStore;
 use ib_transport::PairingOffer;
 
@@ -102,15 +102,15 @@ impl Service {
         };
         // Advertise what the backend actually delivers (probe it once).
         let (pen_features, keyboard) = if fake {
-            let sink = FakePenSink::default();
-            (sink.features(), sink.keyboard())
+            let mut sink = FakePenSink::default();
+            (sink.features(), sink.keys().is_some())
         } else {
             platform::pen_sink(region).map_or_else(
                 |e| {
                     tracing::warn!("{e}");
                     (ib_protocol::PenFeatures::default(), false)
                 },
-                |s| (s.features(), s.keyboard()),
+                |mut s| (s.features(), s.keys().is_some()),
             )
         };
         let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region)?;
@@ -199,9 +199,11 @@ impl PenSink for LoggingSink {
     fn name(&self) -> &'static str {
         "logging-fake"
     }
+
     fn features(&self) -> ib_protocol::PenFeatures {
         self.0.features()
     }
+
     fn emit(
         &mut self,
         s: &ib_protocol::PenSample,
@@ -210,17 +212,23 @@ impl PenSink for LoggingSink {
         tracing::info!(x = at.x, y = at.y, pressure = s.pressure, state = ?s.state, "pen");
         self.0.emit(s, at)
     }
+
     fn release(&mut self) -> Result<(), ib_inject::InjectError> {
         tracing::info!("pen released");
         self.0.release()
     }
-    fn keyboard(&self) -> bool {
-        true
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        Some(self)
     }
+}
+
+impl KeySink for LoggingSink {
     fn type_text(&mut self, text: &str) -> Result<(), ib_inject::InjectError> {
         tracing::info!(text, "typed");
         self.0.type_text(text)
     }
+
     fn key(
         &mut self,
         key: ib_protocol::Key,

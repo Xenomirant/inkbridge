@@ -20,7 +20,7 @@ use ib_geometry::{DesktopPoint, Region};
 use ib_protocol::{Buttons, Key, Modifiers, PenFeatures, PenSample, Tool, TouchPhase};
 
 use crate::tracker::{PenTracker, Step};
-use crate::{InjectError, PenSink, TouchPoint};
+use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 
 /// Pressure resolution reported to applications.
 const MAX_PRESSURE: i32 = 4096;
@@ -433,6 +433,47 @@ impl PenSink for UinputPenSink {
         Ok(())
     }
 
+    /// The desktop maps the devices onto that display (the host sets GNOME's
+    /// tablet mapping); positions are relative to its bounds from now on.
+    fn set_display(&mut self, _id: u64, bounds: Region) {
+        self.map = DeviceMap::new(bounds, (self.desktop.width, self.desktop.height));
+    }
+
+    fn release(&mut self) -> Result<(), InjectError> {
+        let lift = self.fingers.lift_all();
+        if !lift.is_empty()
+            && let Some(dev) = self.touch.as_mut()
+        {
+            dev.emit(&lift)
+                .map_err(|e| InjectError::Rejected(e.to_string()))?;
+        }
+        let leave = PenSample {
+            state: ib_protocol::PenState::OutOfRange,
+            tool: self.tool,
+            ..PenSample::default()
+        };
+        let at = self.last_at;
+        for step in self.tracker.step(leave.state) {
+            let ev = self.events(step, &leave, at);
+            self.emit_events(&ev)?;
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        Some(self)
+    }
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        if self.keyboard.is_ok() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl PointerSink for UinputPenSink {
     fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError> {
         // Content down → wheel up (positive); content right → scroll left.
         let wy = self.wheel_rest.1 + dy_px * WHEEL_PER_PX;
@@ -456,16 +497,19 @@ impl PenSink for UinputPenSink {
             .map_err(|e| InjectError::Rejected(e.to_string()))
     }
 
-    /// The desktop maps the devices onto that display (the host sets GNOME's
-    /// tablet mapping); positions are relative to its bounds from now on.
-    fn set_display(&mut self, _id: u64, bounds: Region) {
-        self.map = DeviceMap::new(bounds, (self.desktop.width, self.desktop.height));
+    fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
+        let map = self.map;
+        let ev = self.fingers.events(frame, &map);
+        if ev.is_empty() {
+            return Ok(());
+        }
+        self.touch_device()?
+            .emit(&ev)
+            .map_err(|e| InjectError::Rejected(e.to_string()))
     }
+}
 
-    fn keyboard(&self) -> bool {
-        self.keyboard.is_ok()
-    }
-
+impl KeySink for UinputPenSink {
     fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
         let (strokes, skipped) = crate::linux_keys::text_strokes(text);
         self.strokes(&strokes)?;
@@ -481,38 +525,6 @@ impl PenSink for UinputPenSink {
         let strokes = crate::linux_keys::key_strokes(key, modifiers)
             .ok_or_else(|| crate::linux_keys::unknown_key(key))?;
         self.strokes(&strokes)
-    }
-
-    fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
-        let map = self.map;
-        let ev = self.fingers.events(frame, &map);
-        if ev.is_empty() {
-            return Ok(());
-        }
-        self.touch_device()?
-            .emit(&ev)
-            .map_err(|e| InjectError::Rejected(e.to_string()))
-    }
-
-    fn release(&mut self) -> Result<(), InjectError> {
-        let lift = self.fingers.lift_all();
-        if !lift.is_empty()
-            && let Some(dev) = self.touch.as_mut()
-        {
-            dev.emit(&lift)
-                .map_err(|e| InjectError::Rejected(e.to_string()))?;
-        }
-        let leave = PenSample {
-            state: ib_protocol::PenState::OutOfRange,
-            tool: self.tool,
-            ..PenSample::default()
-        };
-        let at = self.last_at;
-        for step in self.tracker.step(leave.state) {
-            let ev = self.events(step, &leave, at);
-            self.emit_events(&ev)?;
-        }
-        Ok(())
     }
 }
 

@@ -413,7 +413,7 @@ impl<S: ib_inject::PenSink + ?Sized> CircleMover<S> {
         }
         self.last = Some(now);
         let at = self.point_at(now.duration_since(self.started));
-        self.sink.move_pointer(at)
+        self.sink.pointer().map_or(Ok(()), |p| p.move_pointer(at))
     }
 }
 
@@ -473,7 +473,7 @@ fn pointer(r: &mut Report, desktop: &crate::wayland::WaylandDesktop, display: ib
                 x: cx + half * (ax + (bx - ax) * t),
                 y: cy + half * (ay + (by - ay) * t),
             };
-            if let Err(e) = sink.move_pointer(at) {
+            if let Err(e) = sink.pointer().map_or(Ok(()), |p| p.move_pointer(at)) {
                 r.fail(&format!("moving the pointer: {e}"));
                 return;
             }

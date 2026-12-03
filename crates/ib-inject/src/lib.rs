@@ -82,6 +82,13 @@ pub enum InjectError {
     Rejected(String),
 }
 
+impl InjectError {
+    /// The backend has no such input (touch, typing…).
+    pub fn unsupported(what: &str) -> Self {
+        Self::Unavailable(format!("{what} not supported by this input backend"))
+    }
+}
+
 /// A destination for pen events on the host.
 ///
 /// Implementations must be cheap per call: `emit` runs on the dedicated
@@ -96,6 +103,29 @@ pub trait PenSink: Send {
     /// Injects one sanitised sample at a desktop position.
     fn emit(&mut self, sample: &PenSample, at: DesktopPoint) -> Result<(), InjectError>;
 
+    /// Puts the pen on another display (an id from the capture backend's
+    /// display list, with its size in pixels): desktop positions are
+    /// relative to it from now on. Backends that address the whole desktop
+    /// ignore this.
+    fn set_display(&mut self, _id: u64, _bounds: ib_geometry::Region) {}
+
+    /// Lifts the pen and leaves proximity. Called on disconnect, session end
+    /// and errors, so no button or contact can stay "stuck" on the desktop.
+    fn release(&mut self) -> Result<(), InjectError>;
+
+    /// Finger gestures and the pointer, if this backend has them.
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        None
+    }
+
+    /// Typing, if this backend can type.
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        None
+    }
+}
+
+/// Finger gestures and the mouse pointer.
+pub trait PointerSink: Send {
     /// Injects one multi-finger touch frame (all fingers of the gesture).
     /// The OS turns it into native panning, inertia and pinch-zoom.
     fn touch(&mut self, _frame: &[TouchPoint]) -> Result<(), InjectError> {
@@ -107,11 +137,7 @@ pub trait PenSink: Send {
     /// Scrolls the window under the pointer by a content movement in desktop
     /// pixels (positive `dy` = content moves down, i.e. scroll up; positive
     /// `dx` = content moves right, i.e. scroll left).
-    fn scroll(&mut self, _dx_px: f64, _dy_px: f64) -> Result<(), InjectError> {
-        Err(InjectError::Unavailable(
-            "scrolling not supported by this backend".into(),
-        ))
-    }
+    fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError>;
 
     /// The scroll gesture is over: the fingers lifted and any inertia has
     /// stopped. Backends whose OS models scrolls as gestures (the Wayland
@@ -120,41 +146,21 @@ pub trait PenSink: Send {
         Ok(())
     }
 
-    /// Puts the pen on another display (an id from the capture backend's
-    /// display list, with its size in pixels): desktop positions are
-    /// relative to it from now on. Backends that address the whole desktop
-    /// ignore this.
-    fn set_display(&mut self, _id: u64, _bounds: ib_geometry::Region) {}
-
-    /// Whether [`type_text`](Self::type_text) and [`key`](Self::key) work.
-    fn keyboard(&self) -> bool {
-        false
-    }
-
-    /// Types `text` into the focused window, as characters (independent of
-    /// the computer's keyboard layout). `\n` presses Enter.
-    fn type_text(&mut self, _text: &str) -> Result<(), InjectError> {
-        Err(InjectError::Unavailable(
-            "typing not supported by this backend".into(),
-        ))
-    }
-
-    /// Presses and releases `key` while holding `modifiers`.
-    fn key(&mut self, _key: Key, _modifiers: Modifiers) -> Result<(), InjectError> {
-        Err(InjectError::Unavailable(
-            "keys not supported by this backend".into(),
-        ))
-    }
-
     /// Moves the mouse pointer (so scrolling targets the window under the
     /// fingers).
     fn move_pointer(&mut self, _at: DesktopPoint) -> Result<(), InjectError> {
         Ok(())
     }
+}
 
-    /// Lifts the pen and leaves proximity. Called on disconnect, session end
-    /// and errors, so no button or contact can stay "stuck" on the desktop.
-    fn release(&mut self) -> Result<(), InjectError>;
+/// Typing on the computer.
+pub trait KeySink: Send {
+    /// Types `text` into the focused window, as characters (independent of
+    /// the computer's keyboard layout). `\n` presses Enter.
+    fn type_text(&mut self, text: &str) -> Result<(), InjectError>;
+
+    /// Presses and releases `key` while holding `modifiers`.
+    fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<(), InjectError>;
 }
 
 /// Records everything it receives. Used by tests and the loopback pipeline.
@@ -192,6 +198,21 @@ impl PenSink for FakePenSink {
         Ok(())
     }
 
+    fn release(&mut self) -> Result<(), InjectError> {
+        self.releases += 1;
+        Ok(())
+    }
+
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        Some(self)
+    }
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        Some(self)
+    }
+}
+
+impl PointerSink for FakePenSink {
     fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
         self.touch_frames.push(frame.to_vec());
         Ok(())
@@ -211,11 +232,9 @@ impl PenSink for FakePenSink {
         self.pointer_moves.push(at);
         Ok(())
     }
+}
 
-    fn keyboard(&self) -> bool {
-        true
-    }
-
+impl KeySink for FakePenSink {
     fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
         self.typed.push(text.to_owned());
         Ok(())
@@ -223,11 +242,6 @@ impl PenSink for FakePenSink {
 
     fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<(), InjectError> {
         self.keys.push((key, modifiers));
-        Ok(())
-    }
-
-    fn release(&mut self) -> Result<(), InjectError> {
-        self.releases += 1;
         Ok(())
     }
 }

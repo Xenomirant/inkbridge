@@ -21,7 +21,7 @@ use objc2_core_graphics::{
 use std::time::{Duration, Instant};
 
 use crate::tracker::{PenTracker, Step};
-use crate::{InjectError, PenSink};
+use crate::{InjectError, KeySink, PenSink, PointerSink};
 
 /// Any non-zero id; ties point events to the proximity event of our "tablet".
 const DEVICE_ID: i64 = 1;
@@ -389,6 +389,21 @@ impl PenSink for MacPenSink {
         self.apply(&steps, sample)
     }
 
+    fn release(&mut self) -> Result<(), InjectError> {
+        let steps = self.tracker.step(PenState::OutOfRange);
+        self.apply(&steps, &PenSample::default())
+    }
+
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        Some(self)
+    }
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        Some(self)
+    }
+}
+
+impl PointerSink for MacPenSink {
     fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError> {
         if !self.access.ready()? {
             return Ok(());
@@ -416,11 +431,9 @@ impl PenSink for MacPenSink {
         );
         Self::post(event.as_deref())
     }
+}
 
-    fn keyboard(&self) -> bool {
-        true
-    }
-
+impl KeySink for MacPenSink {
     fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
         if !self.access.ready()? {
             return Ok(());
@@ -452,11 +465,6 @@ impl PenSink for MacPenSink {
             self.post_key(s.code, s.down, s.flags, None)?;
         }
         Ok(())
-    }
-
-    fn release(&mut self) -> Result<(), InjectError> {
-        let steps = self.tracker.step(PenState::OutOfRange);
-        self.apply(&steps, &PenSample::default())
     }
 }
 

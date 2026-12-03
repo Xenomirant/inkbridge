@@ -11,7 +11,7 @@
 //!   #2077, fix in #2078), so only taps and keys work there until then.
 
 use ib_geometry::{DesktopPoint, Region};
-use ib_inject::{InjectError, PenSink, TouchPoint};
+use ib_inject::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 use ib_protocol::{Key, Modifiers, PenFeatures, PenSample};
 
 pub struct DisplaySink {
@@ -73,18 +73,6 @@ impl PenSink for DisplaySink {
         self.pen().emit(sample, at)
     }
 
-    fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
-        self.others().touch(frame)
-    }
-
-    fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError> {
-        self.others().scroll(dx_px, dy_px)
-    }
-
-    fn scroll_end(&mut self) -> Result<(), InjectError> {
-        self.others().scroll_end()
-    }
-
     fn set_display(&mut self, id: u64, bounds: Region) {
         if let Some(mut old) = self.extra.take() {
             let _ = old.release();
@@ -108,27 +96,65 @@ impl PenSink for DisplaySink {
         self.main.set_display(id, bounds);
     }
 
-    fn keyboard(&self) -> bool {
-        self.main.keyboard()
-    }
-
-    fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
-        self.others().type_text(text)
-    }
-
-    fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<(), InjectError> {
-        self.others().key(key, modifiers)
-    }
-
-    fn move_pointer(&mut self, at: DesktopPoint) -> Result<(), InjectError> {
-        self.pen().move_pointer(at)
-    }
-
     fn release(&mut self) -> Result<(), InjectError> {
         if let Some(extra) = self.extra.as_mut() {
             let _ = extra.release();
         }
         self.main.release()
+    }
+
+    fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
+        Some(self)
+    }
+
+    fn keys(&mut self) -> Option<&mut dyn KeySink> {
+        if self.main.keys().is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl PointerSink for DisplaySink {
+    fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
+        self.others()
+            .pointer()
+            .ok_or_else(|| InjectError::unsupported("touch"))?
+            .touch(frame)
+    }
+
+    fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError> {
+        self.others()
+            .pointer()
+            .ok_or_else(|| InjectError::unsupported("scrolling"))?
+            .scroll(dx_px, dy_px)
+    }
+
+    fn scroll_end(&mut self) -> Result<(), InjectError> {
+        self.others()
+            .pointer()
+            .map_or(Ok(()), PointerSink::scroll_end)
+    }
+
+    fn move_pointer(&mut self, at: DesktopPoint) -> Result<(), InjectError> {
+        self.pen().pointer().map_or(Ok(()), |p| p.move_pointer(at))
+    }
+}
+
+impl KeySink for DisplaySink {
+    fn type_text(&mut self, text: &str) -> Result<(), InjectError> {
+        self.others()
+            .keys()
+            .ok_or_else(|| InjectError::unsupported("typing"))?
+            .type_text(text)
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<(), InjectError> {
+        self.others()
+            .keys()
+            .ok_or_else(|| InjectError::unsupported("keys"))?
+            .key(key, modifiers)
     }
 }
 
