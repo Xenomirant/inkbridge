@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
         // memory): carry on where the user was.
         if (savedInstanceState == null && SessionHolder.session == null) {
             storage.openPad?.let { code ->
-                val name = storage.hosts().firstOrNull { it.code == code }?.name ?: "computer"
+                val name = Core.client(this).pairedHosts().firstOrNull { it.code == code }?.name ?: "computer"
                 connect(code, pair = false, label = name)
             }
         }
@@ -72,38 +72,20 @@ class MainActivity : ComponentActivity() {
      * between the paired ones.
      */
     private fun startUsbWatcher() {
-        val hosts = storage.hosts()
-        if (hosts.isEmpty()) return
+        val client = Core.client(this)
+        if (client.pairedHosts().isEmpty()) return
         if (usbWatching) return
         usbWatching = true
-        val identity = runCatching { storage.identity() }.getOrNull() ?: return
         val metrics = resources.displayMetrics
+        val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
         thread(name = "inkbridge-usb") {
-            var announced = false
-            var turn = 0
             while (usbWatching) {
-                val ip = UsbLink.tetherAddress()
-                if (ip == null || busy) {
-                    announced = false
-                    Thread.sleep(1000)
-                    continue
-                }
-                if (!announced) {
-                    announced = true
-                    runOnUiThread { if (!busy) status.text = "USB cable connected — waiting for the computer…" }
-                }
-                val code = hosts[turn++ % hosts.size].code
-                val session = synchronized(UsbLink.listening) {
-                    if (!usbWatching) return@thread
-                    runCatching {
-                        Session.acceptUsb(
-                            code, identity, deviceName(), ip, 2000u,
-                            VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels),
-                        )
-                    }.getOrNull()
-                } ?: continue
+                if (busy) { Thread.sleep(500); continue }
+                // The core listens on the tethering link while one is up.
+                val session = client.waitUsb(screen, 2000u) ?: continue
+                if (!usbWatching || busy) { SessionHolder.release(session); return@thread }
                 usbWatching = false
-                runOnUiThread { onConnected(session, code) }
+                runOnUiThread { onConnected(session) }
             }
         }
     }
@@ -166,11 +148,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refresh() {
-        val hosts = storage.hosts()
+        val hosts = Core.client(this).pairedHosts()
         hostList.removeAllViews()
         val gap = with(Ui) { dp(10f) }
         for (host in hosts) {
-            val card = Ui.card(this, host.name, HostCards.detail(host.lastUsedMs, System.currentTimeMillis())) {
+            val card = Ui.card(this, host.name, HostCards.detail(host.lastUsedMs.toLong(), System.currentTimeMillis())) {
                 if (!busy) connect(host.code, pair = false, label = host.name)
             }.apply {
                 alpha = if (busy) 0.5f else 1f
@@ -205,10 +187,14 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Long-press on a computer: remove its pairing from this tablet. */
-    private fun confirmForget(host: PairedHost) {
+    private fun confirmForget(host: org.inkbridge.core.PairedHost) {
         AlertDialog.Builder(this)
             .setMessage("Forget ${host.name}? You can pair again by scanning its QR code.")
-            .setPositiveButton("Forget") { _, _ -> storage.forget(host.fingerprint); refresh() }
+            .setPositiveButton("Forget") { _, _ ->
+                runCatching { Core.client(this).forget(host.fingerprint) }
+                storage.forgetOpenPad(host.fingerprint)
+                refresh()
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -226,29 +212,27 @@ class MainActivity : ComponentActivity() {
         status.text = if (pair) "Pairing with $label…" else "Connecting to $label…"
         refresh()
         val metrics = resources.displayMetrics
-        val identity = runCatching { storage.identity() }.getOrElse { fail(it); return }
+        val client = Core.client(this)
         thread(name = "inkbridge-connect") {
+            // The network and the USB cable at once; the first to answer is used.
             val result = runCatching {
-                Session.connect(
-                    code, identity, deviceName(), pair,
-                    VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels),
-                )
+                client.connect(code, pair, VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels))
             }
             runOnUiThread {
                 busy = false
-                result.onSuccess { session -> onConnected(session, code) }.onFailure { fail(it) }
+                result.onSuccess { session -> onConnected(session) }.onFailure { fail(it) }
                 refresh()
             }
         }
     }
 
-    private fun onConnected(session: Session, code: String) {
+    private fun onConnected(session: Session) {
         val host = session.host()
-        storage.remember(code, host.name)
         SessionHolder.close()
         SessionHolder.session = session
-        SessionHolder.code = code
-        storage.openPad = code
+        // The code of the computer, to reopen its pad after an app restart.
+        val fingerprint = session.computerFingerprint()
+        storage.openPad = Core.client(this).pairedHosts().firstOrNull { it.fingerprint == fingerprint }?.code
         status.text = "Connected to ${host.name}" + if (host.usb) " over USB" else ""
         startActivity(Intent(this, PadActivity::class.java))
     }

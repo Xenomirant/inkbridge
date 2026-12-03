@@ -8,9 +8,6 @@ object SessionHolder {
     @Volatile
     var session: Session? = null
 
-    /** The pairing code the session was made with, to connect again if it drops. */
-    @Volatile
-    var code: String? = null
 
     /** Ends the current session in the background (disconnect briefly blocks). */
     fun close() {

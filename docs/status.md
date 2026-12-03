@@ -226,6 +226,15 @@ Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:
 - To check: the pen on the Mac, USB, first-connection delay (iPadOS asks for local-network access
   on the first connection), rotation.
 
+## Shared client core (ADR-0010, 2026-12-04)
+Both tablet apps now use the core's `Client` (identity, paired computers, connecting by any link,
+waiting for USB, reconnecting, moving onto the cable) and `PenInput` (picture area, tilt
+conventions, pen states and transitions, scroll versus pinch). The apps keep UI, video, raw input
+reading and platform extras (Android's hand-based tilt direction, its zoomable view, local ink).
+Android: about 2,280 → 1,980 lines; iPad: 1,240 → 1,030. Existing identities and paired computers are
+imported once. Checked on the iPad (reconnected over USB without pairing again); the Android app
+builds and passes its tests but hasn't run on the tablet since.
+
 ## Open issues
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
 - Possible brief flicker on the tablet after switching the View (zoom) mode.

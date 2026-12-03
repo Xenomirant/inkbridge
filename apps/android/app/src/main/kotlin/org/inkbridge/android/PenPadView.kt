@@ -9,13 +9,12 @@ import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
 import androidx.input.motionprediction.MotionEventPredictor
-import kotlin.math.abs
 import kotlin.math.hypot
-import org.inkbridge.core.Finger
-import org.inkbridge.core.FingerPhase
 import org.inkbridge.core.PenContact
+import org.inkbridge.core.PenInput
+import org.inkbridge.core.RawFinger
 import org.inkbridge.core.Session
-import org.inkbridge.core.StylusSample
+import org.inkbridge.core.inkFadeMs
 
 /**
  * Full-screen writing surface. Captures the stylus at full sample rate,
@@ -29,18 +28,12 @@ import org.inkbridge.core.StylusSample
 class PenPadView(context: Context, private val session: Session) : View(context) {
 
     private companion object {
-        /** Movement before a two-finger gesture is classified (libinput uses a few mm). */
-        const val GESTURE_SLOP_MM = 4f
-
-        /** Local ink stays this long after a stroke, covering the round trip. */
-        const val INK_FADE_MS = 700L
 
         /** Longest predicted extension drawn ahead of the pen tip. */
         const val MAX_PREDICTION_MM = 3f
     }
 
-    /** Aspect of the desktop region currently mapped to this tablet. */
-    private var hostAspect: Float = session.host().let { aspectOf(it.regionWidth, it.regionHeight) }
+    /** Where the computer's picture is in this view (the core decides). */
     private val area = RectF()
     private var ink: Bitmap? = null
     private var inkCanvas: Canvas? = null
@@ -51,31 +44,10 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     private var lastX = Float.NaN
     private var lastY = Float.NaN
 
-    /**
-     * Two-finger gesture, recognised like touchpad drivers do (libinput):
-     * nothing is sent until the motion is unambiguous (> [GESTURE_SLOP_MM]),
-     * then the gesture is locked as PAN or ZOOM until the fingers lift.
-     */
-    private enum class Mode { NONE, UNDECIDED, PAN, ZOOM }
-    private var mode = Mode.NONE
-    private var pidA = -1
-    private var pidB = -1
-    private var startAx = 0f; private var startAy = 0f
-    private var startBx = 0f; private var startBy = 0f
-    private var lastFrame: List<Finger> = emptyList()
-    /** Last centroid sent while scrolling (view pixels). */
-    private var lastCx = 0f
-    private var lastCy = 0f
     private val pxPerMm = resources.displayMetrics.xdpi / 25.4f
 
-    /** Last state sent reliably; a change triggers a transition message. */
-    private var lastContact: PenContact? = null
-    private var lastEraser = false
-    private var lastBarrel = false
-
-    /** Android ends hover just before a pen-down; delay "out of range" briefly so it isn't sent for every stroke. */
-    private val outOfRange = Runnable { emit(listOf(lastSampleAs(PenContact.OUT_OF_RANGE) ?: return@Runnable)) }
-    private var lastSample: StylusSample? = null
+    /** Pen and fingers, handled by the core like on every client. */
+    private val input = PenInput(session)
 
     /** Called whenever the active (letterboxed) area moves or resizes. */
     var onAreaChanged: ((RectF) -> Unit)? = null
@@ -123,7 +95,6 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         val r = RectF(x.toFloat(), y.toFloat(), x.toFloat() + width.toFloat(), y.toFloat() + height.toFloat())
         if (r == region) return
         region = r
-        hostAspect = aspectOf(width, height)
         layoutArea() // also resets any view-gesture preview
         clearInk()
     }
@@ -139,7 +110,7 @@ class PenPadView(context: Context, private val session: Session) : View(context)
      * of the desktop instead of scrolling/zooming inside apps.
      */
     var viewMode = false
-        set(v) { field = v; endViewGesture(commit = false); endGesture(FingerPhase.CANCEL) }
+        set(v) { field = v; endViewGesture(commit = false); input.fingersCancelled(nowUs()) }
 
     /** Live preview while a view gesture runs: the view being selected (desktop px). */
     var onViewPreview: ((RectF) -> Unit)? = null
@@ -215,17 +186,12 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     private fun layoutArea() {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        if (w / h > hostAspect) {
-            val aw = h * hostAspect; area.set((w - aw) / 2, 0f, (w + aw) / 2, h)
-        } else {
-            val ah = w / hostAspect; area.set(0f, (h - ah) / 2, w, (h + ah) / 2)
-        }
+        input.setView(w, h, pxPerMm)
+        val a = input.area()
+        area.set(a.x, a.y, a.x + a.width, a.y + a.height)
         onAreaChanged?.invoke(RectF(area))
         invalidate()
     }
-
-    private fun aspectOf(w: UInt, h: UInt): Float =
-        if (w == 0u || h == 0u) 16f / 9f else w.toFloat() / h.toFloat()
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawRect(area, framePaint)
@@ -241,8 +207,6 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             onPenDown?.invoke()
             removeCallbacks(fadeInk)
-            cancelGesture() // the pen wins over resting fingers
-            removeCallbacks(outOfRange)
             requestUnbufferedDispatch(ev) // full sample rate, no 60 Hz batching
         }
         val contact = when (ev.actionMasked) {
@@ -251,12 +215,12 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             MotionEvent.ACTION_CANCEL -> PenContact.OUT_OF_RANGE
             else -> return true
         }
-        val samples = StylusMapper.samples(ev, i, area, contact)
-        emit(samples)
+        // The core cancels any finger gesture when the pen touches.
+        input.pen(StylusMapper.samples(ev, i, contact))
         if (inkLayer != null) predictor.record(ev)
         drawLocal(ev, i, contact)
         drawPrediction(ev, i, contact)
-        if (videoMode && contact != PenContact.CONTACT) postDelayed(fadeInk, INK_FADE_MS)
+        if (videoMode && contact != PenContact.CONTACT) postDelayed(fadeInk, inkFadeMs().toLong())
         return true
     }
 
@@ -269,116 +233,29 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     private fun onFingers(ev: MotionEvent): Boolean {
         if (viewMode) return onViewFingers(ev)
         val action = ev.actionMasked
+        val t = StylusMapper.timestampUs(ev, -1).toULong()
+        if (action == MotionEvent.ACTION_CANCEL) { input.fingersCancelled(t); return true }
         val leaving = if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) ev.actionIndex else -1
-        val down = (0 until ev.pointerCount).filter {
-            ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER && it != leaving
-        }
-        if (mode == Mode.NONE) {
-            if (down.size >= 2 && action != MotionEvent.ACTION_CANCEL) {
-                pidA = ev.getPointerId(down[0]); pidB = ev.getPointerId(down[1])
-                startAx = ev.getX(down[0]); startAy = ev.getY(down[0])
-                startBx = ev.getX(down[1]); startBy = ev.getY(down[1])
-                mode = Mode.UNDECIDED
-            }
-            return true
-        }
-        val ia = ev.findPointerIndex(pidA)
-        val ib = ev.findPointerIndex(pidB)
-        val lost = ia < 0 || ib < 0 || ia == leaving || ib == leaving
-        if (action == MotionEvent.ACTION_CANCEL) { endGesture(FingerPhase.CANCEL); return true }
-        if (lost) { endGesture(FingerPhase.UP); return true }
-
-        val ax = ev.getX(ia); val ay = ev.getY(ia); val bx = ev.getX(ib); val by = ev.getY(ib)
-        if (mode == Mode.UNDECIDED) {
-            val translation = hypot((ax + bx - startAx - startBx) / 2, (ay + by - startAy - startBy) / 2)
-            val spreadChange = abs(hypot(bx - ax, by - ay) - hypot(startBx - startAx, startBy - startAy))
-            if (maxOf(translation, spreadChange) < GESTURE_SLOP_MM * pxPerMm) return true
-            mode = if (spreadChange > translation) Mode.ZOOM else Mode.PAN
-            if (mode == Mode.ZOOM) {
-                send(listOf(wire(0, startAx, startAy, FingerPhase.DOWN), wire(1, startBx, startBy, FingerPhase.DOWN)))
-            } else {
-                // Scrolling starts from where the fingers first touched.
-                lastCx = (startAx + startBx) / 2; lastCy = (startAy + startBy) / 2
-            }
-        }
-        if (mode == Mode.PAN) {
-            // Touchpad-style scroll: the centroid's movement, with the event
-            // time so the computer can compute speed (acceleration, inertia).
-            val cx = (ax + bx) / 2; val cy = (ay + by) / 2
-            sendScroll(cx, cy, cx - lastCx, cy - lastCy, StylusMapper.timestampUs(ev, -1), end = false)
-            lastCx = cx; lastCy = cy
-        } else {
-            send(listOf(wire(0, ax, ay, FingerPhase.MOVE), wire(1, bx, by, FingerPhase.MOVE)))
-        }
+        val touching = (0 until ev.pointerCount)
+            .filter { ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER && it != leaving }
+            .map { RawFinger(ev.getPointerId(it).toUInt(), ev.getX(it), ev.getY(it)) }
+        input.fingers(touching, t)
         return true
     }
 
-    private fun sendScroll(cx: Float, cy: Float, dx: Float, dy: Float, tUs: Long, end: Boolean) {
-        if (area.width() <= 0f) return
-        runCatching {
-            session.sendScroll(
-                ((cx - area.left) / area.width()).coerceIn(0f, 1f),
-                ((cy - area.top) / area.height()).coerceIn(0f, 1f),
-                dx / area.width(), dy / area.height(), tUs.toULong(), end,
-            )
-        }
-    }
-
-    /** Lifts (or cancels) both fingers where they were last sent. */
-    private fun endGesture(phase: FingerPhase) {
-        when (mode) {
-            // Lift: the computer decides whether to coast (inertia). A cancel
-            // (pen touched down) is a lift too; the pen stops any inertia.
-            Mode.PAN -> sendScroll(lastCx, lastCy, 0f, 0f, android.os.SystemClock.uptimeMillis() * 1000, end = true)
-            Mode.ZOOM -> send(lastFrame.map { it.copy(phase = phase) })
-            else -> {}
-        }
-        mode = Mode.NONE
-        lastFrame = emptyList()
-    }
-
-    /** Cancels an active gesture (no tap or click), e.g. when the pen touches down. */
-    private fun cancelGesture() = endGesture(FingerPhase.CANCEL)
-
-    private fun wire(id: Int, x: Float, y: Float, phase: FingerPhase) = Finger(
-        id = id.toUByte(),
-        x = ((x - area.left) / area.width()).coerceIn(0f, 1f),
-        y = ((y - area.top) / area.height()).coerceIn(0f, 1f),
-        phase = phase,
-    )
-
-    private fun send(frame: List<Finger>) {
-        if (frame.isEmpty() || area.width() <= 0f) return
-        runCatching { session.sendTouch(frame) }
-        lastFrame = frame.filter { it.phase == FingerPhase.DOWN || it.phase == FingerPhase.MOVE }
-    }
+    private fun nowUs(): ULong = (android.os.SystemClock.uptimeMillis() * 1000).toULong()
 
     override fun onHoverEvent(ev: MotionEvent): Boolean {
         val i = StylusMapper.stylusIndex(ev)
         if (i < 0) return false
         when (ev.actionMasked) {
-            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                removeCallbacks(outOfRange)
-                emit(StylusMapper.samples(ev, i, area, PenContact.HOVER))
-            }
-            MotionEvent.ACTION_HOVER_EXIT -> postDelayed(outOfRange, 60)
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                input.pen(StylusMapper.samples(ev, i, PenContact.HOVER))
+            // Android ends hover just before a pen-down: the core waits a moment.
+            MotionEvent.ACTION_HOVER_EXIT -> input.penAway()
         }
         return true
     }
-
-    private fun emit(samples: List<StylusSample>) {
-        if (samples.isEmpty()) return
-        runCatching { session.sendPen(samples) }
-        val last = samples.last()
-        lastSample = last
-        if (last.contact != lastContact || last.eraser != lastEraser || last.barrelButton != lastBarrel) {
-            runCatching { session.sendTransition(last) }
-            lastContact = last.contact; lastEraser = last.eraser; lastBarrel = last.barrelButton
-        }
-    }
-
-    private fun lastSampleAs(contact: PenContact): StylusSample? =
-        lastSample?.copy(contact = contact, pressure = 0f, tUs = lastSample!!.tUs + 1u)
 
     /**
      * Draws a short predicted extension beyond the last real point (video

@@ -90,7 +90,6 @@ class PadActivity : ComponentActivity() {
             }
             if (!s.isConnected()) {
                 status("Connection lost, reconnecting…", warning = true)
-                reconnect()
                 return
             }
             val host = s.host()
@@ -265,108 +264,35 @@ class PadActivity : ComponentActivity() {
             .show()
     }
 
-    @Volatile private var reconnecting = false
+    @Volatile private var keeping = false
 
     /**
-     * The connection dropped (the computer's app restarted, Wi-Fi blinked):
-     * keep trying to get it back while the pad is on screen, then rebuild
-     * the pad around the new session. Over the USB cable link the computer
-     * dials the tablet; otherwise the tablet dials the computer.
+     * While the pad is on screen, the core keeps the session going: it
+     * reconnects when the connection drops (the computer's app restarted,
+     * Wi-Fi blinked) and moves a Wi-Fi session onto the USB cable when the
+     * computer answers there. A new session rebuilds the pad.
      */
-    private fun reconnect() {
-        if (reconnecting) return
-        val code = SessionHolder.code ?: return
-        val dead = SessionHolder.session ?: return
-        val identity = runCatching { Storage(this).identity() }.getOrNull() ?: return
+    private fun keepSession() {
+        if (keeping) return
+        val current = SessionHolder.session ?: return
         val metrics = resources.displayMetrics
-        reconnecting = true
-        thread(name = "inkbridge-reconnect") {
-            var fresh: org.inkbridge.core.Session? = null
-            // Stops too when the session was replaced meanwhile: the computer moved it onto the
-            // USB cable (watchUsb), which is what closed the old one.
-            val replaced = { SessionHolder.session !== dead }
-            while (reconnecting && fresh == null && !replaced()) {
-                val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
-                fresh = Reconnect.attempt(
-                    UsbLink.tetherAddress(),
-                    { ip ->
-                        synchronized(UsbLink.listening) {
-                            if (replaced()) return@synchronized null
-                            runCatching {
-                                org.inkbridge.core.Session.acceptUsb(code, identity, deviceName(), ip, USB_WAIT_MS, screen)
-                            }.getOrNull()
-                        }
-                    },
-                    {
-                        if (replaced()) return@attempt null
-                        runCatching {
-                            org.inkbridge.core.Session.connect(code, identity, deviceName(), false, screen)
-                        }.getOrNull()
-                    },
-                )
-                if (fresh == null && !replaced()) Thread.sleep(RETRY_MS)
-            }
-            val session = fresh ?: return@thread
-            runOnUiThread {
-                // Only if the pad is still showing the session that dropped.
-                if (reconnecting && SessionHolder.session === dead) {
-                    SessionHolder.session = session
-                    recreate()
-                } else {
-                    SessionHolder.release(session)
-                }
-                reconnecting = false
-            }
-        }
-    }
-
-    @Volatile private var watchingUsb = false
-
-    /**
-     * Wi-Fi session → USB: while the session runs over Wi-Fi and the USB cable link is up, wait
-     * for the computer to dial over the cable. It does every few seconds and, once through,
-     * ends the Wi-Fi session; the pad then carries on over the cable.
-     */
-    private fun watchUsb() {
-        if (watchingUsb) return
-        val code = SessionHolder.code ?: return
-        val identity = runCatching { Storage(this).identity() }.getOrNull() ?: return
-        val metrics = resources.displayMetrics
-        watchingUsb = true
-        thread(name = "inkbridge-usb-watch") {
-            while (watchingUsb) {
-                val current = SessionHolder.session
-                val ip = UsbLink.tetherAddress()
-                val onWifi = current != null && runCatching { !current.host().usb }.getOrDefault(false)
-                if (!onWifi || ip == null || reconnecting) {
-                    Thread.sleep(RETRY_MS)
-                    continue
-                }
-                val started = android.os.SystemClock.uptimeMillis()
-                val moved = synchronized(UsbLink.listening) {
-                    if (!watchingUsb || SessionHolder.session !== current) return@synchronized false
-                    val fresh = runCatching {
-                        val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
-                        org.inkbridge.core.Session.acceptUsb(code, identity, deviceName(), ip, USB_WAIT_MS, screen)
-                    }.getOrNull() ?: return@synchronized false
-                    // Swapped before the lock is let go, so a reconnect that the closing Wi-Fi
-                    // session started sees it and stands down.
-                    if (SessionHolder.session === current) {
-                        SessionHolder.session = fresh
-                        true
+        val client = Core.client(this)
+        keeping = true
+        thread(name = "inkbridge-keeper") {
+            val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
+            while (keeping && SessionHolder.session === current) {
+                val better = client.betterSession(current, screen, KEEPER_WAIT_MS) ?: continue
+                runOnUiThread {
+                    if (keeping && SessionHolder.session === current) {
+                        SessionHolder.session = better
+                        recreate()
                     } else {
-                        SessionHolder.release(fresh)
-                        false
+                        SessionHolder.release(better)
                     }
                 }
-                if (moved) {
-                    watchingUsb = false
-                    runOnUiThread { recreate() }
-                    return@thread
-                }
-                // A wait that ended at once (the port was busy) shouldn't spin.
-                if (android.os.SystemClock.uptimeMillis() - started < RETRY_MS) Thread.sleep(RETRY_MS)
+                break
             }
+            keeping = false
         }
     }
 
@@ -382,26 +308,24 @@ class PadActivity : ComponentActivity() {
         super.onStart()
         runCatching { wifiLock.acquire() }
         info.post(ticker)
-        watchUsb()
+        keepSession()
     }
 
     override fun onStop() {
         super.onStop()
         runCatching { wifiLock.release() }
         info.removeCallbacks(ticker)
-        reconnecting = false
-        watchingUsb = false
+        keeping = false
     }
 
     private companion object {
-        const val RETRY_MS = 1000L
+        /** One round of the keeper: how long the core waits for a better link. */
+        const val KEEPER_WAIT_MS = 1500u
 
         /** How see-through the bars are while the pen draws, and for how long after. */
         const val DIMMED = 0.15f
         const val RESTORE_MS = 1500L
 
-        /** How long one round waits for the computer to dial over USB. */
-        const val USB_WAIT_MS = 2000u
     }
 
     private fun hideSystemBars() {

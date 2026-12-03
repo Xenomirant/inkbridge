@@ -669,6 +669,11 @@ impl Session {
             .map_err(|_| InkbridgeError::Transport("session closed".into()))
     }
 
+    /// The computer's certificate fingerprint (hex), as in [`PairedHost`].
+    pub fn computer_fingerprint(&self) -> String {
+        self.host_fingerprint().to_hex()
+    }
+
     /// Whether the computer streams its screen in this session.
     pub fn has_video(&self) -> bool {
         self.video.is_some()

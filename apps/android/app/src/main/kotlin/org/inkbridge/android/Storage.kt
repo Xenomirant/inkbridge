@@ -3,46 +3,38 @@ package org.inkbridge.android
 import android.content.Context
 import android.util.Base64
 import org.inkbridge.core.DeviceIdentity
-import org.inkbridge.core.generateIdentity
+import org.inkbridge.core.Client
 import org.inkbridge.core.parsePairingCode
 
 /**
- * App-private persistence: this tablet's identity and the computers it is
- * paired with. Stored in private app storage (not readable by other apps;
- * backups are disabled in the manifest).
+ * The app's own settings (drawing hand, the pad to reopen) in private app
+ * storage. The identity and paired computers live in the core ([Core]).
  */
 class Storage(context: Context) {
     private val prefs = context.getSharedPreferences("inkbridge", Context.MODE_PRIVATE)
 
-    /** This tablet's identity, created on first use. */
-    fun identity(): DeviceIdentity {
+    /**
+     * Versions before the core kept the data stored the identity and paired
+     * computers here: hand them to the core once, so computers still know
+     * this tablet.
+     */
+    fun moveToCore(client: Client) {
+        if (prefs.getBoolean(KEY_MOVED, false)) return
         val cert = prefs.getString(KEY_CERT, null)
         val key = prefs.getString(KEY_KEY, null)
-        if (cert != null && key != null) return DeviceIdentity(decode(cert), decode(key))
-        val id = generateIdentity()
-        prefs.edit().putString(KEY_CERT, encode(id.certDer)).putString(KEY_KEY, encode(id.keyDer)).apply()
-        return id
+        if (cert != null && key != null) {
+            runCatching { client.importIdentity(DeviceIdentity(decode(cert), decode(key))) }
+        }
+        val hosts = prefs.getString(KEY_HOSTS, null)?.let(PairedHosts::decode)
+            // The oldest versions kept a single pairing.
+            ?: prefs.getString(KEY_CODE, null)?.let { listOf(PairedHost(it, prefs.getString(KEY_NAME, null) ?: "computer", "", System.currentTimeMillis())) }
+            ?: emptyList()
+        hosts.forEach { h -> runCatching { client.importHost(h.code, h.name, h.lastUsedMs.toULong()) } }
+        prefs.edit().putBoolean(KEY_MOVED, true).apply()
     }
 
-    /**
-     * Paired computers, most recently used first. Pairings unused for
-     * [PairedHosts.EXPIRY_MS] are dropped here.
-     */
-    fun hosts(nowMs: Long = System.currentTimeMillis()): List<PairedHost> {
-        val stored = prefs.getString(KEY_HOSTS, null)?.let(PairedHosts::decode) ?: migrate(nowMs)
-        val current = PairedHosts.current(stored, nowMs)
-        if (current != stored) save(current)
-        return current
-    }
-
-    /** Records a successful pairing or connection to a computer. */
-    fun remember(code: String, name: String, nowMs: Long = System.currentTimeMillis()) {
-        val fingerprint = runCatching { parsePairingCode(code).hostFingerprint }.getOrNull() ?: return
-        save(PairedHosts.remember(hosts(nowMs), PairedHost(code, name, fingerprint, nowMs)))
-    }
-
-    fun forget(fingerprint: String) {
-        save(PairedHosts.forget(hosts(), fingerprint))
+    /** Forgets [fingerprint]'s open pad too. */
+    fun forgetOpenPad(fingerprint: String) {
         val open = openPad
         if (open != null && runCatching { parsePairingCode(open).hostFingerprint }.getOrNull() == fingerprint) {
             openPad = null
@@ -63,18 +55,6 @@ class Storage(context: Context) {
         get() = prefs.getString(KEY_HAND, null)?.let { v -> Hand.entries.firstOrNull { it.name == v } }
         set(value) = prefs.edit().putString(KEY_HAND, value?.name).apply()
 
-    private fun save(hosts: List<PairedHost>) =
-        prefs.edit().putString(KEY_HOSTS, PairedHosts.encode(hosts)).apply()
-
-    /** Versions before the list kept a single pairing: carry it over. */
-    private fun migrate(nowMs: Long): List<PairedHost> {
-        val code = prefs.getString(KEY_CODE, null) ?: return emptyList()
-        val fingerprint = runCatching { parsePairingCode(code).hostFingerprint }.getOrNull() ?: return emptyList()
-        val name = prefs.getString(KEY_NAME, null) ?: "computer"
-        return listOf(PairedHost(code, name, fingerprint, nowMs))
-    }
-
-    private fun encode(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
     private fun decode(s: String) = Base64.decode(s, Base64.NO_WRAP)
 
     private companion object {
@@ -85,5 +65,6 @@ class Storage(context: Context) {
         const val KEY_OPEN_PAD = "open_pad"
         const val KEY_HAND = "hand"
         const val KEY_HOSTS = "paired.hosts"
+        const val KEY_MOVED = "moved_to_core"
     }
 }
