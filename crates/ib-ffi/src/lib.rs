@@ -29,7 +29,11 @@ use tokio::sync::mpsc;
 uniffi::setup_scaffolding!();
 
 mod apple;
+mod client;
+mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
+pub use client::{Client, PairedHost};
+pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt, ink_fade_ms};
 
 // ----- Errors ---------------------------------------------------------------
 
@@ -412,39 +416,7 @@ impl Session {
             PairingOffer::parse(&code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
         let runtime = new_runtime()?;
         let identity = Identity::from_der(identity.cert_der, identity.key_der);
-        let (keep, connection) = runtime.block_on(async {
-            let endpoint = ClientEndpoint::new(identity)
-                .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
-            let mut last_error = String::from("no addresses in pairing code");
-            // A USB cable with `adb reverse` (the host's --adb option) brings
-            // the computer to this tablet's own loopback, over TCP only.
-            // Nothing listening there is refused at once.
-            if let Some(port) = offer.addrs.first().map(std::net::SocketAddr::port) {
-                let adb = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-                if let Ok(Ok(c)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    endpoint.connect_tcp(adb, offer.fingerprint),
-                )
-                .await
-                {
-                    return Ok((KeepAlive::Client(endpoint), c));
-                }
-            }
-            for addr in &offer.addrs {
-                // QUIC, or TCP where UDP doesn't get through.
-                match tokio::time::timeout(
-                    Duration::from_secs(3),
-                    endpoint.connect_any(*addr, offer.fingerprint),
-                )
-                .await
-                {
-                    Ok(Ok(c)) => return Ok((KeepAlive::Client(endpoint), c)),
-                    Ok(Err(e)) => last_error = format!("{addr}: {e}"),
-                    Err(_) => last_error = format!("{addr}: timed out"),
-                }
-            }
-            Err(InkbridgeError::Unreachable(last_error))
-        })?;
+        let (keep, connection) = runtime.block_on(dial_network(&offer, identity))?;
         let pairing = pair.then(|| (offer.secret.0, device_name.clone()));
         Self::establish(runtime, keep, connection, device_name, pairing, screen)
     }
@@ -469,19 +441,9 @@ impl Session {
             .map_err(|_| InkbridgeError::Transport(format!("not an IP address: {bind_ip}")))?;
         let runtime = new_runtime()?;
         let identity = Identity::from_der(identity.cert_der, identity.key_der);
-        let (keep, connection) = runtime.block_on(async {
-            let addr = std::net::SocketAddr::new(ip, ib_protocol::DEFAULT_PORT);
-            let listener = UsbListener::bind(&identity, addr, offer.fingerprint)
-                .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
-            let wait = Duration::from_millis(u64::from(timeout_ms));
-            match tokio::time::timeout(wait, listener.accept()).await {
-                Ok(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
-                Ok(Some(Err(e))) => Err(InkbridgeError::Transport(e.to_string())),
-                Ok(None) | Err(_) => {
-                    Err(InkbridgeError::Unreachable("no computer on USB yet".into()))
-                }
-            }
-        })?;
+        let wait = Duration::from_millis(u64::from(timeout_ms));
+        let (keep, connection) =
+            runtime.block_on(listen_tether(&identity, ip, offer.fingerprint, wait))?;
         Self::establish(runtime, keep, connection, device_name, None, screen)
     }
 
@@ -505,17 +467,9 @@ impl Session {
             PairingOffer::parse(&code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
         let runtime = new_runtime()?;
         let identity = Identity::from_der(identity.cert_der, identity.key_der);
-        let (keep, connection) = runtime.block_on(async {
-            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
-            let listener = UsbmuxListener::bind(&identity, addr, offer.fingerprint)
-                .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
-            let wait = Duration::from_millis(u64::from(timeout_ms));
-            match tokio::time::timeout(wait, listener.accept()).await {
-                Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
-                Ok(Err(e)) => Err(InkbridgeError::Transport(e.to_string())),
-                Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
-            }
-        })?;
+        let wait = Duration::from_millis(u64::from(timeout_ms));
+        let (keep, connection) =
+            runtime.block_on(listen_usbmux(&identity, offer.fingerprint, wait))?;
         let pairing = pair.then(|| (offer.secret.0, device_name.clone()));
         Self::establish(runtime, keep, connection, device_name, pairing, screen)
     }
@@ -787,12 +741,86 @@ impl Session {
     }
 }
 
+/// The computer over the network: `adb reverse` on loopback first (TCP),
+/// then each address of the pairing code, QUIC with TCP as fallback.
+pub(crate) async fn dial_network(
+    offer: &PairingOffer,
+    identity: Identity,
+) -> Result<(KeepAlive, Connection), InkbridgeError> {
+    let endpoint =
+        ClientEndpoint::new(identity).map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+    let mut last_error = String::from("no addresses in pairing code");
+    // A USB cable with `adb reverse` (the host's --adb option) brings the
+    // computer to this tablet's own loopback, over TCP only. Nothing
+    // listening there is refused at once.
+    if let Some(port) = offer.addrs.first().map(std::net::SocketAddr::port) {
+        let adb = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        if let Ok(Ok(c)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            endpoint.connect_tcp(adb, offer.fingerprint),
+        )
+        .await
+        {
+            return Ok((KeepAlive::Client(endpoint), c));
+        }
+    }
+    for addr in &offer.addrs {
+        // QUIC, or TCP where UDP doesn't get through.
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            endpoint.connect_any(*addr, offer.fingerprint),
+        )
+        .await
+        {
+            Ok(Ok(c)) => return Ok((KeepAlive::Client(endpoint), c)),
+            Ok(Err(e)) => last_error = format!("{addr}: {e}"),
+            Err(_) => last_error = format!("{addr}: timed out"),
+        }
+    }
+    Err(InkbridgeError::Unreachable(last_error))
+}
+
+/// USB tethering (Android): waits up to `wait` for the computer to dial
+/// in on the tablet's address on the tethering link.
+pub(crate) async fn listen_tether(
+    identity: &Identity,
+    ip: std::net::IpAddr,
+    host: ib_transport::Fingerprint,
+    wait: Duration,
+) -> Result<(KeepAlive, Connection), InkbridgeError> {
+    let addr = std::net::SocketAddr::new(ip, ib_protocol::DEFAULT_PORT);
+    let listener = UsbListener::bind(identity, addr, host)
+        .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+    match tokio::time::timeout(wait, listener.accept()).await {
+        Ok(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
+        Ok(Some(Err(e))) => Err(InkbridgeError::Transport(e.to_string())),
+        Ok(None) | Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
+    }
+}
+
+/// USB through `usbmuxd` (iPad): waits up to `wait` for the computer to
+/// dial loopback port 27840, where `usbmuxd` delivers its connections.
+pub(crate) async fn listen_usbmux(
+    identity: &Identity,
+    host: ib_transport::Fingerprint,
+    wait: Duration,
+) -> Result<(KeepAlive, Connection), InkbridgeError> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
+    let listener = UsbmuxListener::bind(identity, addr, host)
+        .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+    match tokio::time::timeout(wait, listener.accept()).await {
+        Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
+        Ok(Err(e)) => Err(InkbridgeError::Transport(e.to_string())),
+        Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
+    }
+}
+
 /// Whatever must stay alive with a session for QUIC to keep running.
 #[expect(
     dead_code,
     reason = "held, never read: dropping the endpoint would stop QUIC"
 )]
-enum KeepAlive {
+pub(crate) enum KeepAlive {
     Client(ClientEndpoint),
     Usb(UsbListener),
     Usbmux(UsbmuxListener),
@@ -808,7 +836,7 @@ impl std::fmt::Debug for KeepAlive {
     }
 }
 
-fn new_runtime() -> Result<tokio::runtime::Runtime, InkbridgeError> {
+pub(crate) fn new_runtime() -> Result<tokio::runtime::Runtime, InkbridgeError> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("inkbridge-net")
@@ -818,9 +846,21 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, InkbridgeError> {
 }
 
 impl Session {
+    /// The computer's certificate fingerprint.
+    pub(crate) fn host_fingerprint(&self) -> ib_transport::Fingerprint {
+        self.connection.peer_fingerprint()
+    }
+
+    /// Runs `task` on the session's runtime (timers of the input code).
+    pub(crate) fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(task);
+    }
+}
+
+impl Session {
     /// Hello/pairing exchange on a fresh connection (either direction), then
     /// starts the session's background tasks.
-    fn establish(
+    pub(crate) fn establish(
         runtime: tokio::runtime::Runtime,
         keep: KeepAlive,
         connection: Connection,

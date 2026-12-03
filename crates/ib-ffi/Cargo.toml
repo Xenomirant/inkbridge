@@ -32,6 +32,11 @@ ib-session.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uniffi.workspace = true
+# The paired-computer list, as JSON in the app's data folder.
+serde.workspace = true
+serde_json.workspace = true
+# The tablet's address on a USB tethering link (Android).
+if-addrs.workspace = true
 
 [lints]
 workspace = true

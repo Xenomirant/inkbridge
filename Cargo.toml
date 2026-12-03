@@ -27,6 +27,7 @@ ib-encode = { path = "crates/ib-encode" }
 
 # External crates (versions pinned centrally)
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 thiserror = "2"
 proptest = "1"
