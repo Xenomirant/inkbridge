@@ -29,8 +29,8 @@ Run only what the change touches, and report each as passed, failed (with the fi
 | Rust on Linux | also `cargo clippy --workspace --all-targets --no-default-features` |
 | `Cargo.toml` / `Cargo.lock` | `cargo deny check` (and in `apps/desktop` for its own lock file) |
 | `apps/desktop` | `cargo clippy --all-targets` and `cargo test` in `apps/desktop` |
-| `apps/android` | `./gradlew testDebugUnitTest assembleDebug` in `apps/android` (needs the SDK, NDK and cargo-ndk) |
-| `apps/ios` | `apps/ios/build-core.sh`, then `xcodegen` and `xcodebuild -scheme Inkbridge -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build` (needs Xcode, use `DEVELOPER_DIR` if `xcode-select` points to the CLT) |
+| `apps/android` | in `apps/android`: `./gradlew testDebugUnitTest assembleDebug lintDebug` (needs the SDK, NDK and cargo-ndk), `ktlint "app/src/**/*.kt" "**/*.kts"`, `detekt --input app/src --config detekt.yml --build-upon-default-config` |
+| `apps/ios` | `apps/ios/build-core.sh`, then `xcodegen` and `xcodebuild -scheme Inkbridge -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`, and `swiftlint lint --strict` in `apps/ios` (needs Xcode, use `DEVELOPER_DIR` if `xcode-select` points to the CLT) |
 
 Code for another OS can't be compiled here: name it under "Not verified" instead of guessing.
 

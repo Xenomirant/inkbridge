@@ -11,6 +11,7 @@ Thanks for helping! Read [`docs/architecture.md`](docs/architecture.md) and [`do
 
 ## Workflow
 1. `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` must pass locally.
+   Changes to the tablet apps also pass their linters, as CI runs them: ktlint and detekt in `apps/android`, SwiftLint in `apps/ios` (versions in `.github/workflows/ci.yml`).
 2. Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat(inject): …`, `fix(protocol): …`, `docs: …`).
 3. Every commit is signed off under the [Developer Certificate of Origin](https://developercertificate.org/): `git commit -s`.
 4. Wire-format changes bump `PROTOCOL_VERSION` (minor for additions, major for breaking changes) and update `docs/protocol.md`.
