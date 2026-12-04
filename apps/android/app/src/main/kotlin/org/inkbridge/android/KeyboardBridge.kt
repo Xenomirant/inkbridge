@@ -115,26 +115,43 @@ class KeyboardBridge(context: Context, private val session: () -> Session?) : Vi
     fun onKey(event: KeyEvent): Boolean {
         val key = when (event.keyCode) {
             KeyEvent.KEYCODE_DEL -> TabletKey.Backspace
+
             KeyEvent.KEYCODE_FORWARD_DEL -> TabletKey.Delete
+
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> TabletKey.Enter
+
             KeyEvent.KEYCODE_TAB -> TabletKey.Tab
+
             KeyEvent.KEYCODE_ESCAPE -> TabletKey.Escape
+
             KeyEvent.KEYCODE_DPAD_UP -> TabletKey.Up
+
             KeyEvent.KEYCODE_DPAD_DOWN -> TabletKey.Down
+
             KeyEvent.KEYCODE_DPAD_LEFT -> TabletKey.Left
+
             KeyEvent.KEYCODE_DPAD_RIGHT -> TabletKey.Right
+
             KeyEvent.KEYCODE_MOVE_HOME -> TabletKey.Home
+
             KeyEvent.KEYCODE_MOVE_END -> TabletKey.End
+
             KeyEvent.KEYCODE_PAGE_UP -> TabletKey.PageUp
+
             KeyEvent.KEYCODE_PAGE_DOWN -> TabletKey.PageDown
+
             KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> TabletKey.Meta
+
             in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 ->
                 TabletKey.Function((event.keyCode - KeyEvent.KEYCODE_F1 + 1).toUByte())
+
             else -> null
         }
         val held = KeyModifiers(
-            shift = event.isShiftPressed, ctrl = event.isCtrlPressed,
-            alt = event.isAltPressed, meta = event.isMetaPressed,
+            shift = event.isShiftPressed,
+            ctrl = event.isCtrlPressed,
+            alt = event.isAltPressed,
+            meta = event.isMetaPressed
         )
         if (key != null) {
             press(key, held)
@@ -151,13 +168,12 @@ class KeyboardBridge(context: Context, private val session: () -> Session?) : Vi
         return true
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
-        onKey(event) || super.onKeyDown(keyCode, event)
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = onKey(event) || super.onKeyDown(keyCode, event)
 
     /** Text, or one character as a shortcut while a modifier is held. */
     private fun send(text: String) {
         if (text.isEmpty()) return
-        if ((ctrl || alt || meta) && text.codePointCount(0, text.length) == 1) {
+        if (shortcutHeld && text.codePointCount(0, text.length) == 1) {
             press(TabletKey.Char(text))
             return
         }
@@ -172,16 +188,24 @@ class KeyboardBridge(context: Context, private val session: () -> Session?) : Vi
     /** Presses `key` with the modifiers held on the extra-keys row. */
     fun press(key: TabletKey, extra: KeyModifiers = KeyModifiers(false, false, false, false)) {
         val held = KeyModifiers(
-            shift = shift || extra.shift, ctrl = ctrl || extra.ctrl,
-            alt = alt || extra.alt, meta = meta || extra.meta,
+            shift = shift || extra.shift,
+            ctrl = ctrl || extra.ctrl,
+            alt = alt || extra.alt,
+            meta = meta || extra.meta
         )
         runCatching { session()?.pressKey(key, held) }
         releaseModifiers()
     }
 
+    /** A modifier that turns the next character into a shortcut. */
+    private val shortcutHeld get() = ctrl || alt || meta
+
     private fun releaseModifiers() {
-        if (!(ctrl || alt || shift || meta)) return
-        ctrl = false; alt = false; shift = false; meta = false
+        if (!shortcutHeld && !shift) return
+        ctrl = false
+        alt = false
+        shift = false
+        meta = false
         modifierChips.values.forEach { Ui.setChecked(it, false) }
     }
 
@@ -218,11 +242,24 @@ class KeyboardBridge(context: Context, private val session: () -> Session?) : Vi
             // keep it pressed for the next key (Win+E, ⌘+Space).
             Ui.chip(context, "Win") { press(TabletKey.Meta) }.apply {
                 modifierChips["Win"] = this
-                setOnLongClickListener { meta = !meta; Ui.setChecked(this, meta); true }
+                setOnLongClickListener {
+                    meta = !meta
+                    Ui.setChecked(this, meta)
+                    true
+                }
             },
-            modifier("Ctrl") { ctrl = !ctrl; ctrl },
-            modifier("Alt") { alt = !alt; alt },
-            modifier("Shift") { shift = !shift; shift },
+            modifier("Ctrl") {
+                ctrl = !ctrl
+                ctrl
+            },
+            modifier("Alt") {
+                alt = !alt
+                alt
+            },
+            modifier("Shift") {
+                shift = !shift
+                shift
+            },
             key("←", TabletKey.Left),
             key("↑", TabletKey.Up),
             key("↓", TabletKey.Down),

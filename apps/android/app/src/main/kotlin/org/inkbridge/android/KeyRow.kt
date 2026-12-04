@@ -9,7 +9,7 @@ object KeyRow {
         "Win" to names.meta,
         "Ctrl" to names.ctrl,
         "Alt" to names.alt,
-        "Shift" to names.shift,
+        "Shift" to names.shift
     )
 
     /** Whether a label is a symbol (⌘, ⇧, ←) rather than a word (Ctrl). */

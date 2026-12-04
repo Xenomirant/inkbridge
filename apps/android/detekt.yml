@@ -2,3 +2,17 @@
 style:
   MaxLineLength:
     maxLineLength: 120
+  # UI code is full of sizes, colours and timings that read best in place.
+  MagicNumber:
+    active: false
+  # Early returns that guard event handlers are clearer than nesting.
+  ReturnCount:
+    active: false
+complexity:
+  # Activities and views implement many framework callbacks.
+  TooManyFunctions:
+    ignoreOverridden: true
+    thresholdInClasses: 15
+  # A `when` that maps one value to another is long but not complex.
+  CyclomaticComplexMethod:
+    ignoreSimpleWhenEntries: true

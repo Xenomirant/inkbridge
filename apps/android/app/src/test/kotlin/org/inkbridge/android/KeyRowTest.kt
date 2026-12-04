@@ -10,7 +10,7 @@ class KeyRowTest {
         val mac = KeyNames(meta = "⌘", ctrl = "⌃", alt = "⌥", shift = "⇧")
         assertEquals(
             mapOf("Win" to "⌘", "Ctrl" to "⌃", "Alt" to "⌥", "Shift" to "⇧"),
-            KeyRow.labels(mac),
+            KeyRow.labels(mac)
         )
     }
 

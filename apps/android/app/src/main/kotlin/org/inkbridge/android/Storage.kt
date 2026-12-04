@@ -2,8 +2,8 @@ package org.inkbridge.android
 
 import android.content.Context
 import android.util.Base64
-import org.inkbridge.core.DeviceIdentity
 import org.inkbridge.core.Client
+import org.inkbridge.core.DeviceIdentity
 import org.inkbridge.core.parsePairingCode
 
 /**
@@ -27,7 +27,16 @@ class Storage(context: Context) {
         }
         val hosts = prefs.getString(KEY_HOSTS, null)?.let(PairedHosts::decode)
             // The oldest versions kept a single pairing.
-            ?: prefs.getString(KEY_CODE, null)?.let { listOf(PairedHost(it, prefs.getString(KEY_NAME, null) ?: "computer", "", System.currentTimeMillis())) }
+            ?: prefs.getString(KEY_CODE, null)?.let {
+                listOf(
+                    PairedHost(
+                        it,
+                        prefs.getString(KEY_NAME, null) ?: "computer",
+                        "",
+                        System.currentTimeMillis()
+                    )
+                )
+            }
             ?: emptyList()
         hosts.forEach { h -> runCatching { client.importHost(h.code, h.name, h.lastUsedMs.toULong()) } }
         prefs.edit().putBoolean(KEY_MOVED, true).apply()

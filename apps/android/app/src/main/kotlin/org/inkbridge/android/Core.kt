@@ -13,7 +13,7 @@ object Core {
     fun client(context: Context): Client = client ?: synchronized(this) {
         client ?: Client(
             java.io.File(context.applicationContext.filesDir, "core").path,
-            deviceName(),
+            deviceName()
         ).also {
             Storage(context).moveToCore(it)
             client = it

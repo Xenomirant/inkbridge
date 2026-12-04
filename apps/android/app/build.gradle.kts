@@ -18,9 +18,13 @@ val shippedAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
 /** Builds the Rust client core (crates/ib-ffi) for every ABI with cargo-ndk. */
 abstract class RustCoreTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
     @get:OutputDirectory abstract val jniLibsDir: DirectoryProperty
+
     @get:Input abstract val cargo: Property<String>
+
     @get:Input abstract val abis: ListProperty<String>
+
     @get:Input abstract val profile: Property<String>
+
     @get:Internal abstract val workspace: DirectoryProperty
 
     init {
@@ -44,8 +48,11 @@ abstract class RustCoreTask @Inject constructor(private val exec: ExecOperations
 /** Generates the Kotlin bindings from the built library with UniFFI. */
 abstract class UniffiBindingsTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
     @get:InputDirectory abstract val jniLibsDir: DirectoryProperty
+
     @get:OutputDirectory abstract val outDir: DirectoryProperty
+
     @get:Input abstract val cargo: Property<String>
+
     @get:Internal abstract val workspace: DirectoryProperty
 
     @TaskAction
@@ -57,7 +64,7 @@ abstract class UniffiBindingsTask @Inject constructor(private val exec: ExecOper
             commandLine(
                 cargo.get(), "run", "-q", "-p", "ib-ffi", "--features", "bindgen", "--bin", "uniffi-bindgen", "--",
                 "generate", "--library", lib.path, "--language", "kotlin", "--no-format",
-                "--out-dir", outDir.get().asFile.path,
+                "--out-dir", outDir.get().asFile.path
             )
         }
     }

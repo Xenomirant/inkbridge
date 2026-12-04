@@ -40,6 +40,7 @@ class PadActivity : ComponentActivity() {
             .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "inkbridge:pad")
             .apply { setReferenceCounted(false) }
     }
+
     /** Types on the computer; its button shows when the computer can type. */
     private lateinit var keyboard: KeyboardBridge
     private var keysChip: TextView? = null
@@ -54,7 +55,10 @@ class PadActivity : ComponentActivity() {
 
     /** Gets the bars out of the way of the pen, and back when it rests. */
     private fun dimControls() {
-        controls.forEach { it.animate().cancel(); it.alpha = DIMMED }
+        controls.forEach {
+            it.animate().cancel()
+            it.alpha = DIMMED
+        }
         info.removeCallbacks(showControls)
         info.postDelayed(showControls, RESTORE_MS)
     }
@@ -74,7 +78,10 @@ class PadActivity : ComponentActivity() {
     private fun status(text: String, warning: Boolean = false) {
         info.text = text
         info.setTextColor(if (warning) Ui.WARNING else Ui.TEXT)
-        if (warning) { info.removeCallbacks(showControls); showControls.run() }
+        if (warning) {
+            info.removeCallbacks(showControls)
+            showControls.run()
+        }
     }
     private var ticks = 0
 
@@ -101,15 +108,25 @@ class PadActivity : ComponentActivity() {
             val full = if (s.hasVideo()) {
                 val l = s.latency()
                 "%s · %s · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps · %.1f Mbit/s".format(
-                    host.name, link, l.totalMs, l.totalP95Ms, l.encodeMs, l.networkMs, l.fps, l.bitrateMbps,
+                    host.name,
+                    link,
+                    l.totalMs,
+                    l.totalP95Ms,
+                    l.encodeMs,
+                    l.networkMs,
+                    l.fps,
+                    l.bitrateMbps
                 )
             } else {
                 "${host.name} · ${"%.1f".format(s.rttUs().toDouble() / 1000.0)} ms"
             }
             // On screen: the short form; tap it for every figure.
             status(
-                if (detailed || !s.hasVideo()) full
-                else "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs),
+                if (detailed || !s.hasVideo()) {
+                    full
+                } else {
+                    "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
+                }
             )
             lastFigures = full
             if (++ticks % 8 == 0) android.util.Log.d("Inkbridge", lastFigures.substringAfter(" · "))
@@ -120,7 +137,10 @@ class PadActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val session = SessionHolder.session ?: run { finish(); return }
+        val session = SessionHolder.session ?: run {
+            finish()
+            return
+        }
         own = session
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // The whole screen is the pad: don't leave room for system bars or
@@ -160,8 +180,33 @@ class PadActivity : ComponentActivity() {
         controls = listOf(tools, status)
         status.setOnClickListener { detailed = !detailed }
         pad.onPenDown = ::dimControls
+        setContentView(padLayout(screen, ink, keys, tools, status))
+        hideSystemBars()
+        screen?.let { attachVideo(session, it) }
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    // Left on purpose: don't reconnect at the next start.
+                    Storage(this@PadActivity).openPad = null
+                    SessionHolder.session = null
+                    finish()
+                }
+            }
+        )
+    }
+
+    /** The pad under the picture and the ink, with the bars over them. */
+    private fun padLayout(
+        screen: SurfaceView?,
+        ink: InkLayer?,
+        keys: android.view.View,
+        tools: android.view.View,
+        status: android.view.View
+    ): FrameLayout {
         val margin = dp(8f)
-        setContentView(FrameLayout(this).apply {
+        return FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             // The keyboard closed another way (its own ⌄ button, Back):
             // put the key row away too.
@@ -176,34 +221,37 @@ class PadActivity : ComponentActivity() {
             ink?.let { addView(it.view) }
             addView(pad)
             addView(keyboard, FrameLayout.LayoutParams(1, 1))
-            addView(keys, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-            ).apply { setMargins(margin, margin * 6, margin, margin) })
-            addView(tools, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START,
-            ).apply { setMargins(margin, margin, margin, margin) })
-            addView(status, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END,
-            ).apply { setMargins(margin, margin, margin, margin) })
-        })
-        hideSystemBars()
-        screen?.let { attachVideo(session, it) }
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                // Left on purpose: don't reconnect at the next start.
-                Storage(this@PadActivity).openPad = null
-                SessionHolder.session = null
-                finish()
-            }
-        })
+            addView(
+                keys,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ).apply { setMargins(margin, margin * 6, margin, margin) }
+            )
+            addView(
+                tools,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                ).apply { setMargins(margin, margin, margin, margin) }
+            )
+            addView(
+                status,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                ).apply { setMargins(margin, margin, margin, margin) }
+            )
+        }
     }
 
     /** A hardware keyboard types on the computer too; Back, volume and other system keys stay here. */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
-        val s = SessionHolder.session
-        if (!event.isSystem && s != null && s.keyboardAvailable() && keyboard.onKey(event)) return true
+        val typesOnComputer = SessionHolder.session?.keyboardAvailable() == true
+        if (!event.isSystem && typesOnComputer && keyboard.onKey(event)) return true
         return super.onKeyDown(keyCode, event)
     }
 
@@ -213,7 +261,8 @@ class PadActivity : ComponentActivity() {
         // Keep the picture exactly on the pen's active area.
         pad.onAreaChanged = { r ->
             screen.layoutParams = FrameLayout.LayoutParams(r.width().toInt(), r.height().toInt()).apply {
-                leftMargin = r.left.toInt(); topMargin = r.top.toInt()
+                leftMargin = r.left.toInt()
+                topMargin = r.top.toInt()
             }
         }
         // View gesture preview: stretch and move the current picture so the
@@ -225,7 +274,8 @@ class PadActivity : ComponentActivity() {
             if (draft.width() > 0f && shown.width() > 0f) {
                 val s = area.width() / draft.width() // screen px per desktop px
                 screen.layoutParams = FrameLayout.LayoutParams(
-                    (shown.width() * s).toInt(), (shown.height() * s).toInt(),
+                    (shown.width() * s).toInt(),
+                    (shown.height() * s).toInt()
                 ).apply {
                     leftMargin = (area.left + (shown.left - draft.left) * s).toInt()
                     topMargin = (area.top + (shown.top - draft.top) * s).toInt()
@@ -238,7 +288,8 @@ class PadActivity : ComponentActivity() {
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                decoder?.stop(); decoder = null
+                decoder?.stop()
+                decoder = null
             }
         })
     }
@@ -280,17 +331,19 @@ class PadActivity : ComponentActivity() {
         keeping = true
         thread(name = "inkbridge-keeper") {
             val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
-            while (keeping && SessionHolder.session === current) {
-                val better = client.betterSession(current, screen, KEEPER_WAIT_MS) ?: continue
+            var better: org.inkbridge.core.Session? = null
+            while (better == null && keeping && SessionHolder.session === current) {
+                better = client.betterSession(current, screen, KEEPER_WAIT_MS)
+            }
+            better?.let { found ->
                 runOnUiThread {
                     if (keeping && SessionHolder.session === current) {
-                        SessionHolder.session = better
+                        SessionHolder.session = found
                         recreate()
                     } else {
-                        SessionHolder.release(better)
+                        SessionHolder.release(found)
                     }
                 }
-                break
             }
             keeping = false
         }
@@ -298,7 +351,8 @@ class PadActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        decoder?.stop(); decoder = null
+        decoder?.stop()
+        decoder = null
         // Left by Back, or replaced after a reconnect.
         own?.let { if (SessionHolder.session !== it) SessionHolder.release(it) }
         own = null
@@ -325,7 +379,6 @@ class PadActivity : ComponentActivity() {
         /** How see-through the bars are while the pen draws, and for how long after. */
         const val DIMMED = 0.15f
         const val RESTORE_MS = 1500L
-
     }
 
     private fun hideSystemBars() {

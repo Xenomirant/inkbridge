@@ -5,7 +5,7 @@ import kotlin.math.PI
 /** The hand the user draws with. */
 enum class Hand(val label: String) {
     LEFT("Left"),
-    RIGHT("Right"),
+    RIGHT("Right")
     ;
 
     /**

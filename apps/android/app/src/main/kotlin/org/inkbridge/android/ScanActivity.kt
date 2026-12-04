@@ -36,14 +36,17 @@ class ScanActivity : ComponentActivity() {
                 DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
                 // Screens often show codes light-on-dark (dark terminals/themes).
                 DecodeHintType.ALSO_INVERTED to true,
-                DecodeHintType.TRY_HARDER to true,
-            ),
+                DecodeHintType.TRY_HARDER to true
+            )
         )
     }
+
     @Volatile private var done = false
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCamera() else {
+        if (granted) {
+            startCamera()
+        } else {
             Toast.makeText(this, "Camera permission is needed to scan the QR code.", Toast.LENGTH_LONG).show()
             finish()
         }
@@ -55,8 +58,11 @@ class ScanActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         preview = PreviewView(this)
         setContentView(preview)
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
-        else permission.launch(Manifest.permission.CAMERA)
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCamera()
+        } else {
+            permission.launch(Manifest.permission.CAMERA)
+        }
     }
 
     override fun onDestroy() {
@@ -73,8 +79,11 @@ class ScanActivity : ComponentActivity() {
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also { it.setAnalyzer(analysisExecutor, ::analyse) }
-            val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA
-            else CameraSelector.DEFAULT_FRONT_CAMERA
+            val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            } else {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            }
             provider.unbindAll()
             provider.bindToLifecycle(this, selector, previewUse, analysis)
         }, ContextCompat.getMainExecutor(this))
@@ -87,7 +96,14 @@ class ScanActivity : ComponentActivity() {
             val buf = plane.buffer
             val data = ByteArray(buf.remaining()).also { buf.get(it) }
             val source = PlanarYUVLuminanceSource(
-                data, plane.rowStride, image.height, 0, 0, image.width, image.height, false,
+                data,
+                plane.rowStride,
+                image.height,
+                0,
+                0,
+                image.width,
+                image.height,
+                false
             )
             val text = try {
                 reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text

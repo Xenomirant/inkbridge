@@ -38,9 +38,16 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     private var ink: Bitmap? = null
     private var inkCanvas: Canvas? = null
     private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(60, 120, 255); strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE
+        color = Color.rgb(60, 120, 255)
+        strokeCap = Paint.Cap.ROUND
+        style = Paint.Style.STROKE
     }
-    private val framePaint = Paint().apply { color = Color.argb(90, 128, 128, 128); style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val framePaint = Paint().apply {
+        color = Color.argb(90, 128, 128, 128)
+        style = Paint.Style.STROKE
+        strokeWidth =
+            3f
+    }
     private var lastX = Float.NaN
     private var lastY = Float.NaN
 
@@ -74,11 +81,13 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /** Predicts where the pen tip will be next, to draw slightly ahead of it. */
     private val predictor: MotionEventPredictor by lazy { MotionEventPredictor.newInstance(this) }
+
     /** The prediction currently on screen, erased before the next one is drawn. */
     private var shownPrediction: InkLayer.Segment? = null
 
     fun clearInk() {
-        ink?.eraseColor(Color.TRANSPARENT); invalidate()
+        ink?.eraseColor(Color.TRANSPARENT)
+        invalidate()
         inkLayer?.clear()
     }
 
@@ -110,7 +119,11 @@ class PenPadView(context: Context, private val session: Session) : View(context)
      * of the desktop instead of scrolling/zooming inside apps.
      */
     var viewMode = false
-        set(v) { field = v; endViewGesture(commit = false); input.fingersCancelled(nowUs()) }
+        set(v) {
+            field = v
+            endViewGesture(commit = false)
+            input.fingersCancelled(nowUs())
+        }
 
     /** Live preview while a view gesture runs: the view being selected (desktop px). */
     var onViewPreview: ((RectF) -> Unit)? = null
@@ -126,24 +139,36 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     /** Two-finger pan + pinch of the view: the desktop point under the fingers stays under them. */
     private fun onViewFingers(ev: MotionEvent): Boolean {
         val action = ev.actionMasked
-        if (action == MotionEvent.ACTION_CANCEL) { endViewGesture(commit = false); return true }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            endViewGesture(commit = false)
+            return true
+        }
         val fingers = (0 until ev.pointerCount).filter {
             ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER &&
                 !((action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) && it == ev.actionIndex)
         }
         if (viewStart == null) {
             if (fingers.size >= 2 && region.width() > 0f) {
-                viewPidA = ev.getPointerId(fingers[0]); viewPidB = ev.getPointerId(fingers[1])
+                viewPidA = ev.getPointerId(fingers[0])
+                viewPidB = ev.getPointerId(fingers[1])
                 viewC0x = (ev.getX(fingers[0]) + ev.getX(fingers[1])) / 2
                 viewC0y = (ev.getY(fingers[0]) + ev.getY(fingers[1])) / 2
-                viewD0 = hypot(ev.getX(fingers[1]) - ev.getX(fingers[0]), ev.getY(fingers[1]) - ev.getY(fingers[0])).coerceAtLeast(1f)
+                viewD0 =
+                    hypot(
+                        ev.getX(fingers[1]) - ev.getX(fingers[0]),
+                        ev.getY(fingers[1]) - ev.getY(fingers[0])
+                    ).coerceAtLeast(1f)
                 viewStart = RectF(region)
             }
             return true
         }
         val ia = ev.findPointerIndex(viewPidA)
         val ib = ev.findPointerIndex(viewPidB)
-        if (ia < 0 || ib < 0 || fingers.size < 2 || ia !in fingers || ib !in fingers) { endViewGesture(commit = true); return true }
+        // Both fingers still down (`fingers` holds only valid, distinct indices).
+        if (ia !in fingers || ib !in fingers) {
+            endViewGesture(commit = true)
+            return true
+        }
         val start = viewStart ?: return true
         val cx = (ev.getX(ia) + ev.getX(ib)) / 2
         val cy = (ev.getY(ia) + ev.getY(ib)) / 2
@@ -169,7 +194,12 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         viewDraft = null
         if (commit && draft != null) {
             runCatching {
-                session.requestView(draft.left.toInt(), draft.top.toInt(), draft.width().toUInt(), draft.height().toUInt())
+                session.requestView(
+                    draft.left.toInt(),
+                    draft.top.toInt(),
+                    draft.width().toUInt(),
+                    draft.height().toUInt()
+                )
             }
         } else {
             layoutArea() // drop the preview
@@ -184,7 +214,8 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /** The largest area with the region's aspect, centred (letterboxed). */
     private fun layoutArea() {
-        val w = width.toFloat(); val h = height.toFloat()
+        val w = width.toFloat()
+        val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         input.setView(w, h, pxPerMm)
         val a = input.area()
@@ -234,8 +265,17 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         if (viewMode) return onViewFingers(ev)
         val action = ev.actionMasked
         val t = StylusMapper.timestampUs(ev, -1).toULong()
-        if (action == MotionEvent.ACTION_CANCEL) { input.fingersCancelled(t); return true }
-        val leaving = if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) ev.actionIndex else -1
+        if (action == MotionEvent.ACTION_CANCEL) {
+            input.fingersCancelled(t)
+            return true
+        }
+        val leaving = if (action == MotionEvent.ACTION_POINTER_UP ||
+            action == MotionEvent.ACTION_UP
+        ) {
+            ev.actionIndex
+        } else {
+            -1
+        }
         val touching = (0 until ev.pointerCount)
             .filter { ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER && it != leaving }
             .map { RawFinger(ev.getPointerId(it).toUInt(), ev.getX(it), ev.getY(it)) }
@@ -251,6 +291,7 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
                 input.pen(StylusMapper.samples(ev, i, PenContact.HOVER))
+
             // Android ends hover just before a pen-down: the core waits a moment.
             MotionEvent.ACTION_HOVER_EXIT -> input.penAway()
         }
@@ -277,7 +318,10 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             if (len < 0.5f) return
             // Cap the guess: a sudden turn must never fling ink away.
             val max = MAX_PREDICTION_MM * resources.displayMetrics.xdpi / 25.4f
-            if (len > max) { dx *= max / len; dy *= max / len }
+            if (len > max) {
+                dx *= max / len
+                dy *= max / len
+            }
             val w = 1.5f + ev.getPressure(i).coerceIn(0f, 1f) * 9f
             val seg = InkLayer.Segment(lastX, lastY, lastX + dx, lastY + dy, w, erase = false)
             front.draw(seg)
@@ -288,7 +332,10 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     }
 
     private fun drawLocal(ev: MotionEvent, i: Int, contact: PenContact) {
-        if (contact != PenContact.CONTACT) { lastX = Float.NaN; return }
+        if (contact != PenContact.CONTACT) {
+            lastX = Float.NaN
+            return
+        }
         val front = inkLayer
         val c = inkCanvas
         if (front == null && c == null) return
@@ -308,7 +355,8 @@ class PenPadView(context: Context, private val session: Session) : View(context)
                     c?.drawLine(lastX, lastY, x, y, inkPaint)
                 }
             }
-            lastX = x; lastY = y
+            lastX = x
+            lastY = y
         }
         if (front == null) invalidate()
     }

@@ -1,10 +1,10 @@
 package org.inkbridge.android
 
+import kotlin.math.cos
+import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.math.cos
-import kotlin.math.sin
 
 class TiltDirectionTest {
     /** Which way an orientation leans, as the core converts it: (+x right, +y towards the user). */

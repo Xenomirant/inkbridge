@@ -1,19 +1,19 @@
 package org.inkbridge.android
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.app.AlertDialog
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import kotlin.concurrent.thread
 import org.inkbridge.core.InkbridgeException
 import org.inkbridge.core.Session
 import org.inkbridge.core.coreVersion
 import org.inkbridge.core.parsePairingCode
-import kotlin.concurrent.thread
 
 /** Home screen: pair by QR code, reconnect to a paired computer. */
 class MainActivity : ComponentActivity() {
@@ -22,7 +22,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var hostList: LinearLayout
     private lateinit var handLabel: TextView
-    private var busy = false
+
+    @Volatile private var busy = false
 
     private val scan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         r.data?.getStringExtra(ScanActivity.EXTRA_CODE)?.let { pair(it) }
@@ -80,12 +81,25 @@ class MainActivity : ComponentActivity() {
         val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
         thread(name = "inkbridge-usb") {
             while (usbWatching) {
-                if (busy) { Thread.sleep(500); continue }
-                // The core listens on the tethering link while one is up.
-                val session = client.waitUsb(screen, 2000u) ?: continue
-                if (!usbWatching || busy) { SessionHolder.release(session); return@thread }
-                usbWatching = false
-                runOnUiThread { onConnected(session) }
+                // The core listens on the tethering link while one is up. A
+                // connection started on this screen tries the cable itself.
+                val session = if (busy) {
+                    Thread.sleep(BUSY_POLL_MS)
+                    null
+                } else {
+                    client.waitUsb(screen, USB_WAIT_MS)
+                }
+                when {
+                    session == null -> {}
+
+                    usbWatching && !busy -> {
+                        usbWatching = false
+                        runOnUiThread { onConnected(session) }
+                    }
+
+                    // Keep watching: the connection started here may fail.
+                    else -> SessionHolder.release(session)
+                }
             }
         }
     }
@@ -102,9 +116,11 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad * 2, pad, pad)
             addView(Ui.label(context, "Inkbridge", 34f, bold = true))
-            addView(Ui.label(context, "Draw on your computer with this tablet's pen.", 16f, Ui.MUTED).apply {
-                setPadding(0, pad / 4, 0, pad)
-            })
+            addView(
+                Ui.label(context, "Draw on your computer with this tablet's pen.", 16f, Ui.MUTED).apply {
+                    setPadding(0, pad / 4, 0, pad)
+                }
+            )
             status = Ui.label(context, "", 15f, Ui.ACCENT).apply { setPadding(0, 0, 0, pad / 2) }
             addView(status)
             hostList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -114,13 +130,16 @@ class MainActivity : ComponentActivity() {
                     scan.launch(Intent(this@MainActivity, ScanActivity::class.java))
                 },
                 LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = pad / 2 },
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = pad / 2 }
             )
-            addView(Ui.label(context, "Scan the QR code that Inkbridge shows on the computer.", 13f, Ui.MUTED).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, pad / 2, 0, 0)
-            })
+            addView(
+                Ui.label(context, "Scan the QR code that Inkbridge shows on the computer.", 13f, Ui.MUTED).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, pad / 2, 0, 0)
+                }
+            )
             handLabel = Ui.label(context, "", 13f, Ui.MUTED).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, pad, 0, 0)
@@ -128,23 +147,32 @@ class MainActivity : ComponentActivity() {
             }
             addView(handLabel)
             showHand()
-            addView(Ui.label(context, "Core ${coreVersion()}", 12f, Ui.OUTLINE).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, pad, 0, 0)
-            })
+            addView(
+                Ui.label(context, "Core ${coreVersion()}", 12f, Ui.OUTLINE).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, pad, 0, 0)
+                }
+            )
         }
-        // A readable column in the middle of a wide tablet.
-        return android.widget.ScrollView(this).apply {
-            setBackgroundColor(Ui.BACKGROUND)
-            isFillViewport = true
-            addView(android.widget.FrameLayout(context).apply {
-                addView(column, android.widget.FrameLayout.LayoutParams(
-                    minOf(resources.displayMetrics.widthPixels, with(Ui) { dp(560f) }),
-                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER_HORIZONTAL,
-                ))
-            })
-        }
+        return centred(column)
+    }
+
+    /** A readable column in the middle of a wide tablet. */
+    private fun centred(column: android.view.View): android.view.View = android.widget.ScrollView(this).apply {
+        setBackgroundColor(Ui.BACKGROUND)
+        isFillViewport = true
+        addView(
+            android.widget.FrameLayout(context).apply {
+                addView(
+                    column,
+                    android.widget.FrameLayout.LayoutParams(
+                        minOf(resources.displayMetrics.widthPixels, with(Ui) { dp(560f) }),
+                        android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER_HORIZONTAL
+                    )
+                )
+            }
+        )
     }
 
     private fun refresh() {
@@ -152,15 +180,26 @@ class MainActivity : ComponentActivity() {
         hostList.removeAllViews()
         val gap = with(Ui) { dp(10f) }
         for (host in hosts) {
-            val card = Ui.card(this, host.name, HostCards.detail(host.lastUsedMs.toLong(), System.currentTimeMillis())) {
+            val card = Ui.card(
+                this,
+                host.name,
+                HostCards.detail(host.lastUsedMs.toLong(), System.currentTimeMillis())
+            ) {
                 if (!busy) connect(host.code, pair = false, label = host.name)
             }.apply {
                 alpha = if (busy) 0.5f else 1f
-                setOnLongClickListener { confirmForget(host); true }
+                setOnLongClickListener {
+                    confirmForget(host)
+                    true
+                }
             }
-            hostList.addView(card, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = gap })
+            hostList.addView(
+                card,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = gap }
+            )
         }
         if (!busy) status.text = if (hosts.isEmpty()) "Start Inkbridge on your computer to get its QR code." else ""
     }
@@ -183,7 +222,8 @@ class MainActivity : ComponentActivity() {
 
     private fun showHand() {
         val hand = storage.hand
-        handLabel.text = if (hand == null) "Drawing hand: not set (tap to choose)" else "Drawing hand: ${hand.label} (tap to change)"
+        handLabel.text =
+            if (hand == null) "Drawing hand: not set (tap to choose)" else "Drawing hand: ${hand.label} (tap to change)"
     }
 
     /** Long-press on a computer: remove its pairing from this tablet. */
@@ -201,7 +241,8 @@ class MainActivity : ComponentActivity() {
 
     private fun pair(code: String) {
         val info = runCatching { parsePairingCode(code) }.getOrElse {
-            status.text = "That QR code isn't an Inkbridge pairing code."; return
+            status.text = "That QR code isn't an Inkbridge pairing code."
+            return
         }
         connect(code, pair = true, label = info.addresses.firstOrNull() ?: "computer")
     }
@@ -245,8 +286,15 @@ class MainActivity : ComponentActivity() {
         }
         refresh()
     }
+
+    private companion object {
+        /** How often the USB watcher looks again while a connection started here runs. */
+        const val BUSY_POLL_MS = 500L
+
+        /** How long one wait for a computer on the cable lasts. */
+        const val USB_WAIT_MS = 2000u
+    }
 }
 
 /** This tablet's name as the computer shows it. */
-internal fun deviceName(): String =
-    "${Build.MANUFACTURER} ${Build.MODEL}".trim().replaceFirstChar { it.uppercase() }
+internal fun deviceName(): String = "${Build.MANUFACTURER} ${Build.MODEL}".trim().replaceFirstChar { it.uppercase() }

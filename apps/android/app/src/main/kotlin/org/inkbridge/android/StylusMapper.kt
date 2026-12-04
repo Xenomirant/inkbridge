@@ -27,8 +27,7 @@ object StylusMapper {
     }
 
     /** Index of the first stylus pointer, or -1 (fingers are ignored: palm rejection). */
-    fun stylusIndex(ev: MotionEvent): Int =
-        (0 until ev.pointerCount).firstOrNull { isStylus(ev, it) } ?: -1
+    fun stylusIndex(ev: MotionEvent): Int = (0 until ev.pointerCount).firstOrNull { isStylus(ev, it) } ?: -1
 
     /**
      * All pen events carried by [ev] for pointer [index], in view pixels:
@@ -44,7 +43,7 @@ object StylusMapper {
             Log.d(
                 TAG,
                 "orientation=${ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, index)} " +
-                    "tilt=${ev.getAxisValue(MotionEvent.AXIS_TILT, index)} buttons=${ev.buttonState}",
+                    "tilt=${ev.getAxisValue(MotionEvent.AXIS_TILT, index)} buttons=${ev.buttonState}"
             )
         }
         return out
@@ -66,7 +65,7 @@ object StylusMapper {
             rotation = 0f,
             contact = contact,
             eraser = ev.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER,
-            barrelButton = isBarrelPressed(ev.buttonState),
+            barrelButton = isBarrelPressed(ev.buttonState)
         )
     }
 
@@ -75,17 +74,15 @@ object StylusMapper {
      * sends BTN_STYLUS2 (BUTTON_STYLUS_SECONDARY); some report the mouse-style BUTTON_SECONDARY.
      * The protocol has one barrel button, so any of them counts.
      */
-    fun isBarrelPressed(buttonState: Int): Boolean =
-        buttonState and BARREL_BUTTONS != 0
+    fun isBarrelPressed(buttonState: Int): Boolean = buttonState and BARREL_BUTTONS != 0
 
     private const val BARREL_BUTTONS =
         MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY or MotionEvent.BUTTON_SECONDARY
 
     /** Event time in µs (the same monotonic clock as `SystemClock.uptimeMillis`). */
-    fun timestampUs(ev: MotionEvent, pos: Int): Long =
-        if (Build.VERSION.SDK_INT >= 34) {
-            (if (pos < 0) ev.eventTimeNanos else ev.getHistoricalEventTimeNanos(pos)) / 1_000
-        } else {
-            (if (pos < 0) ev.eventTime else ev.getHistoricalEventTime(pos)) * 1_000
-        }
+    fun timestampUs(ev: MotionEvent, pos: Int): Long = if (Build.VERSION.SDK_INT >= 34) {
+        (if (pos < 0) ev.eventTimeNanos else ev.getHistoricalEventTimeNanos(pos)) / 1_000
+    } else {
+        (if (pos < 0) ev.eventTime else ev.getHistoricalEventTime(pos)) * 1_000
+    }
 }

@@ -43,11 +43,15 @@ class InkLayer(context: Context) {
      * adding up to darker spots.
      */
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(90, 128, 128, 128); blendMode = BlendMode.SRC
-        strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE
+        color = Color.argb(90, 128, 128, 128)
+        blendMode = BlendMode.SRC
+        strokeCap = Paint.Cap.ROUND
+        style = Paint.Style.STROKE
     }
     private val eraser = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        blendMode = BlendMode.CLEAR; strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE
+        blendMode = BlendMode.CLEAR
+        strokeCap = Paint.Cap.ROUND
+        style = Paint.Style.STROKE
     }
 
     private val callback = object : CanvasFrontBufferedRenderer.Callback<Segment> {
@@ -57,7 +61,12 @@ class InkLayer(context: Context) {
             canvas.drawLine(param.x0, param.y0, param.x1, param.y1, p)
         }
 
-        override fun onDrawMultiBufferedLayer(canvas: Canvas, bufferWidth: Int, bufferHeight: Int, params: Collection<Segment>) {
+        override fun onDrawMultiBufferedLayer(
+            canvas: Canvas,
+            bufferWidth: Int,
+            bufferHeight: Int,
+            params: Collection<Segment>
+        ) {
             canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
         }
     }
@@ -69,7 +78,8 @@ class InkLayer(context: Context) {
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                renderer?.release(true); renderer = null
+                renderer?.release(true)
+                renderer = null
             }
         })
     }

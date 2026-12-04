@@ -8,7 +8,7 @@ data class PairedHost(
     /** The computer's certificate fingerprint: its identity in the list. */
     val fingerprint: String,
     /** Last successful connection, milliseconds since the epoch. */
-    val lastUsedMs: Long,
+    val lastUsedMs: Long
 )
 
 /**
@@ -32,22 +32,21 @@ object PairedHosts {
         hosts.filter { nowMs - it.lastUsedMs < EXPIRY_MS }.sortedByDescending { it.lastUsedMs }
 
     /** One line per computer: `lastUsed TAB fingerprint TAB name TAB code`. */
-    fun encode(hosts: List<PairedHost>): String =
-        hosts.joinToString("\n") { h ->
-            listOf(h.lastUsedMs.toString(), clean(h.fingerprint), clean(h.name), clean(h.code)).joinToString("\t")
-        }
+    fun encode(hosts: List<PairedHost>): String = hosts.joinToString("\n") { h ->
+        listOf(h.lastUsedMs.toString(), clean(h.fingerprint), clean(h.name), clean(h.code)).joinToString("\t")
+    }
 
     /** Reads [encode]'s output; malformed lines are skipped. */
-    fun decode(text: String): List<PairedHost> =
-        text.lineSequence().mapNotNull { line ->
-            val f = line.split('\t')
-            val lastUsed = f.getOrNull(0)?.toLongOrNull()
-            if (f.size != 4 || lastUsed == null || f[1].isEmpty() || f[3].isEmpty()) {
-                null
-            } else {
-                PairedHost(code = f[3], name = f[2], fingerprint = f[1], lastUsedMs = lastUsed)
-            }
-        }.toList()
+    fun decode(text: String): List<PairedHost> = text.lineSequence().mapNotNull { line ->
+        val f = line.split('\t')
+        val lastUsed = f.getOrNull(0)?.toLongOrNull()
+        val complete = f.size == 4 && f[1].isNotEmpty() && f[3].isNotEmpty()
+        if (!complete || lastUsed == null) {
+            null
+        } else {
+            PairedHost(code = f[3], name = f[2], fingerprint = f[1], lastUsedMs = lastUsed)
+        }
+    }.toList()
 
     private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 }

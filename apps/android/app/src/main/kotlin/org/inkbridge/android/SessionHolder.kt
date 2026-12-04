@@ -1,13 +1,12 @@
 package org.inkbridge.android
 
-import org.inkbridge.core.Session
 import kotlin.concurrent.thread
+import org.inkbridge.core.Session
 
 /** The one live session, shared between the connect screen and the pad. */
 object SessionHolder {
     @Volatile
     var session: Session? = null
-
 
     /** Ends the current session in the background (disconnect briefly blocks). */
     fun close() {

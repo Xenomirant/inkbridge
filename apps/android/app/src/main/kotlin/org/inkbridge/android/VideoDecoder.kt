@@ -50,6 +50,9 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
         release()
     }
 
+    // Any failure of the decoder or the session's video resynchronises the
+    // stream with a new keyframe instead of ending it.
+    @Suppress("TooGenericExceptionCaught")
     private fun loop() {
         session.requestKeyframe() // start from a clean picture
         while (running) {
@@ -58,7 +61,10 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
             // which on a still screen can be much later.
             try {
                 val frame = session.nextVideoFrame(if (pending > 0) 4u else 100u)
-                if (frame == null) { drain(0); continue }
+                if (frame == null) {
+                    drain(0)
+                    continue
+                }
                 decode(frame)
             } catch (e: Exception) {
                 if (!running) return
@@ -76,7 +82,8 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
             if (!frame.keyframe) return // wait for a keyframe to (re)start cleanly
             release()
             codec = create(w, h)
-            width = w; height = h
+            width = w
+            height = h
             // SPS/PPS go in first as codec configuration.
             val nals = splitAnnexB(frame.data)
             val config = nals.filter { it.type == NAL_SPS || it.type == NAL_PPS }
@@ -111,15 +118,19 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
             }
             MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(wanted)
         }.getOrNull()
-        val decoder = if (lowLatency != null) MediaCodec.createByCodecName(lowLatency)
-        else MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val decoder = if (lowLatency != null) {
+            MediaCodec.createByCodecName(lowLatency)
+        } else {
+            MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        }
         Log.i(TAG, "decoder ${decoder.name} for ${w}x$h")
+        var started = false
         try {
             decoder.configure(format, surface, null, 0)
             decoder.start()
-        } catch (e: Exception) {
-            decoder.release() // a failed decoder still holds a hardware instance
-            throw e
+            started = true
+        } finally {
+            if (!started) decoder.release() // a failed decoder still holds a hardware instance
         }
         return decoder
     }
@@ -153,10 +164,13 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
             session.framePresented(info.presentationTimeUs.toULong())
             queuedAt.remove(info.presentationTimeUs)?.let { t ->
                 val ms = (System.nanoTime() - t) / 1e6
-                decodeSum += ms; if (ms > decodeMax) decodeMax = ms
+                decodeSum += ms
+                if (ms > decodeMax) decodeMax = ms
                 if (++decodeCount == 120) {
                     Log.d(TAG, "decode %.1f ms avg, %.1f max over 120 frames".format(decodeSum / 120, decodeMax))
-                    decodeCount = 0; decodeSum = 0.0; decodeMax = 0.0
+                    decodeCount = 0
+                    decodeSum = 0.0
+                    decodeMax = 0.0
                 }
             }
             if (queuedAt.size > 64) queuedAt.clear()
@@ -166,25 +180,38 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
     }
 
     private fun release() {
-        codec?.let { runCatching { it.stop() }; runCatching { it.release() } }
+        codec?.let {
+            runCatching { it.stop() }
+            runCatching { it.release() }
+        }
         codec = null
         pending = 0
-        width = 0; height = 0
+        width = 0
+        height = 0
     }
 
     private data class Nal(val start: Int, val end: Int, val type: Int)
+
+    /** Length of the start code at `i` (00 00 01 or 00 00 00 01), or 0 if there is none. */
+    private fun startCodeLength(d: ByteArray, i: Int): Int = when {
+        d[i].toInt() != 0 || d[i + 1].toInt() != 0 -> 0
+        d[i + 2].toInt() == 1 -> 3
+        d[i + 2].toInt() == 0 && d[i + 3].toInt() == 1 -> 4
+        else -> 0
+    }
 
     /** Splits an Annex-B access unit into NAL units (offsets include start codes). */
     private fun splitAnnexB(d: ByteArray): List<Nal> {
         val starts = ArrayList<Int>()
         var i = 0
         while (i + 3 < d.size) {
-            if (d[i].toInt() == 0 && d[i + 1].toInt() == 0 &&
-                (d[i + 2].toInt() == 1 || (d[i + 2].toInt() == 0 && d[i + 3].toInt() == 1))
-            ) {
+            val code = startCodeLength(d, i)
+            if (code > 0) {
                 starts += i
-                i += if (d[i + 2].toInt() == 1) 3 else 4
-            } else i++
+                i += code
+            } else {
+                i++
+            }
         }
         return starts.mapIndexed { n, s ->
             val payload = if (d[s + 2].toInt() == 1) s + 3 else s + 4

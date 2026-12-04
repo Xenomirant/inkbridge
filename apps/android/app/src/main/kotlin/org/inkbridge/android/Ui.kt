@@ -26,18 +26,17 @@ object Ui {
 
     fun Context.dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
-    fun rounded(color: Int, radius: Float, outline: Int? = null, outlineWidth: Int = 1) =
-        GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = radius
-            outline?.let { setStroke(outlineWidth, it) }
-        }
+    fun rounded(color: Int, radius: Float, outline: Int? = null, outlineWidth: Int = 1) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius
+        outline?.let { setStroke(outlineWidth, it) }
+    }
 
     /** A rounded surface that shows a ripple when pressed. */
     private fun pressable(color: Int, radius: Float, outline: Int? = null) = RippleDrawable(
         ColorStateList.valueOf(Color.argb(0x40, 0xFF, 0xFF, 0xFF)),
         rounded(color, radius, outline),
-        rounded(Color.WHITE, radius),
+        rounded(Color.WHITE, radius)
     )
 
     fun label(context: Context, value: CharSequence, size: Float, color: Int = TEXT, bold: Boolean = false) =
