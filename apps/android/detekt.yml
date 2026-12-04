@@ -1,0 +1,4 @@
+# detekt on top of its default rules (CI: the "Android app" job).
+style:
+  MaxLineLength:
+    maxLineLength: 120

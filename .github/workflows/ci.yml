@@ -67,6 +67,76 @@ jobs:
       - name: Test
         run: cargo test
 
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/android
+    env:
+      KTLINT: "1.8.0 a3fd620207d5c40da6ca789b95e7f823c54e854b7fade7f613e91096a3706d75"
+      DETEKT: "1.23.8 2ce2ff952e150baf28a29cda70a363b0340b3e81a55f43e51ec5edffc3d066c1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Rust targets for the tablet ABIs
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Build, unit tests and Android lint
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./gradlew testDebugUnitTest assembleDebug lintDebug
+      - name: ktlint
+        if: ${{ !cancelled() }}
+        run: |
+          read -r version sum <<< "$KTLINT"
+          curl -sSLf -o "$RUNNER_TEMP/ktlint" "https://github.com/pinterest/ktlint/releases/download/$version/ktlint"
+          echo "$sum  $RUNNER_TEMP/ktlint" | sha256sum -c -
+          java -jar "$RUNNER_TEMP/ktlint" "app/src/**/*.kt" "**/*.kts"
+      - name: detekt
+        if: ${{ !cancelled() }}
+        run: |
+          read -r version sum <<< "$DETEKT"
+          curl -sSLf -o "$RUNNER_TEMP/detekt.jar" \
+            "https://github.com/detekt/detekt/releases/download/v$version/detekt-cli-$version-all.jar"
+          echo "$sum  $RUNNER_TEMP/detekt.jar" | sha256sum -c -
+          java -jar "$RUNNER_TEMP/detekt.jar" --input app/src --config detekt.yml --build-upon-default-config
+
+  ipad:
+    name: iPad app
+    runs-on: macos-latest
+    env:
+      SWIFTLINT: "0.65.1 c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust core for the iPad and its simulator
+        run: apps/ios/build-core.sh
+      - name: Build for the simulator
+        working-directory: apps/ios
+        run: |
+          brew install xcodegen
+          xcodegen
+          xcodebuild -project Inkbridge.xcodeproj -scheme Inkbridge \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: SwiftLint
+        if: ${{ !cancelled() }}
+        working-directory: apps/ios
+        run: |
+          read -r version sum <<< "$SWIFTLINT"
+          curl -sSLf -o "$RUNNER_TEMP/swiftlint.zip" \
+            "https://github.com/realm/SwiftLint/releases/download/$version/portable_swiftlint.zip"
+          echo "$sum  $RUNNER_TEMP/swiftlint.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/swiftlint.zip" -d "$RUNNER_TEMP/swiftlint"
+          "$RUNNER_TEMP/swiftlint/swiftlint" lint --strict
+
   licences-and-advisories:
     name: cargo-deny
     runs-on: ubuntu-latest
