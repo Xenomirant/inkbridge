@@ -75,10 +75,12 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   pen. Pressure and tilt reported working by the user (2026-11-20) in Krita, Rnote, Inkscape and
   Blender; the other apps (Freeform, Notes, Preview, OneNote) are not recorded yet. The eraser and
   barrel button depend on the pen: the tested one has no eraser end.
-- **Pinch to zoom:** not on macOS. Two-finger scrolling works; a pinch is dropped, because macOS has
-  no public way to post a zoom gesture. A synthesized magnify gesture (undocumented `CGEvent`
-  fields) worked in a test but was taken out (2026-11-20): nothing that can break with any macOS
-  release.
+- **Pinch to zoom:** a pinch reaches apps as Ctrl + scroll (`ib-inject/src/pinch.rs`), which zooms
+  in Krita, Inkscape, Rnote, GIMP and most cross-platform apps. Apps that zoom only on a real pinch
+  (Preview, Safari, Maps) don't: macOS has no public way to post a zoom gesture, and a synthesized
+  one (undocumented `CGEvent` fields) was taken out on 2026-11-20 as it can break with any release.
+  If macOS's own screen zoom is set to "Use scroll gesture with modifier keys" with Control, it
+  zooms the whole screen instead.
 - **Capture:** ScreenCaptureKit (`ib-capture/src/macos.rs`), main display only. CPU frames (BGRA) for
   the software encoder, GPU pixel buffers (NV12) for VideoToolbox. The system scales frames to the
   encoder's size.

@@ -21,7 +21,7 @@ use objc2_core_graphics::{
 use std::time::{Duration, Instant};
 
 use crate::tracker::{PenTracker, Step};
-use crate::{InjectError, KeySink, PenSink, PointerSink};
+use crate::{InjectError, KeySink, PenSink, PinchZoom, PointerSink, TouchPoint};
 
 /// Any non-zero id; ties point events to the proximity event of our "tablet".
 const DEVICE_ID: i64 = 1;
@@ -115,8 +115,11 @@ pub struct MacPenSink {
     right: bool,
     last: CGPoint,
     scroll_carry: (f64, f64),
+    /// A pinch on the tablet, zooming as Ctrl + scroll.
+    pinch: PinchZoom,
+    zoom_carry: f64,
     access: Access,
-    /// Where key events go: the focused app, or (tests) one process.
+    /// Where key and zoom events go: the focused app, or (tests) one process.
     key_target: Option<i32>,
 }
 
@@ -205,6 +208,8 @@ impl MacPenSink {
             right: false,
             last: CGPoint { x: 0.0, y: 0.0 },
             scroll_carry: (0.0, 0.0),
+            pinch: PinchZoom::default(),
+            zoom_carry: 0.0,
             access: Access::default(),
             key_target: None,
         }
@@ -404,6 +409,30 @@ impl PenSink for MacPenSink {
 }
 
 impl PointerSink for MacPenSink {
+    /// A pinch zooms as Ctrl + scroll: macOS has no documented way to post
+    /// a pinch gesture, and apps that zoom understand this one.
+    fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
+        let zoom = self.pinch.frame(frame);
+        if !self.access.ready()? {
+            return Ok(());
+        }
+        let steps = whole_units(&mut self.zoom_carry, zoom);
+        if steps == 0 {
+            return Ok(());
+        }
+        let event =
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, steps, 0, 0);
+        let Some(e) = event.as_deref() else {
+            return Err(InjectError::Rejected("could not create the event".into()));
+        };
+        CGEvent::set_flags(Some(e), CGEventFlags::MaskControl);
+        match self.key_target {
+            Some(pid) => CGEvent::post_to_pid(pid, Some(e)),
+            None => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(e)),
+        }
+        Ok(())
+    }
+
     fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError> {
         if !self.access.ready()? {
             return Ok(());
@@ -603,6 +632,63 @@ mod tests {
         assert!(got[8].starts_with("44 ctrl+shift+"), "{}", got[8]);
         assert!(got[9].starts_with("123 shift+"), "{}", got[9]);
         assert_eq!(got[10], "49 cmd+  ", "Command-Space");
+        Ok(())
+    }
+
+    /// Pinches in a small app that records the events it gets
+    /// (`tests/key_receiver.swift`): spreading the fingers arrives as
+    /// Ctrl + scroll up, pinching as Ctrl + scroll down. The events go to
+    /// that process only. Needs Xcode's `swiftc` and the Accessibility
+    /// permission for the terminal app. Run with:
+    /// `cargo test -p ib-inject --lib pinch_reaches_an_app -- --ignored --nocapture`
+    #[test]
+    #[ignore = "posts scroll events to a helper app; needs swiftc and Accessibility"]
+    fn pinch_reaches_an_app_as_ctrl_scroll() -> Result<(), Box<dyn std::error::Error>> {
+        use ib_protocol::TouchPhase;
+        use std::io::BufRead;
+        let dir = std::env::temp_dir().join(format!("inkbridge-pinch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let receiver = dir.join("key_receiver");
+        let built = std::process::Command::new("swiftc")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/key_receiver.swift"
+            ))
+            .arg("-o")
+            .arg(&receiver)
+            .status()?;
+        assert!(built.success(), "swiftc failed");
+        let mut child = std::process::Command::new(&receiver)
+            .arg("3")
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().transpose()?.as_deref(), Some("ready"));
+
+        let mut sink = MacPenSink::with_scale(1.0);
+        sink.keys_to_process(i32::try_from(child.id())?);
+        let fingers = |spread: f64, phase| {
+            [0, 1].map(|id| TouchPoint {
+                id,
+                at: DesktopPoint {
+                    x: 400.0 + f64::from(id) * spread,
+                    y: 300.0,
+                },
+                phase,
+            })
+        };
+        sink.touch(&fingers(100.0, TouchPhase::Down))?;
+        sink.touch(&fingers(200.0, TouchPhase::Move))?;
+        sink.touch(&fingers(100.0, TouchPhase::Move))?;
+        sink.touch(&fingers(100.0, TouchPhase::Up))?;
+        let got: Vec<String> = lines.map_while(Result::ok).collect();
+        let _ = child.wait();
+        println!("{got:#?}");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].starts_with("scroll ctrl+ "), "{}", got[0]);
+        let dy = |line: &str| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap();
+        assert!(dy(&got[0]) > 0.0, "spread: zoom in");
+        assert!(dy(&got[1]) < 0.0, "pinch: zoom out");
         Ok(())
     }
 

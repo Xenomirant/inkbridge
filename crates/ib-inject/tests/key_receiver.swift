@@ -1,18 +1,24 @@
 // Prints every key-down event this process receives, one per line:
-// "<key code> <modifiers> <characters>". Used by the ignored test
-// `macos::tests::keys_reach_an_app`, which posts events to this process only.
+// "<key code> <modifiers> <characters>", and every scroll as
+// "scroll <modifiers> <vertical delta>". Used by the ignored tests
+// `macos::tests::keys_reach_an_app` and `pinch_reaches_an_app_as_ctrl_scroll`,
+// which post events to this process only.
 import AppKit
 
 final class Receiver: NSApplication {
     override func sendEvent(_ event: NSEvent) {
+        let flags = event.modifierFlags
+        var mods = ""
+        if flags.contains(.control) { mods += "ctrl+" }
+        if flags.contains(.option) { mods += "alt+" }
+        if flags.contains(.shift) { mods += "shift+" }
+        if flags.contains(.command) { mods += "cmd+" }
+        if mods.isEmpty { mods = "-" }
         if event.type == .keyDown {
-            let f = event.modifierFlags
-            var mods = ""
-            if f.contains(.control) { mods += "ctrl+" }
-            if f.contains(.option) { mods += "alt+" }
-            if f.contains(.shift) { mods += "shift+" }
-            if f.contains(.command) { mods += "cmd+" }
-            print("\(event.keyCode) \(mods.isEmpty ? "-" : mods) \(event.characters ?? "")")
+            print("\(event.keyCode) \(mods) \(event.characters ?? "")")
+            fflush(stdout)
+        } else if event.type == .scrollWheel {
+            print("scroll \(mods) \(event.scrollingDeltaY)")
             fflush(stdout)
         }
         super.sendEvent(event)
