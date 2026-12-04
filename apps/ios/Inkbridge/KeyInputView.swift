@@ -13,7 +13,8 @@ final class KeyInputView: UIView, UIKeyInput {
     var names = KeyNames(meta: "Win", ctrl: "Ctrl", alt: "Alt", shift: "Shift") {
         didSet {
             guard names != oldValue else { return }
-            for (role, label) in [("meta", names.meta), ("ctrl", names.ctrl), ("alt", names.alt), ("shift", names.shift)] {
+            let labels = [("meta", names.meta), ("ctrl", names.ctrl), ("alt", names.alt), ("shift", names.shift)]
+            for (role, label) in labels {
                 modifierButtons[role]?.setTitle(label, for: .normal)
             }
         }
@@ -78,42 +79,42 @@ final class KeyInputView: UIView, UIKeyInput {
             button(title) { [weak self] _ in self?.press(key) }
         }
         func modifier(_ role: String, _ title: String, _ toggle: @escaping (inout KeyModifiers) -> Void) -> UIButton {
-            let b = button(title) { [weak self] b in
+            let chip = button(title) { [weak self] pressed in
                 guard let self else { return }
                 toggle(&self.modifiers)
-                b.isSelected.toggle()
+                pressed.isSelected.toggle()
             }
-            modifierButtons[role] = b
-            return b
+            modifierButtons[role] = chip
+            return chip
         }
         // Tap: the key alone (Start; Spotlight on a Mac). The modifier
         // stays pressed for a shortcut when held.
         let meta = key(names.meta, .meta)
         meta.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(holdMeta(_:))))
         modifierButtons["meta"] = meta
-        for v in [
+        for item in [
             key("Esc", .escape), key("Tab", .tab), meta,
             modifier("ctrl", names.ctrl) { $0.ctrl.toggle() },
             modifier("alt", names.alt) { $0.alt.toggle() },
             modifier("shift", names.shift) { $0.shift.toggle() },
             key("←", .left), key("↑", .up), key("↓", .down), key("→", .right),
             key("Del", .delete), key("⏎", .enter),
-            button("✕") { [weak self] _ in _ = self?.resignFirstResponder() },
+            button("✕") { [weak self] _ in _ = self?.resignFirstResponder() }
         ] {
-            stack.addArrangedSubview(v)
+            stack.addArrangedSubview(item)
         }
         let container = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 48), inputViewStyle: .keyboard)
         stack.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor)
         ])
         return container
     }()
 
-    @objc private func holdMeta(_ g: UILongPressGestureRecognizer) {
-        guard g.state == .began else { return }
+    @objc private func holdMeta(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
         modifiers.meta.toggle()
         modifierButtons["meta"]?.isSelected = modifiers.meta
     }
@@ -122,9 +123,11 @@ final class KeyInputView: UIView, UIKeyInput {
         var config = UIButton.Configuration.gray()
         config.title = title
         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
-        let b = UIButton(configuration: config)
-        b.changesSelectionAsPrimaryAction = false
-        b.addAction(UIAction { a in action(a.sender as! UIButton) }, for: .touchUpInside)
-        return b
+        let control = UIButton(configuration: config)
+        control.changesSelectionAsPrimaryAction = false
+        control.addAction(UIAction { [weak control] _ in
+            if let control { action(control) }
+        }, for: .touchUpInside)
+        return control
     }
 }

@@ -47,9 +47,9 @@ final class InkView: UIView {
     /// The pen touched down.
     func begin(at point: CGPoint) {
         fade?.cancel()
-        let s = CALayer()
-        layer.insertSublayer(s, below: prediction)
-        stroke = s
+        let strokeLayer = CALayer()
+        layer.insertSublayer(strokeLayer, below: prediction)
+        stroke = strokeLayer
         widths = [:]
         last = point
     }

@@ -104,8 +104,10 @@ final class PadViewController: UIViewController {
         let bounds = view.bounds
         // About 5.2 points per millimetre on iPads (132 points per inch).
         input.setView(width: Float(bounds.width), height: Float(bounds.height), unitsPerMm: 5.2)
-        let a = input.area()
-        let rect = CGRect(x: CGFloat(a.x), y: CGFloat(a.y), width: CGFloat(a.width), height: CGFloat(a.height))
+        let active = input.area()
+        let rect = CGRect(
+            x: CGFloat(active.x), y: CGFloat(active.y), width: CGFloat(active.width), height: CGFloat(active.height)
+        )
         guard rect != area else { return }
         area = rect
         CATransaction.begin()
@@ -129,11 +131,12 @@ final class PadViewController: UIViewController {
         keysButton.isHidden = !session.keyboardAvailable()
         let link = host.usb ? "USB" : "Wi-Fi"
         if session.hasVideo() {
-            let l = session.latency()
+            let latency = session.latency()
             statusLabel.text = detailed
                 ? String(format: "%@ · %@ · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps",
-                         host.name, link, l.totalMs, l.totalP95Ms, l.encodeMs, l.networkMs, l.fps)
-                : String(format: "%@ · %@ · %.0f ms", host.name, link, l.totalMs)
+                         host.name, link, latency.totalMs, latency.totalP95Ms, latency.encodeMs,
+                         latency.networkMs, latency.fps)
+                : String(format: "%@ · %@ · %.0f ms", host.name, link, latency.totalMs)
         } else {
             statusLabel.text = String(format: "%@ · %.1f ms", host.name, Double(session.rttUs()) / 1000)
         }
@@ -142,11 +145,11 @@ final class PadViewController: UIViewController {
 
     private func setUpToolbar() {
         func chip(_ title: String, _ action: @escaping () -> Void) -> UIButton {
-            let b = UIButton(type: .system)
-            b.setTitle(title, for: .normal)
-            b.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
-            b.addAction(UIAction { _ in action() }, for: .touchUpInside)
-            return b
+            let button = UIButton(type: .system)
+            button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+            button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            return button
         }
         let back = chip("‹ Computers") { [weak self] in self?.model?.leave() }
         screenButton.setTitle("Screen", for: .normal)
@@ -160,7 +163,7 @@ final class PadViewController: UIViewController {
         statusLabel.textColor = .secondaryLabel
         statusLabel.isUserInteractionEnabled = true
         statusLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleDetail)))
-        for v in [back, screenButton, keysButton, statusLabel] as [UIView] { toolbar.addArrangedSubview(v) }
+        for item in [back, screenButton, keysButton, statusLabel] as [UIView] { toolbar.addArrangedSubview(item) }
         toolbar.axis = .horizontal
         toolbar.spacing = 16
         toolbar.layoutMargins = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
@@ -171,17 +174,17 @@ final class PadViewController: UIViewController {
         view.addSubview(toolbar)
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8)
         ])
     }
 
     @objc private func toggleDetail() { detailed.toggle() }
 
     private func displayMenu() -> [UIMenuElement] {
-        session.displays().enumerated().map { index, d in
-            let title = d.width == 0 ? d.name : "\(d.name) · \(d.width)×\(d.height)"
-            return UIAction(title: title, state: d.current ? .on : .off) { [weak self] _ in
-                guard let self, !d.current else { return }
+        session.displays().enumerated().map { index, display in
+            let title = display.width == 0 ? display.name : "\(display.name) · \(display.width)×\(display.height)"
+            return UIAction(title: title, state: display.current ? .on : .off) { [weak self] _ in
+                guard let self, !display.current else { return }
                 try? self.session.selectDisplay(index: UInt32(index))
             }
         }
@@ -207,7 +210,7 @@ final class PadViewController: UIViewController {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         if touches.contains(where: { $0.type == .direct }) {
-            for t in touches where t.type == .direct { fingers[ObjectIdentifier(t)] = nil }
+            for touch in touches where touch.type == .direct { fingers[ObjectIdentifier(touch)] = nil }
             input.fingersCancelled(tUs: Self.now())
         }
         handle(touches.filter { $0.type == .pencil }, event, ended: true)
@@ -219,18 +222,18 @@ final class PadViewController: UIViewController {
         }
         let direct = touches.filter { $0.type == .direct }
         guard !direct.isEmpty else { return }
-        for t in direct {
-            let key = ObjectIdentifier(t)
+        for touch in direct {
+            let key = ObjectIdentifier(touch)
             if ended {
                 fingers[key] = nil
             } else if fingers[key] == nil {
-                fingers[key] = (nextFingerId, t)
+                fingers[key] = (nextFingerId, touch)
                 nextFingerId &+= 1
             }
         }
-        let touching = fingers.values.map { f -> RawFinger in
-            let p = f.touch.location(in: view)
-            return RawFinger(id: f.id, x: Float(p.x), y: Float(p.y))
+        let touching = fingers.values.map { finger -> RawFinger in
+            let point = finger.touch.location(in: view)
+            return RawFinger(id: finger.id, x: Float(point.x), y: Float(point.y))
         }
         input.fingers(touching: touching, tUs: Self.now())
     }
@@ -249,13 +252,13 @@ final class PadViewController: UIViewController {
     }
 
     private func raw(_ touch: UITouch, contact: PenContact) -> RawPen {
-        let at = touch.preciseLocation(in: view)
+        let point = touch.preciseLocation(in: view)
         var roll: Float = 0
         if #available(iOS 17.5, *) {
             roll = Float(touch.rollAngle * 180 / .pi)
         }
         return RawPen(
-            tUs: UInt64(touch.timestamp * 1_000_000), x: Float(at.x), y: Float(at.y),
+            tUs: UInt64(touch.timestamp * 1_000_000), x: Float(point.x), y: Float(point.y),
             pressure: Self.pressure(touch),
             tilt: .altitudeAzimuth(altitude: Float(touch.altitudeAngle), azimuth: Float(touch.azimuthAngle(in: view))),
             rotation: roll, contact: contact, eraser: false, barrelButton: false
@@ -273,8 +276,8 @@ final class PadViewController: UIViewController {
             ink.end()
             return
         }
-        for t in touches {
-            ink.add(t.preciseLocation(in: ink), pressure: CGFloat(Self.pressure(t)))
+        for sample in touches {
+            ink.add(sample.preciseLocation(in: ink), pressure: CGFloat(Self.pressure(sample)))
         }
         let predicted = event?.predictedTouches(for: touch) ?? []
         ink.predict(predicted.map { $0.preciseLocation(in: ink) },
@@ -290,17 +293,19 @@ final class PadViewController: UIViewController {
     }
 
     /// The pencil near the screen (iPads with hover): the pointer follows.
-    @objc private func hover(_ r: UIHoverGestureRecognizer) {
-        guard r.zOffset > 0, !inContact else {
-            if r.state == .ended || r.state == .cancelled { input.penAway() }
+    @objc private func hover(_ recognizer: UIHoverGestureRecognizer) {
+        guard recognizer.zOffset > 0, !inContact else {
+            if recognizer.state == .ended || recognizer.state == .cancelled { input.penAway() }
             return
         }
-        switch r.state {
+        switch recognizer.state {
         case .began, .changed:
-            let at = r.location(in: view)
+            let point = recognizer.location(in: view)
             input.pen(events: [RawPen(
-                tUs: Self.now(), x: Float(at.x), y: Float(at.y), pressure: 0,
-                tilt: .altitudeAzimuth(altitude: Float(r.altitudeAngle), azimuth: Float(r.azimuthAngle(in: view))),
+                tUs: Self.now(), x: Float(point.x), y: Float(point.y), pressure: 0,
+                tilt: .altitudeAzimuth(
+                    altitude: Float(recognizer.altitudeAngle), azimuth: Float(recognizer.azimuthAngle(in: view))
+                ),
                 rotation: 0, contact: .hover, eraser: false, barrelButton: false
             )])
         case .ended, .cancelled:

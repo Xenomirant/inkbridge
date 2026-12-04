@@ -70,11 +70,11 @@ final class VideoRenderer: @unchecked Sendable {
 
     private static func formatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
         var description: CMVideoFormatDescription?
-        let status = sps.withUnsafeBytes { s in
-            pps.withUnsafeBytes { p in
+        let status = sps.withUnsafeBytes { spsBytes in
+            pps.withUnsafeBytes { ppsBytes in
                 let pointers = [
-                    s.bindMemory(to: UInt8.self).baseAddress!,
-                    p.bindMemory(to: UInt8.self).baseAddress!,
+                    spsBytes.bindMemory(to: UInt8.self).baseAddress!,
+                    ppsBytes.bindMemory(to: UInt8.self).baseAddress!
                 ]
                 let sizes = [sps.count, pps.count]
                 return CMVideoFormatDescriptionCreateFromH264ParameterSets(
@@ -104,7 +104,9 @@ final class VideoRenderer: @unchecked Sendable {
             blockBufferOut: &block
         ) == noErr, let block else { return nil }
         let copied = data.withUnsafeBytes { bytes in
-            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: data.count)
+            CMBlockBufferReplaceDataBytes(
+                with: bytes.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: data.count
+            )
         }
         guard copied == noErr else { return nil }
         var sample: CMSampleBuffer?

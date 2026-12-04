@@ -25,7 +25,9 @@ struct ScannerView: UIViewControllerRepresentable {
         private var done = false
         init(found: @escaping (String) -> Void) { self.found = found }
 
-        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+        func dataScanner(
+            _ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]
+        ) {
             for case .barcode(let code) in items {
                 if let text = code.payloadStringValue, text.hasPrefix("inkbridge:"), !done {
                     done = true

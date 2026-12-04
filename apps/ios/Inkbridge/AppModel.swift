@@ -62,9 +62,9 @@ final class AppModel: ObservableObject {
             await MainActor.run {
                 self.busy = false
                 switch result {
-                case .success(let s): self.show(s)
-                case .failure(let e):
-                    self.status = Self.describe(e)
+                case .success(let session): self.show(session)
+                case .failure(let error):
+                    self.status = Self.describe(error)
                     self.watchUsb()
                 }
             }
@@ -88,7 +88,9 @@ final class AppModel: ObservableObject {
         keeper = Task.detached {
             while !Task.isCancelled {
                 guard let current = await MainActor.run(body: { self.session }) else { return }
-                guard let better = client.betterSession(current: current, screen: screen, timeoutMs: 1500) else { continue }
+                guard let better = client.betterSession(current: current, screen: screen, timeoutMs: 1500) else {
+                    continue
+                }
                 await MainActor.run {
                     if self.session === current {
                         self.session = better
@@ -106,8 +108,8 @@ final class AppModel: ObservableObject {
     func leave() {
         keeper?.cancel()
         keeper = nil
-        if let s = session {
-            Task.detached { s.disconnect() }
+        if let session {
+            Task.detached { session.disconnect() }
         }
         session = nil
         refresh()
@@ -123,13 +125,13 @@ final class AppModel: ObservableObject {
         let screen = Self.screen()
         usbWatch = Task.detached {
             while !Task.isCancelled {
-                guard let s = client.waitUsb(screen: screen, timeoutMs: 2000) else { continue }
+                guard let found = client.waitUsb(screen: screen, timeoutMs: 2000) else { continue }
                 await MainActor.run {
                     self.usbWatch = nil
                     if self.session == nil && !self.busy {
-                        self.show(s)
+                        self.show(found)
                     } else {
-                        s.disconnect()
+                        found.disconnect()
                     }
                 }
                 return
@@ -161,8 +163,8 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated static func describe(_ error: Error) -> String {
-        if let e = error as? InkbridgeError {
-            return "\(e)"
+        if let known = error as? InkbridgeError {
+            return "\(known)"
         }
         return "Connection failed: \(error.localizedDescription)"
     }
@@ -182,8 +184,9 @@ final class AppModel: ObservableObject {
         }
         if let data = try? Data(contentsOf: hostsURL),
            let old = try? JSONDecoder().decode([OldHost].self, from: data) {
-            for h in old {
-                try? client.importHost(code: h.code, name: h.name, lastUsedMs: UInt64(h.lastUsed.timeIntervalSince1970 * 1000))
+            for host in old {
+                let lastUsedMs = UInt64(host.lastUsed.timeIntervalSince1970 * 1000)
+                try? client.importHost(code: host.code, name: host.name, lastUsedMs: lastUsedMs)
             }
             try? FileManager.default.removeItem(at: hostsURL)
         }

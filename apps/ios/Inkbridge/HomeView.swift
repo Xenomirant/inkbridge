@@ -20,7 +20,7 @@ struct HomeView: View {
                     Button { model.connect(to: host) } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(host.name).font(.title3.weight(.semibold))
-                            Text("Used \(Date(timeIntervalSince1970: Double(host.lastUsedMs) / 1000).formatted(.relative(presentation: .named))) · tap to connect")
+                            Text("Used \(Self.ago(host.lastUsedMs)) · tap to connect")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -61,5 +61,10 @@ struct HomeView: View {
             Button("Cancel", role: .cancel) {}
         }
         .onAppear { model.refresh(); model.watchUsb() }
+    }
+
+    /// "2 days ago" for a time in milliseconds since 1970.
+    private static func ago(_ milliseconds: UInt64) -> String {
+        Date(timeIntervalSince1970: Double(milliseconds) / 1000).formatted(.relative(presentation: .named))
     }
 }
