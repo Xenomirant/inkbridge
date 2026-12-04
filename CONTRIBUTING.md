@@ -3,7 +3,7 @@
 Thanks for helping! Read [`docs/architecture.md`](docs/architecture.md) and [`docs/plan.md`](docs/plan.md) first.
 
 ## Ground rules
-- **Latency is the main product metric.** A change that adds latency to the pen or video path needs numbers (`tools/latency-probe` or the stage stats in `ib-clock`) in the PR.
+- **Latency is the main product metric.** A change that adds latency to the pen or video path needs measured numbers in the PR (see "How to measure" in [`docs/latency.md`](docs/latency.md)).
 - **The default path never needs admin rights, drivers or adb.** Features that need them are opt-in **Advanced options** (architecture §6).
 - **Platform code stays at the edges.** OS-specific code lives only inside backend modules behind the `PenSink`, `ScreenSource` and `VideoEncoder` traits, gated with `#[cfg(target_os = …)]`. Pure crates (`ib-protocol`, `ib-geometry`, `ib-clock`, `ib-ink`) never do I/O or touch the OS.
 - **Every backend has a fake** so the pipeline is testable in CI without hardware.
