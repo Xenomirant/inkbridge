@@ -174,6 +174,13 @@ impl Displays {
         self.state().chosen
     }
 
+    /// The display shown, if not the main one and still connected (it may
+    /// have been unplugged since it was chosen).
+    pub fn chosen_connected(&self) -> Option<Display> {
+        let id = self.chosen()?;
+        self.all().into_iter().find(|d| d.id == id)
+    }
+
     /// Position in [`all`](Self::all) of the display shown.
     pub fn current(&self) -> usize {
         let chosen = self.chosen();
@@ -764,6 +771,23 @@ mod tests {
             d.session_started().is_none(),
             "nothing chosen: nothing to fall back from"
         );
+    }
+
+    #[test]
+    fn an_unplugged_shown_display_is_not_connected() {
+        let fake = Fake::default();
+        let live = fake.live.clone();
+        let d = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let index = d.extend(wanted((1920, 1200), false)).unwrap();
+        let shown = d.switch(index).unwrap();
+        assert_eq!(d.chosen_connected().map(|c| c.id), Some(shown.id));
+        // Gone from the OS's list without the host removing it.
+        live.lock().unwrap().clear();
+        assert_eq!(d.chosen(), Some(shown.id));
+        assert!(d.chosen_connected().is_none());
     }
 
     #[test]

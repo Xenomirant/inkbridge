@@ -187,18 +187,16 @@ pub fn explain_permissions() {
 /// The pen backend. Linux: the uinput virtual tablet (pressure; Advanced
 /// option), else on Wayland the portal pointer (no setup, no pressure).
 pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_inject::InjectError> {
+    // A shown display that was unplugged: the pen covers the desktop until
+    // the next session falls back to the main display.
     #[cfg(target_os = "macos")]
     if let Some(id) = chosen_display().and_then(|id| u32::try_from(id).ok()) {
         return Ok(Box::new(ib_inject::MacPenSink::on_display(id)));
     }
     #[cfg(windows)]
-    if let Some(id) = chosen_display() {
+    if let Some(display) = Displays::get().chosen_connected() {
         let mut sink = ib_inject::platform_sink(desktop)?;
-        let bounds = displays()
-            .into_iter()
-            .find(|d| d.id == id)
-            .map_or_else(primary_display, |d| d.bounds);
-        sink.set_display(id, bounds);
+        sink.set_display(display.id, display.bounds);
         return Ok(sink);
     }
     let sink = ib_inject::platform_sink(desktop);
@@ -233,11 +231,12 @@ pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_injec
 use crate::displays::Displays;
 pub use crate::displays::{EXTRA_NAME, ExtraScreen};
 
-/// The display shown, if not the main one (for the pen and capture on
-/// macOS and Windows; Linux routes through the display model itself).
+/// The display shown, if not the main one and still connected (for the pen
+/// and capture on macOS and Windows; Linux routes through the display model
+/// itself).
 #[cfg(any(target_os = "macos", windows))]
 fn chosen_display() -> Option<u64> {
-    Displays::get().chosen()
+    Displays::get().chosen_connected().map(|d| d.id)
 }
 
 /// Position in [`displays`] of the display being shown.
