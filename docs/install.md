@@ -51,6 +51,9 @@ Download `Inkbridge_android.apk` on the tablet and open it. Android asks to allo
 from your browser or file manager: allow it for this install. Later alpha builds install over this
 one, and your paired computers stay.
 
+If Android says the app conflicts with an existing package, the installed app was built by
+someone else (for example from the source code): uninstall it first, then pair again.
+
 ### iPad
 Not in the alpha builds yet. The iPad app can be built and installed from Xcode with a free Apple
 ID: see [apps/ios/README.md](../apps/ios/README.md).
