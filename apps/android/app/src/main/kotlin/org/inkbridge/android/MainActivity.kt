@@ -35,7 +35,7 @@ class MainActivity : ComponentActivity() {
         storage.hand?.let { StylusMapper.direction.hand = it }
         setContentView(buildUi())
         refresh()
-        handleIntent(intent)
+        handleIntent(intent, recreated = savedInstanceState != null)
         if (storage.hand == null) askHand()
         // Android stopped the app while a pad was open (an update, low
         // memory): carry on where the user was.
@@ -111,10 +111,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** `inkbridge:pair?...` links, e.g. from the system camera's QR scanner or adb. */
-    private fun handleIntent(intent: Intent?) {
-        val code = intent?.data?.toString() ?: return
-        if (code.startsWith("inkbridge:")) pair(code)
+    /** Pairs with the computer of a pairing link this screen was opened with ([DeepLink]). */
+    private fun handleIntent(intent: Intent, recreated: Boolean = false) {
+        val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        DeepLink.pairingCode(intent.data?.toString(), recreated, fromHistory)?.let { pair(it) }
     }
 
     private fun buildUi(): android.view.View {
