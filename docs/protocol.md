@@ -71,7 +71,8 @@ Windows names.
 
 ## Touch gestures (0.5)
 Once the session's video is set up, a host sends `TouchGestures { native }`
-to clients of 0.5 or later. With `native: true` (the host injects real touch where the fingers are:
+to clients of 0.5 or later, and again when the session gets or loses its picture later (another
+display chosen, or the main display freed by another tablet). With `native: true` (the host injects real touch where the fingers are:
 Windows, Linux with uinput or a portal that granted touch) the client sends every two-finger gesture
 as `Touch` frames, from the moment the fingers have moved a few millimetres, without deciding between
 scrolling and zooming: the computer's apps pan, zoom and rotate as on a touchscreen (maps pan, Krita

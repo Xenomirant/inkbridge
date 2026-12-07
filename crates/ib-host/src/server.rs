@@ -307,6 +307,11 @@ struct SessionState {
     /// The display menu last sent to the tablet: its `SelectDisplay`
     /// index points into this, whatever changed since.
     sent: Vec<(ib_protocol::DisplayInfo, Listed)>,
+    /// The protocol minor version of the tablet's app.
+    minor: u16,
+    /// Whether touch was last set up for a session with a picture (see
+    /// [`Host::set_up_touch`]).
+    touch_video: bool,
 }
 
 /// Logs what the network did to the video every couple of seconds (debug
@@ -444,6 +449,10 @@ pub struct Host {
     capture: std::sync::OnceLock<CaptureFactory>,
     /// The display model in place of this computer's (tests).
     displays: std::sync::OnceLock<&'static Displays>,
+    /// One session at a time captures the main display, as on the portal
+    /// stream (tests).
+    #[cfg(test)]
+    main_stream_limited: std::sync::atomic::AtomicBool,
     /// What brings tablets on a cable here (tethering, usbmuxd, adb).
     links: std::sync::Mutex<Vec<Arc<dyn crate::links::CableLink>>>,
     /// Tablets reached by dialling over USB, handed to the accept loop,
@@ -507,6 +516,8 @@ impl Host {
             main_stream: std::sync::Mutex::new(None),
             capture: std::sync::OnceLock::new(),
             displays: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            main_stream_limited: std::sync::atomic::AtomicBool::new(false),
             links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
@@ -659,6 +670,14 @@ impl Host {
     #[cfg(test)]
     fn use_displays(&self, displays: &'static Displays) {
         let _ = self.displays.set(displays);
+    }
+
+    /// Lets one session at a time capture the main display, as on the
+    /// portal stream (tests).
+    #[cfg(test)]
+    fn limit_main_stream(&self) {
+        self.main_stream_limited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The display model the sessions share: this computer's
@@ -1169,6 +1188,8 @@ impl Host {
             display_choice: hello.version.minor >= ib_protocol::DISPLAY_CHOICE_MINOR,
             client_max: (hello.caps.max_width, hello.caps.max_height),
             sent: Vec::new(),
+            minor: hello.version.minor,
+            touch_video: false,
         };
         self.publish_tablet(&session, conn, &hello.device_name, transport);
         // The pen thread learns where this tablet starts before an extra
@@ -1197,8 +1218,7 @@ impl Host {
             .negotiate_codec(&hello.caps)
             .map(|_| self.start_video(conn, &mut session, region));
 
-        self.set_up_touch(&mut ctl, pen, session.video.is_some(), hello.version.minor)
-            .await?;
+        self.set_up_touch(&mut ctl, &mut session).await?;
 
         // Datagrams → pen thread, on their own task.
         let pen_rx = conn.pen();
@@ -1320,8 +1340,12 @@ impl Host {
             .main_stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Capture made in place of the OS's (tests) is never the portal's.
-        let one = self.capture.get().is_none() && one_main_stream();
+        let one = one_main_stream();
+        #[cfg(test)]
+        let one = one
+            || self
+                .main_stream_limited
+                .load(std::sync::atomic::Ordering::Relaxed);
         claim_main_stream(&mut main, one, pen, display)
     }
 
@@ -1394,21 +1418,22 @@ impl Host {
     /// Fingers act where they touch the picture when the tablet shows it;
     /// otherwise (pen-only) gestures start at the cursor. Tells the tablet
     /// whether to send two fingers as plain touch: real touch where the
-    /// fingers are needs the picture under them.
+    /// fingers are needs the picture under them. Runs again when the
+    /// session gets or loses its picture.
     async fn set_up_touch(
         &self,
         ctl: &mut ib_transport::Control,
-        pen: SessionId,
-        video: bool,
-        minor: u16,
+        session: &mut SessionState,
     ) -> anyhow::Result<()> {
+        let video = session.video.is_some();
+        session.touch_video = video;
         let mapping = if video {
             TouchMapping::Absolute
         } else {
             TouchMapping::AnchoredAtPointer
         };
-        self.to_pen(pen, Input::SetTouchMapping(mapping));
-        if minor >= ib_protocol::TOUCH_GESTURES_MINOR {
+        self.to_pen(session.pen, Input::SetTouchMapping(mapping));
+        if session.minor >= ib_protocol::TOUCH_GESTURES_MINOR {
             ctl.send(&ControlMessage::TouchGestures {
                 native: self.config.touch && video,
             })
@@ -1740,6 +1765,9 @@ impl Host {
             .apply_viewport(ctl, session.pen, session.display, width, height)
             .await?;
         self.restart_video(session, region);
+        if session.video.is_some() != session.touch_video {
+            self.set_up_touch(ctl, session).await?;
+        }
         Ok(())
     }
 
@@ -3310,6 +3338,35 @@ mod tests {
                 .is_err()
         );
         assert_eq!(names(&host), ["Pad A", "Pad B"]);
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "the shape `wait_for` takes")]
+    fn touch_msg(m: ControlMessage) -> Option<bool> {
+        match m {
+            ControlMessage::TouchGestures { native } => Some(native),
+            _ => None,
+        }
+    }
+
+    /// A session that gets its picture later (here a second tablet on a
+    /// main display of one stream, which then chooses another display)
+    /// sets up touch for the picture: real touch where the fingers are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn touch_follows_the_picture() {
+        let (host, identity, addr, _) = fake_display_host(2, &[(2, (1920, 1080))]);
+        host.limit_main_stream();
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has the picture");
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        assert!(!wait_for(&mut ctl_b, touch_msg).await, "B has none");
+
+        ctl_b
+            .send(&ControlMessage::SelectDisplay { index: 1 })
+            .await
+            .unwrap();
+        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has one now");
     }
 
     /// Where the main display is one stream for the process (Linux), one
