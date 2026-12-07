@@ -52,20 +52,20 @@ pub fn write(dir: &Path, offer: &PairingOffer, host_name: &str) -> anyhow::Resul
 pub fn open(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
+        let mut c = crate::process::command("cmd");
         // `start ""` treats the first quoted argument as the window title.
         c.args(["/C", "start", ""]).arg(path);
         c
     };
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let mut c = std::process::Command::new("open");
+        let mut c = crate::process::command("open");
         c.arg(path);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
+        let mut c = crate::process::command("xdg-open");
         c.arg(path);
         c
     };

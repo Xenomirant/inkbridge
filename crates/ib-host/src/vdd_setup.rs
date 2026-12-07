@@ -16,7 +16,6 @@
 //! screen. `--remove-virtual-display` undoes all four steps.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, bail, ensure};
 
@@ -38,7 +37,7 @@ fn home() -> PathBuf {
 
 /// Runs a program, failing with its output if it fails.
 fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new(program)
+    let out = crate::process::command(program)
         .args(args)
         .output()
         .with_context(|| format!("couldn't run {program}"))?;
@@ -89,7 +88,7 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 /// Whether this process runs with admin rights.
 fn elevated() -> bool {
     // `net session` needs admin rights and changes nothing.
-    Command::new("net")
+    crate::process::command("net")
         .arg("session")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -103,7 +102,7 @@ fn run_elevated(arg: &str) -> anyhow::Result<i32> {
         "$p = Start-Process -FilePath '{}' -ArgumentList '{arg}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
         exe.display().to_string().replace('\'', "''")
     );
-    let status = Command::new("powershell.exe")
+    let status = crate::process::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()?;
     Ok(status.code().unwrap_or(1))

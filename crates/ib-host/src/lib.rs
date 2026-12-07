@@ -13,6 +13,7 @@ pub mod linux_sink;
 pub mod pairing_page;
 pub mod pen_thread;
 pub mod platform;
+pub mod process;
 pub mod scroll;
 #[cfg(all(target_os = "linux", feature = "wayland", feature = "vaapi"))]
 pub mod selftest;

@@ -36,7 +36,7 @@ pub fn set_usb_routing(fix: bool) -> anyhow::Result<()> {
         };
         let script = format!("{filter} | ForEach-Object {{ $_ | {action} }}");
         // Elevated child PowerShell: Windows shows its admin prompt.
-        let status = std::process::Command::new("powershell.exe")
+        let status = crate::process::command("powershell.exe")
             .args(["-NoProfile", "-Command"])
             .arg(format!(
                 "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','{}'",
@@ -84,7 +84,7 @@ pub fn set_uinput_access(enable: bool) -> anyhow::Result<()> {
              {{ ! command -v setfacl >/dev/null || setfacl -b /dev/uinput; }}"
         )
     };
-    let has_pkexec = std::process::Command::new("pkexec")
+    let has_pkexec = crate::process::command("pkexec")
         .arg("--version")
         .output()
         .is_ok();
@@ -93,7 +93,7 @@ pub fn set_uinput_access(enable: bool) -> anyhow::Result<()> {
             "no graphical admin prompt (pkexec) found. Run instead:\n  sudo sh -c \"{script}\""
         );
     }
-    let status = std::process::Command::new("pkexec")
+    let status = crate::process::command("pkexec")
         .args(["sh", "-c", &script])
         .status()?;
     anyhow::ensure!(
@@ -436,7 +436,7 @@ pub fn key_names() -> [&'static str; 4] {
 /// The computer's name as shown on the tablet.
 pub fn host_name() -> String {
     #[cfg(target_os = "macos")]
-    if let Ok(out) = std::process::Command::new("scutil")
+    if let Ok(out) = crate::process::command("scutil")
         .args(["--get", "ComputerName"])
         .output()
         && let Ok(name) = String::from_utf8(out.stdout)

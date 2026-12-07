@@ -12,7 +12,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Command;
 
 /// What to tell the user when adb is wanted but not found.
 pub const NOT_FOUND: &str = "adb not found. Install Android's platform tools and put adb on the PATH \
@@ -55,7 +54,7 @@ fn adb_candidates_with(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
 /// The first adb that runs.
 pub fn find_adb() -> Option<PathBuf> {
     adb_candidates().into_iter().find(|adb| {
-        Command::new(adb)
+        crate::process::command(adb)
             .arg("version")
             .output()
             .is_ok_and(|o| o.status.success())
@@ -85,7 +84,7 @@ pub(crate) fn reverse_new(
     known: &HashSet<String>,
 ) -> HashSet<String> {
     let spec = format!("tcp:{port}");
-    let listing = Command::new(adb).arg("devices").output();
+    let listing = crate::process::command(adb).arg("devices").output();
     let devices = listing.map_or_else(
         |_| Vec::new(),
         |o| ready_devices(&String::from_utf8_lossy(&o.stdout)),
@@ -99,7 +98,7 @@ pub(crate) fn reverse_new(
         if reversed.contains(&serial) {
             continue;
         }
-        let done = Command::new(adb)
+        let done = crate::process::command(adb)
             .args(["-s", &serial, "reverse", &spec, &spec])
             .output()
             .is_ok_and(|o| o.status.success());

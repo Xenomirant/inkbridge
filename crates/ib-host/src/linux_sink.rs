@@ -232,7 +232,7 @@ pub mod gnome {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        match std::process::Command::new("gsettings")
+        match crate::process::command("gsettings")
             .args(["set", &settings_path(device), "output", &value])
             .status()
         {
@@ -243,13 +243,13 @@ pub mod gnome {
 
     /// Back to GNOME's automatic mapping.
     pub fn reset(device: Device) {
-        let _ = std::process::Command::new("gsettings")
+        let _ = crate::process::command("gsettings")
             .args(["reset", &settings_path(device), "output"])
             .status();
     }
 
     fn current_monitors() -> Vec<Monitor> {
-        let out = std::process::Command::new("gdbus")
+        let out = crate::process::command("gdbus")
             .args([
                 "call",
                 "--session",
