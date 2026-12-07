@@ -225,6 +225,9 @@ fn make_encoder(
             let config = hardware_config(region, client_max);
             let (width, height, bitrate_kbps) = (config.width, config.height, config.bitrate_kbps);
             let enc = ib_encode::MfEncoder::new(&gpu.device, (frame.width, frame.height), config)?;
+            for skipped in enc.skipped_encoders() {
+                tracing::warn!(%skipped, "hardware video encoder skipped");
+            }
             tracing::info!(
                 encoder = enc.encoder_name(),
                 ?region,
