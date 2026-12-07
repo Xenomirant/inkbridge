@@ -3,7 +3,8 @@
 //! Format (a URI so phone camera apps recognise it):
 //! `inkbridge:pair?v=1&a=<addr>,<addr>&fp=<64 hex>&s=<32 hex>`
 //!
-//! - `a`: host socket addresses to try, in order (USB link first, then LAN);
+//! - `a`: host socket addresses to try, in order (USB link first, then LAN,
+//!   VPNs and tunnels last);
 //! - `fp`: SHA-256 of the host certificate, pinned by the client;
 //! - `s`: one-time 128-bit secret proving the client saw the QR code.
 

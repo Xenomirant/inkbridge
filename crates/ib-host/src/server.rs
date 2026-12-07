@@ -1364,31 +1364,75 @@ impl crate::links::LinkHost for Host {
     }
 }
 
-/// Addresses to put in the QR code: every non-loopback IPv4 address, with
-/// likely USB-tethering links first (Android's tether ranges), so a tablet
-/// on a cable connects over it.
+/// Addresses to put in the QR code (the only way a tablet learns them;
+/// it keeps the code it scanned): see [`order_addrs`].
 pub fn advertised_addrs(port: u16) -> Vec<SocketAddr> {
-    let mut v4: Vec<std::net::Ipv4Addr> = if_addrs::get_if_addrs()
+    let interfaces = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| !i.is_loopback())
         .filter_map(|i| match i.ip() {
-            IpAddr::V4(ip) if !ip.is_link_local() => Some(ip),
-            _ => None,
-        })
-        .collect();
-    v4.sort_by_key(|ip| !is_probably_tether(*ip));
-    v4.dedup();
-    v4.into_iter()
+            IpAddr::V4(ip) => Some((i.name, ip)),
+            IpAddr::V6(_) => None,
+        });
+    order_addrs(interfaces)
+        .into_iter()
         .take(4)
         .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
         .collect()
+}
+
+/// The IPv4 addresses of these interfaces (name, address) in the order a
+/// tablet should try them: likely USB-tethering links first (Android's
+/// tether ranges), so a tablet on a cable connects over it, then the
+/// local network, and VPNs and other tunnels last: a tablet is rarely on
+/// the same VPN, and each address that doesn't answer costs it seconds.
+/// Without loopback, link-local addresses and repeats.
+fn order_addrs(interfaces: impl IntoIterator<Item = (String, Ipv4Addr)>) -> Vec<Ipv4Addr> {
+    let mut v4: Vec<(u8, Ipv4Addr)> = Vec::new();
+    for (name, ip) in interfaces {
+        if ip.is_loopback() || ip.is_link_local() || v4.iter().any(|(_, seen)| *seen == ip) {
+            continue;
+        }
+        let rank = if is_probably_tether(ip) {
+            0
+        } else if is_probably_tunnel(&name, ip) {
+            2
+        } else {
+            1
+        };
+        v4.push((rank, ip));
+    }
+    v4.sort_by_key(|(rank, _)| *rank);
+    v4.into_iter().map(|(_, ip)| ip).collect()
 }
 
 fn is_probably_tether(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
     // Classic Android RNDIS tethering subnets.
     o[0] == 192 && o[1] == 168 && (o[2] == 42 || o[2] == 43 || o[2] == 44)
+}
+
+/// A VPN or other tunnel: by the interface's name (macOS `utun`, Linux
+/// `tun`/`tap`/`wg`/`ppp`, Tailscale, ZeroTier, IPsec), or by a shared
+/// address (100.64.0.0/10, used by Tailscale and carrier NAT).
+fn is_probably_tunnel(name: &str, ip: Ipv4Addr) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "utun",
+        "tun",
+        "tap",
+        "wg",
+        "wireguard",
+        "tailscale",
+        "zt",
+        "zerotier",
+        "ppp",
+        "ipsec",
+    ];
+    let name = name.to_ascii_lowercase();
+    let o = ip.octets();
+    let shared = o[0] == 100 && (64..128).contains(&o[1]);
+    shared || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// The link an incoming connection came over: a tablet on this computer's
@@ -2523,5 +2567,53 @@ mod tests {
     fn tether_addresses_sort_first() {
         assert!(is_probably_tether("192.168.42.129".parse().unwrap()));
         assert!(!is_probably_tether("10.200.111.151".parse().unwrap()));
+    }
+
+    /// Tethering first, the local network next, VPNs and tunnels last; no
+    /// loopback, link-local or repeated addresses.
+    #[test]
+    fn addresses_are_ordered_tether_lan_then_tunnels() {
+        let interfaces = [
+            ("utun4", "10.101.22.78"),
+            ("en0", "192.168.1.20"),
+            ("Tailscale", "100.101.102.103"),
+            ("lo0", "127.0.0.1"),
+            ("en7", "192.168.42.129"),
+            ("wg0", "10.8.0.2"),
+            ("en5", "169.254.10.1"),
+            ("Ethernet", "100.64.0.1"),
+            ("en1", "10.0.0.7"),
+            ("ppp0", "172.16.5.5"),
+            ("en0", "192.168.1.20"),
+            ("tap0", "10.9.0.3"),
+            ("ipsec0", "10.10.0.4"),
+            ("zt3jnm", "10.147.17.2"),
+        ]
+        .map(|(name, ip)| (name.to_owned(), ip.parse().unwrap()));
+        let order: Vec<String> = order_addrs(interfaces)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "192.168.42.129",
+                "192.168.1.20",
+                "10.0.0.7",
+                "10.101.22.78",
+                "100.101.102.103",
+                "10.8.0.2",
+                "100.64.0.1",
+                "172.16.5.5",
+                "10.9.0.3",
+                "10.10.0.4",
+                "10.147.17.2",
+            ]
+        );
+        assert!(!is_probably_tunnel("en0", "100.128.0.1".parse().unwrap()));
+        assert!(!is_probably_tunnel(
+            "en0",
+            "100.63.255.255".parse().unwrap()
+        ));
     }
 }
