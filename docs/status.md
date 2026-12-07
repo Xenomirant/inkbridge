@@ -268,9 +268,11 @@ own (home-screen USB watch, reconnects, moving onto the cable) hear "In use by P
 of waiting, so the tablet that lost the computer doesn't take it back. Apps before 0.6 get Busy
 unless they pair. While a session runs the cable links dial the other tablets every 3 s, so an iPad
 on `usbmuxd` can take over too. The core's errors are now plain sentences (unreachable names every
-address tried), and VPN and tunnel addresses go last in the pairing code. Tested on loopback with
-fake tablets only. To do: the apps' side (show `Session.endReason()`, keep the pad open with it,
-the iPad's error text, see below), then two real tablets. Both tablets at once is left open.
+address tried) on both apps, and VPN and tunnel addresses go last in the pairing code. The pad of
+the tablet that lost the computer shows why (`Session.endReason()`) instead of "reconnecting".
+Tested on loopback with fake tablets only. To do: two real tablets. Using both connected tablets at
+once (each with its own pen and picture) is what the user wants where possible: the next design
+step (see ADR-0013, Consequences).
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

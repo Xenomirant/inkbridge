@@ -249,8 +249,9 @@ final class PadViewController: UIViewController {
 extension PadViewController {
     private func tick() {
         guard session.isConnected() else {
-            // The app's keeper reconnects and brings a new pad.
-            statusLabel.text = "Connection lost, reconnecting…"
+            // The app's keeper reconnects and brings a new pad, unless
+            // another tablet took the computer over.
+            statusLabel.text = session.endReason() ?? "Connection lost, reconnecting…"
             return
         }
         let host = session.host()

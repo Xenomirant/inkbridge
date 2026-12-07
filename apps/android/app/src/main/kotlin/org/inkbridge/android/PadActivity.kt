@@ -96,7 +96,8 @@ class PadActivity : ComponentActivity() {
                 return
             }
             if (!s.isConnected()) {
-                status("Connection lost, reconnecting…", warning = true)
+                // Reconnects on its own, unless another tablet took the computer over.
+                status(s.endReason() ?: "Connection lost, reconnecting…", warning = true)
                 return
             }
             val host = s.host()
