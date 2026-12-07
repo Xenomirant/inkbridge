@@ -284,6 +284,7 @@ async fn main() -> anyhow::Result<()> {
         display: args.display,
         adb: args.adb,
         fake_sink: args.fake_sink,
+        config_dir: None,
     })?;
     if args.force_pairing || service.host().paired_count().await == 0 {
         show_offer(

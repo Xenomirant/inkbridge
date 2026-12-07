@@ -26,6 +26,9 @@ pub struct ServiceOptions {
     pub adb: bool,
     /// Log pen events instead of injecting them (testing).
     pub fake_sink: bool,
+    /// Where the identity, pairings and settings live; `None` is the
+    /// user's ([`storage::config_dir`]). Tests pass a folder of their own.
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for ServiceOptions {
@@ -35,6 +38,7 @@ impl Default for ServiceOptions {
             display: None,
             adb: false,
             fake_sink: false,
+            config_dir: None,
         }
     }
 }
@@ -70,7 +74,10 @@ impl Service {
             tracing::warn!("virtual display: {e}");
         }
 
-        let dir = storage::config_dir();
+        let dir = options
+            .config_dir
+            .clone()
+            .unwrap_or_else(storage::config_dir);
         let identity = storage::load_or_create_identity(&dir)?;
         let store = PairingStore::load(&dir.join("paired-devices.txt"))?;
         #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -260,15 +267,21 @@ mod tests {
     use super::*;
 
     /// The whole host starts on a free port with a fake pen, reports no
-    /// tablet, opens pairing on request and stops cleanly.
+    /// tablet, opens pairing on request and stops cleanly, keeping to its
+    /// own folder (never the user's pairings and identity).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_service_starts_reports_and_stops() {
+        let dir =
+            std::env::temp_dir().join(format!("inkbridge-service-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let service = Service::start(&ServiceOptions {
             port: 0,
             fake_sink: true,
+            config_dir: Some(dir.clone()),
             ..ServiceOptions::default()
         })
         .unwrap();
+        assert_eq!(service.config_dir(), dir);
         let mut status = service.status();
         assert_eq!(status.borrow().tablet, None);
         let offer = service.open_pairing().await.unwrap();
@@ -278,6 +291,11 @@ mod tests {
         service.host().close_pairing().await;
         assert!(!service.status().borrow().pairing_open);
         service.shutdown();
+        assert!(
+            dir.join("host-cert.der").exists(),
+            "identity kept in the test's folder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// adb wanted but missing: the host starts without the adb link.
