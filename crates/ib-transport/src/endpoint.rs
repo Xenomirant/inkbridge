@@ -653,8 +653,9 @@ mod tests {
         let addr = host.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let conn = host.accept().await.unwrap().unwrap();
-            let batch = conn.pen().recv().await;
-            (batch, conn)
+            let pen = conn.pen();
+            let batch = pen.recv().await;
+            (batch, pen.undecodable.load(Ordering::Relaxed), conn)
         });
         let conn = within(client.connect(addr, host_id.fingerprint()))
             .await
@@ -666,11 +667,11 @@ mod tests {
         };
         quic.send_datagram(Bytes::copy_from_slice(&garbage))
             .unwrap();
-        // Let the garbage arrive first.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         conn.pen().send(&sample_batch()).unwrap();
-        let (got, _host_conn) = within(server).await.unwrap();
+        let (got, skipped, _host_conn) = within(server).await.unwrap();
         assert_eq!(got.unwrap(), sample_batch());
+        // The garbage came first and was skipped, so the skip path ran.
+        assert_eq!(skipped, 1);
     }
 
     /// Regression: Windows makes `[::]` sockets IPv6-only by default, which
