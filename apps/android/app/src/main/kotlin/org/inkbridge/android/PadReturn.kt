@@ -1,5 +1,7 @@
 package org.inkbridge.android
 
+import org.inkbridge.core.InkbridgeException
+
 /** What the pad does at a status tick ([PadReturn.tick]). */
 sealed interface PadTick {
     /** Back to the home screen, which shows [notice]. */
@@ -38,4 +40,12 @@ object PadReturn {
         !connected -> PadTick.Reconnecting
         else -> PadTick.Running
     }
+
+    /**
+     * Whether a pad the app tried to bring back after a restart is given up for good when the
+     * attempt [failed]: another tablet is using the computer (the core's Busy), so the next start
+     * doesn't try again; getting it back is the user's tap. Other failures (no network yet) leave
+     * the pad to bring back at the next start.
+     */
+    fun forgetAfterFailedRestore(failed: Throwable): Boolean = failed is InkbridgeException.Busy
 }

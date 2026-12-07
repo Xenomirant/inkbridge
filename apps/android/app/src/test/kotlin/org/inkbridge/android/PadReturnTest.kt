@@ -1,5 +1,6 @@
 package org.inkbridge.android
 
+import org.inkbridge.core.InkbridgeException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -40,5 +41,12 @@ class PadReturnTest {
     fun aDroppedPadWaitsForTheKeeperAndALivePadRuns() {
         assertEquals(PadTick.Reconnecting, PadReturn.tick(null, connected = false, nowMs = 0))
         assertEquals(PadTick.Running, PadReturn.tick(null, connected = true, nowMs = 0))
+    }
+
+    @Test
+    fun aPadBroughtBackWhileAnotherTabletDrawsIsGivenUp() {
+        assertTrue(PadReturn.forgetAfterFailedRestore(InkbridgeException.Busy("In use by iPad.")))
+        assertFalse(PadReturn.forgetAfterFailedRestore(InkbridgeException.Unreachable("Couldn't reach the computer.")))
+        assertFalse(PadReturn.forgetAfterFailedRestore(IllegalStateException("boom")))
     }
 }

@@ -38,11 +38,13 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent, recreated = savedInstanceState != null)
         if (storage.hand == null) askHand()
         // Android stopped the app while a pad was open (an update, low
-        // memory): carry on where the user was.
+        // memory): carry on where the user was, unless another tablet took
+        // the computer meanwhile. That is the app's doing, not the user's,
+        // so it doesn't take the computer back.
         if (savedInstanceState == null && SessionHolder.session == null) {
             storage.openPad?.let { code ->
                 val name = Core.client(this).pairedHosts().firstOrNull { it.code == code }?.name ?: "computer"
-                connect(code, pair = false, label = name)
+                connect(code, pair = false, label = name, tapped = false)
             }
         }
     }
@@ -266,7 +268,12 @@ class MainActivity : ComponentActivity() {
         connect(code, pair = true, label = info.addresses.firstOrNull() ?: "computer")
     }
 
-    private fun connect(code: String, pair: Boolean, label: String) {
+    /**
+     * Connects to the computer of [code]. [tapped]: the user asked (a tap, a scanned code), so
+     * this tablet takes the computer over from another one in session; otherwise (bringing back
+     * a pad after a restart) it doesn't.
+     */
+    private fun connect(code: String, pair: Boolean, label: String, tapped: Boolean = true) {
         if (busy) return
         busy = true
         SessionHolder.notice = null
@@ -277,11 +284,15 @@ class MainActivity : ComponentActivity() {
         thread(name = "inkbridge-connect") {
             // The network and the USB cable at once; the first to answer is used.
             val result = runCatching {
-                client.connect(code, pair, VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels))
+                val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
+                if (tapped) client.connect(code, pair, screen) else client.reconnect(code, screen)
             }
             runOnUiThread {
                 busy = false
-                result.onSuccess { session -> onConnected(session) }.onFailure { fail(it) }
+                result.onSuccess { session -> onConnected(session) }.onFailure {
+                    if (!tapped && PadReturn.forgetAfterFailedRestore(it)) storage.openPad = null
+                    fail(it)
+                }
                 refresh()
             }
         }
