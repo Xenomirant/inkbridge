@@ -21,7 +21,9 @@ Three things stand in the way. Only the first comes from the OS.
 - **Host state.** The session lock, `link`, the shown `display`, `HostStatus.tablet` and the display
   model (`displays.rs` `GLOBAL`: one `chosen`, one `extra`, one grace counter) are process-wide.
   Capture reads the global choice (`platform::mac_source` / `windows_source`). The one pen thread
-  (spawned once, `service.rs:122`) gets untagged `PenInput`s.
+  (spawned once, `service.rs:122`) gets untagged `PenInput`s. `HostStatus.problems` is host-wide
+  too: a session's end clears every session problem (`ScreenCapture`, `SoftwareEncoder`), so with
+  several tablets they need to be keyed by session.
 - **The pen stream.** `PenStream` drops any sample with `t_us` at or below the last one and any
   batch with an older `seq` (`ib-session/src/pen_stream.rs`). Each tablet has its own clock and
   sequence, so feeding two tablets into one `PenStream` would silently drop most of one tablet's pen.

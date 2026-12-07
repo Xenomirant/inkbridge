@@ -11,6 +11,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlin.concurrent.thread
+import org.inkbridge.core.Attempt
 import org.inkbridge.core.Session
 import org.inkbridge.core.coreVersion
 import org.inkbridge.core.parsePairingCode
@@ -20,10 +21,14 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var storage: Storage
     private lateinit var status: TextView
+    private lateinit var cancel: TextView
     private lateinit var hostList: LinearLayout
     private lateinit var handLabel: TextView
 
     @Volatile private var busy = false
+
+    /** The connection being made (UI thread only): Cancel stops it. */
+    private var attempt: Attempt? = null
 
     private val scan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         r.data?.getStringExtra(ScanActivity.EXTRA_CODE)?.let { pair(it) }
@@ -132,6 +137,17 @@ class MainActivity : ComponentActivity() {
             )
             status = Ui.label(context, "", 15f, Ui.ACCENT).apply { setPadding(0, 0, 0, pad / 2) }
             addView(status)
+            // While connecting: stops the attempt.
+            cancel = Ui.chip(context, "Cancel") { cancelConnecting() }.apply {
+                visibility = android.view.View.GONE
+            }
+            addView(
+                cancel,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = pad / 2 }
+            )
             hostList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
             addView(hostList)
             addView(
@@ -211,6 +227,7 @@ class MainActivity : ComponentActivity() {
             )
         }
         if (!busy) showNotice(hosts.isNotEmpty())
+        cancel.visibility = if (busy) android.view.View.VISIBLE else android.view.View.GONE
     }
 
     /** The idle status line, again when its notice expires ([Notice.untilMs]). */
@@ -277,17 +294,25 @@ class MainActivity : ComponentActivity() {
         if (busy) return
         busy = true
         SessionHolder.notice = null
-        status.text = if (pair) "Pairing with $label…" else "Connecting to $label…"
+        status.text = HomeStatus.connecting(label, pair)
         refresh()
         val metrics = resources.displayMetrics
         val client = Core.client(this)
+        val mine = Attempt()
+        attempt = mine
         thread(name = "inkbridge-connect") {
             // The network and the USB cable at once; the first to answer is used.
             val result = runCatching {
                 val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
-                if (tapped) client.connect(code, pair, screen) else client.reconnect(code, screen)
+                if (tapped) client.connect(code, pair, screen, mine) else client.reconnect(code, screen, mine)
             }
             runOnUiThread {
+                if (attempt !== mine) {
+                    // Cancelled: this screen has moved on.
+                    result.onSuccess { SessionHolder.release(it) }
+                    return@runOnUiThread
+                }
+                attempt = null
                 busy = false
                 result.onSuccess { session -> onConnected(session) }.onFailure {
                     if (!tapped && PadReturn.forgetAfterFailedRestore(it)) storage.openPad = null
@@ -296,6 +321,15 @@ class MainActivity : ComponentActivity() {
                 refresh()
             }
         }
+    }
+
+    /** Cancel while connecting: the core stops trying, and this screen is ready again. */
+    private fun cancelConnecting() {
+        val running = attempt ?: return
+        running.cancel()
+        attempt = null
+        busy = false
+        refresh()
     }
 
     private fun onConnected(session: Session) {

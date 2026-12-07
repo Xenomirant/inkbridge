@@ -99,4 +99,7 @@ on the USB cable every second (`ListDevices`), opens three connections to that p
 relays each into its own TLS listener on `127.0.0.1`. The tablet takes the TLS client role on the
 connections it accepted and sends the usual preambles, the first connection becoming control, then
 video, then pen; nothing else changes, and the host reports the session as `TransportKind::Usb`. A
-device whose app isn't listening refuses the connection, and the host tries again a second later.
+device whose app isn't listening refuses the connection, and the host tries again a second later. An
+iPad app that waits for another computer refuses this host's certificate with the TLS alert
+`access_denied`; the relay only sees its connections close, so the host's listener keeps why a
+handshake failed by the relay's address for 30 s, and the host logs it once per episode.

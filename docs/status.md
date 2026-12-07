@@ -298,6 +298,30 @@ Tested on loopback with fake tablets only. To do: two real tablets. Using both c
 once (each with its own pen and picture) is what the user wants where possible: the next design
 step (see ADR-0013, Consequences).
 
+## Problems in sight (2026-12-08)
+- **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
+  its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
+  picture, the hardware encoder falling back to the CPU, a pen backend that can't be used, the
+  Wayland portal, and the macOS Screen Recording and Accessibility permissions. A session's problems
+  clear when it ends, Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
+  once capture works (its grant applies only to a new process), a pen backend's once a sample gets
+  through. The desktop window's status card and the tray tooltip show them; on macOS
+  with "Open System Settings" (the pane of the permission) and, for Screen Recording, which needs a
+  new process, "Restart Inkbridge". `inkbridge-host` prints each new one; its fixes name the
+  terminal app, the app's name Inkbridge.
+- **Cable diagnostics:** the host's TLS listener remembers for 30 s why a connection failed its
+  handshake, so the iPad's `usbmuxd` relays can ask. An iPad that waits for another computer refuses
+  this host's certificate (`access_denied`): the log says "The iPad <serial> on USB is waiting for
+  another computer" once per episode (until the refusals stop for 30 s or a session runs). Other
+  handshake failures on cable links (iPad relays, Android tethering) are logged at info with the
+  reason, at most once a minute per device. Meanwhile the iPad is dialled at every look, and
+  "connecting over the cable" goes to the debug log.
+- **Cancel while connecting:** both apps name the computer they connect or reconnect to and have a
+  Cancel button. The core's `Attempt` stops `Client::connect` and `Client::reconnect`
+  (`Cancelled`) and `Client::better_session` at once, the handshake included; a session that started as the cancel
+  came is closed. Cancel on the home screen leaves it ready; on the pad it goes back to the
+  computers. Tested in the core with a computer that never answers; not yet on the devices.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name

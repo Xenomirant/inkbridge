@@ -75,10 +75,14 @@ pub fn platform_sink(desktop: ib_geometry::Region) -> Result<Box<dyn PenSink>, I
 
 #[derive(Debug, thiserror::Error)]
 pub enum InjectError {
-    /// The backend isn't usable on this system (missing API, permission not
-    /// granted). The message is shown to the user with a fix.
+    /// The backend isn't usable on this system (missing API, no access to
+    /// a device). The message is shown to the user with a fix.
     #[error("pen injection unavailable: {0}")]
     Unavailable(String),
+    /// The OS hasn't allowed this app to post input (macOS: the
+    /// Accessibility permission). The message says where to allow it.
+    #[error("pen injection not allowed: {0}")]
+    PermissionDenied(String),
     /// The OS rejected one event; the session continues.
     #[error("pen event rejected by the OS: {0}")]
     Rejected(String),

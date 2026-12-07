@@ -35,6 +35,12 @@ object HomeStatus {
     fun changesIn(notice: Notice?, nowMs: Long): Long? =
         notice?.takeIf { it.untilMs != Long.MAX_VALUE && it.shownAt(nowMs) }?.let { it.untilMs - nowMs }
 
+    /** While connecting: which computer ([label]) this tablet is trying. */
+    fun connecting(label: String, pair: Boolean): String = if (pair) "Pairing with $label…" else "Connecting to $label…"
+
+    /** Over the pad while a lost connection to [computer] is made again. */
+    fun reconnecting(computer: String): String = "Connection lost. Reconnecting to $computer…"
+
     /** A connection that failed, in the core's own words ("In use by Pad."). */
     fun failure(t: Throwable): String = when (t) {
         is InkbridgeException -> t.message?.takeIf { it.isNotBlank() } ?: "Connection failed."

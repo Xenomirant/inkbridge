@@ -79,7 +79,8 @@ openh264 (software, resolution capped for speed). The host log says which one ru
 
 The encoder opens `/dev/dri/renderD*`; desktop sessions grant the logged-in user access automatically.
 If the driver produces errors or empty output three times in a row, the host switches to openh264 for
-the rest of the run.
+the rest of the run, and every session shows this as a problem (window, tray, command line) whose fix
+is a restart.
 
 ### WSL (developers)
 

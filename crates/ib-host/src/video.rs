@@ -16,6 +16,8 @@ use ib_encode::{EncoderConfig, OpenH264Encoder, VideoEncoder, fit_within, scale_
 use ib_protocol::{Region, VideoChunk, VideoCodec};
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::problems::{HostProblem, ProblemKind, Problems};
+
 /// The software path is CPU-bound: cap its pixel count (≈1080p). A budget
 /// rather than per-side limits, so a portrait strip (e.g. 900×1440) keeps
 /// its full resolution. The hardware path (M2b) streams at full size.
@@ -44,11 +46,13 @@ pub struct VideoPipeline {
 
 impl VideoPipeline {
     /// Starts capturing `region`, encoding for a client that can show at most
-    /// `client_max` pixels, and sending chunks to `out`.
+    /// `client_max` pixels, and sending chunks to `out`. What goes wrong
+    /// meanwhile (capture, the hardware encoder) is raised in `problems`.
     pub fn start(
         region: Region,
         client_max: (u32, u32),
         out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
     ) -> anyhow::Result<Self> {
         // Windows: GPU capture for the hardware encoder, CPU capture as the
         // fallback if no hardware encoder can be used.
@@ -62,24 +66,30 @@ impl VideoPipeline {
                 region,
                 client_max,
                 out,
+                problems,
             )
         }
         // macOS: the system's pixel buffers go to VideoToolbox as they are.
         #[cfg(target_os = "macos")]
         {
-            let fallback: SourceFactory = Box::new(|| match crate::platform::mac_source(false) {
-                Ok(source) => Box::new(source),
-                Err(e) => {
-                    tracing::error!("screen capture: {e}");
-                    Box::new(ib_capture::FakeScreenSource::default())
-                }
-            });
+            let reporter = problems.clone();
+            let fallback: SourceFactory =
+                Box::new(move || match crate::platform::mac_source(false) {
+                    Ok(source) => Box::new(source),
+                    Err(e) => {
+                        tracing::error!("screen capture: {e}");
+                        // The tablet would see a test picture: say why.
+                        reporter.capture_failed(&e.into());
+                        Box::new(ib_capture::FakeScreenSource::default())
+                    }
+                });
             Self::start_with(
                 Box::new(crate::platform::mac_source(true)?),
                 Some(fallback),
                 region,
                 client_max,
                 out,
+                problems,
             )
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -90,6 +100,7 @@ impl VideoPipeline {
                 region,
                 client_max,
                 out,
+                problems,
             )
         }
     }
@@ -101,13 +112,16 @@ impl VideoPipeline {
         region: Region,
         client_max: (u32, u32),
         out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
     ) -> anyhow::Result<Self> {
         let (commands, rx) = channel();
+        let problems = problems.clone();
         let thread = std::thread::Builder::new()
             .name("inkbridge-video".into())
             .spawn(move || {
-                if let Err(e) = run(source, fallback, region, client_max, &rx, &out) {
+                if let Err(e) = run(source, fallback, region, client_max, &rx, &out, &problems) {
                     tracing::error!("video pipeline stopped: {e:#}");
+                    problems.capture_failed(&e);
                 }
             })?;
         Ok(Self {
@@ -265,6 +279,38 @@ fn make_encoder(
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 static VAAPI_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Why VA-API was given up for the rest of this process after it kept
+/// failing to encode: later sessions encode on the CPU and say so.
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+static VAAPI_GIVEN_UP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why the hardware encoder was given up for the rest of this process, if
+/// it was (only VA-API is).
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+fn hardware_given_up() -> Option<String> {
+    VAAPI_GIVEN_UP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(not(all(target_os = "linux", feature = "vaapi")))]
+fn hardware_given_up() -> Option<String> {
+    None
+}
+
+/// The CPU encodes because the hardware encoder was given up, for the
+/// reason `why`, earlier in this process: each session says so, not only
+/// the one it failed in.
+fn note_hardware_given_up(problems: &Problems, why: Option<&str>) {
+    if let Some(why) = why {
+        problems.raise(HostProblem::software_encoder_until_restart(
+            problems.runner(),
+            why,
+        ));
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 fn vaapi_encoder(region: Region, client_max: (u32, u32)) -> Option<Box<dyn VideoEncoder>> {
     if VAAPI_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -381,8 +427,12 @@ fn run(
     client_max: (u32, u32),
     commands: &Receiver<VideoCommand>,
     out: &tokio::sync::mpsc::Sender<VideoChunk>,
+    problems: &Problems,
 ) -> anyhow::Result<()> {
-    let mut p = Pipeline::new(source, fallback, region, client_max)?;
+    let mut p = Pipeline::new(source, fallback, region, client_max, problems.clone())?;
+    // The screen is captured: a problem from an earlier try is solved.
+    problems.clear(ProblemKind::ScreenCapture);
+    problems.clear(ProblemKind::ScreenRecording);
     loop {
         if p.apply_commands(commands)? == Flow::Stop {
             return Ok(());
@@ -428,6 +478,8 @@ struct Pipeline {
     refine: u8,
     /// When the bitrate was last lowered because the network was behind.
     last_cut: Option<std::time::Instant>,
+    /// Where falling back to the software encoder is reported.
+    problems: Problems,
 }
 
 impl Pipeline {
@@ -436,6 +488,7 @@ impl Pipeline {
         fallback: Option<SourceFactory>,
         region: Region,
         client_max: (u32, u32),
+        problems: Problems,
     ) -> anyhow::Result<Self> {
         start_capture(source.as_mut(), region, client_max)?;
         Ok(Self {
@@ -453,6 +506,7 @@ impl Pipeline {
             resend: false,
             refine: 0,
             last_cut: None,
+            problems,
         })
     }
 
@@ -508,6 +562,7 @@ impl Pipeline {
         }
         match make_encoder(frame, self.region, self.client_max) {
             Ok(e) => {
+                note_hardware_given_up(&self.problems, hardware_given_up().as_deref());
                 self.encoder_max = e.config().bitrate_kbps;
                 self.rate.applied = self.encoder_max;
                 self.encoder = Some(e);
@@ -528,6 +583,8 @@ impl Pipeline {
             .take()
             .ok_or_else(|| anyhow::anyhow!("video encoding failed: {why:#}"))?;
         tracing::warn!("hardware video path unavailable ({why:#}); using the software encoder");
+        self.problems
+            .raise(HostProblem::software_encoder(&format!("{why:#}")));
         self.source = make();
         start_capture(self.source.as_mut(), self.region, self.client_max)?;
         self.encoder = None;
@@ -593,6 +650,11 @@ impl Pipeline {
                         // Same CPU frames, software encoder from now on.
                         VAAPI_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
                         tracing::warn!("VA-API encoding keeps failing; using the software encoder");
+                        let why = e.to_string();
+                        note_hardware_given_up(&self.problems, Some(&why));
+                        *VAAPI_GIVEN_UP
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
                         self.failures = 0;
                         return Ok(Flow::Continue);
                     }
@@ -666,6 +728,115 @@ mod tests {
     use ib_capture::FakeScreenSource;
     use ib_protocol::FrameKind;
 
+    fn small() -> Region {
+        Region {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 48,
+        }
+    }
+
+    /// Capture that can't start is a problem in the host's status; a
+    /// pipeline that captures again solves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_screen_that_cant_be_captured_is_reported_until_one_can() {
+        let problems = Problems::default();
+        let mut status = problems.status().subscribe();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let p = VideoPipeline::start_with(
+            Box::new(FakeScreenSource::unavailable("no display connected")),
+            None,
+            small(),
+            (1920, 1080),
+            tx,
+            &problems,
+        )
+        .unwrap();
+        let reported = tokio::time::timeout(
+            Duration::from_secs(5),
+            status.wait_for(|s| !s.problems.is_empty()),
+        )
+        .await
+        .expect("the failure is reported")
+        .unwrap()
+        .problems
+        .clone();
+        drop(p);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].kind, ProblemKind::ScreenCapture);
+        assert!(
+            reported[0].summary.contains("no display connected"),
+            "{}",
+            reported[0].summary
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let p = VideoPipeline::start_with(
+            Box::new(FakeScreenSource::default()),
+            None,
+            small(),
+            (1920, 1080),
+            tx,
+            &problems,
+        )
+        .unwrap();
+        rx.recv().await.expect("frames flow");
+        drop(p);
+        assert_eq!(problems.status().borrow().problems, []);
+    }
+
+    /// Falling back from the hardware encoder to the CPU is reported, with
+    /// why the hardware path failed.
+    #[test]
+    fn falling_back_to_the_software_encoder_is_reported() {
+        let problems = Problems::default();
+        let fallback: SourceFactory = Box::new(|| Box::new(FakeScreenSource::default()));
+        let mut p = Pipeline::new(
+            Box::new(FakeScreenSource::default()),
+            Some(fallback),
+            small(),
+            (1920, 1080),
+            problems.clone(),
+        )
+        .unwrap();
+        p.fall_back(&anyhow::anyhow!("no H.264 encoder on this GPU"))
+            .unwrap();
+        let status = problems.status().borrow().clone();
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(status.problems[0].kind, ProblemKind::SoftwareEncoder);
+        assert!(
+            status.problems[0]
+                .summary
+                .contains("no H.264 encoder on this GPU")
+        );
+    }
+
+    /// A hardware encoder given up for the process (VA-API) is reported in
+    /// every session, with a restart as the fix, not only in the one it
+    /// failed in.
+    #[test]
+    fn a_hardware_encoder_given_up_is_reported_in_every_session() {
+        let problems = Problems::default();
+        note_hardware_given_up(&problems, None);
+        assert_eq!(problems.status().borrow().problems, []);
+        note_hardware_given_up(&problems, Some("vaEndPicture failed"));
+        problems.session_ended();
+        assert_eq!(problems.status().borrow().problems, []);
+        note_hardware_given_up(&problems, Some("vaEndPicture failed"));
+        let status = problems.status().borrow().clone();
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(status.problems[0].kind, ProblemKind::SoftwareEncoder);
+        assert!(status.problems[0].summary.contains("vaEndPicture failed"));
+        assert!(
+            status.problems[0]
+                .fix
+                .contains("start inkbridge-host again"),
+            "{}",
+            status.problems[0].fix
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn streams_keyframe_first_then_deltas_and_honours_requests() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -681,6 +852,7 @@ mod tests {
             region,
             (1920, 1080),
             tx,
+            &Problems::default(),
         )
         .unwrap();
 
@@ -721,6 +893,7 @@ mod tests {
             region,
             (1920, 1080),
             tx,
+            &Problems::default(),
         )
         .unwrap();
         // Read slowly: the queue is full most of the time.
@@ -755,6 +928,7 @@ mod tests {
             region,
             (1920, 1080),
             tx,
+            &Problems::default(),
         )
         .unwrap();
         let mut chunks = Vec::new();
@@ -858,6 +1032,7 @@ mod tests {
             },
             (1920, 1080),
             tx,
+            &Problems::default(),
         )
         .unwrap();
         rx.recv().await.unwrap();

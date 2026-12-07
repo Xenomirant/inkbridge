@@ -162,11 +162,11 @@ impl Access {
         self.asked = true;
         // Shows the system prompt (once per app).
         CGRequestPostEventAccess();
-        Err(InjectError::Unavailable(
+        Err(InjectError::PermissionDenied(
             "macOS is asking for the Accessibility permission, which Inkbridge uses only to \
              move the pointer and draw with your pen. Allow it in System Settings > Privacy & \
-             Security > Accessibility for the app that runs inkbridge-host (your terminal app). \
-             If the pen still does nothing afterwards, start the host again"
+             Security > Accessibility for Inkbridge (or, for inkbridge-host, your terminal \
+             app). If the pen still does nothing afterwards, start it again"
                 .into(),
         ))
     }

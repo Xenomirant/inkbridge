@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ib_transport::{Fingerprint, Identity, PairingOffer};
@@ -146,6 +146,82 @@ async fn tapped(taps: Option<tokio::sync::watch::Receiver<u64>>) {
     }
 }
 
+/// A connection attempt the user can stop (the Cancel button of the
+/// connecting or reconnecting screen). Make one per attempt, pass it to
+/// [`Client::connect`] or [`Client::better_session`], and call
+/// [`cancel`](Self::cancel) from any thread: the call returns at once,
+/// and so does every later call given the same attempt.
+#[derive(Debug, uniffi::Object)]
+pub struct Attempt {
+    /// For waits on the network (async).
+    stop: tokio::sync::watch::Sender<bool>,
+    /// For the blocking pause at the end of a fruitless look.
+    stopped: Mutex<bool>,
+    wake: Condvar,
+}
+
+#[uniffi::export]
+impl Attempt {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stop: tokio::sync::watch::Sender::new(false),
+            stopped: Mutex::new(false),
+            wake: Condvar::new(),
+        })
+    }
+
+    /// Stops the attempt: a connection it was making is closed, and the
+    /// call that made it returns [`InkbridgeError::Cancelled`] (or `None`).
+    pub fn cancel(&self) {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.wake.notify_all();
+        self.stop.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Attempt {
+    /// Ends once the attempt is cancelled (at once if it was).
+    pub(crate) async fn cancelled(&self) {
+        let mut stop = self.stop.subscribe();
+        // The sender lives as long as `self`: this can't fail.
+        let _ = stop.wait_for(|stopped| *stopped).await;
+    }
+
+    /// Runs `work` unless the attempt is cancelled first.
+    pub(crate) async fn unless_cancelled<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, InkbridgeError>>,
+    ) -> Result<T, InkbridgeError> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(InkbridgeError::cancelled()),
+            done = work => done,
+        }
+    }
+
+    /// Sleeps for `wait`, or less if the attempt is cancelled meanwhile.
+    fn pause(&self, wait: Duration) {
+        let stopped = self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .wake
+            .wait_timeout_while(stopped, wait, |stopped| !*stopped);
+    }
+}
+
 /// The app's settings, the same on every client.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -281,16 +357,25 @@ impl Client {
     ///
     /// For the user's own request (a tap on the computer, a scanned code):
     /// if another tablet is using the computer, this one takes it over.
+    ///
+    /// [`Attempt::cancel`] stops it: then it returns
+    /// [`InkbridgeError::Cancelled`] at once and leaves no session open.
     pub fn connect(
         &self,
         code: String,
         pair: bool,
         screen: ClientScreen,
+        attempt: Arc<Attempt>,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let session = {
             let _cable = self.cable_turn.claim();
-            self.race(&code, pair, screen, Duration::from_secs(8), true)?
+            if attempt.is_cancelled() {
+                return Err(InkbridgeError::cancelled());
+            }
+            let wait = Duration::from_secs(8);
+            self.race(&code, pair, screen, wait, true, Some(&attempt))?
         };
+        let session = kept_unless_cancelled(session, &attempt)?;
         self.connected(&code, &session);
         Ok(session)
     }
@@ -300,16 +385,23 @@ impl Client {
     /// whatever link answers first. Like [`Client::connect`], but never
     /// takes the computer from another tablet: then it fails at once with
     /// [`InkbridgeError::Busy`] ("In use by iPad."). Blocks for up to about
-    /// 10 s; call from a background thread.
+    /// 10 s; call from a background thread. [`Attempt::cancel`] stops it
+    /// as it stops [`Client::connect`].
     pub fn reconnect(
         &self,
         code: String,
         screen: ClientScreen,
+        attempt: Arc<Attempt>,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let session = {
             let _cable = self.cable_turn.take();
-            self.race(&code, false, screen, Duration::from_secs(8), false)?
+            if attempt.is_cancelled() {
+                return Err(InkbridgeError::cancelled());
+            }
+            let wait = Duration::from_secs(8);
+            self.race(&code, false, screen, wait, false, Some(&attempt))?
         };
+        let session = kept_unless_cancelled(session, &attempt)?;
         self.connected(&code, &session);
         Ok(session)
     }
@@ -330,7 +422,8 @@ impl Client {
         if !hosts.is_empty() && !tapped {
             let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
             let left = wait.saturating_sub(started.elapsed());
-            if let Ok(session) = self.cable(&host.code, false, screen, left, false, Some(taps)) {
+            let listened = self.cable(&host.code, false, screen, left, false, Some(taps), None);
+            if let Ok(session) = listened {
                 self.connected(&host.code, &session);
                 return Some(session);
             }
@@ -348,12 +441,19 @@ impl Client {
     /// there. Returns the new session to use, or `None` after about
     /// `timeout_ms` if there is nothing better. Blocks. Never takes the
     /// computer from another tablet.
+    ///
+    /// Once `attempt` is cancelled (the user stopped reconnecting), returns
+    /// `None` at once and leaves no new session open.
     pub fn better_session(
         &self,
         current: Arc<Session>,
         screen: ClientScreen,
         timeout_ms: u32,
+        attempt: Arc<Attempt>,
     ) -> Option<Arc<Session>> {
+        if attempt.is_cancelled() {
+            return None;
+        }
         let wait = Duration::from_millis(u64::from(timeout_ms));
         let started = std::time::Instant::now();
         let fingerprint = current.host_fingerprint().to_hex();
@@ -369,14 +469,16 @@ impl Client {
             Some(code) if !current.is_connected() => {
                 let _cable = self.cable_turn.take();
                 let left = wait.saturating_sub(started.elapsed());
-                self.race(&code, false, screen, left, false)
+                self.race(&code, false, screen, left, false, Some(&attempt))
+                    .and_then(|s| kept_unless_cancelled(s, &attempt))
                     .ok()
                     .map(|s| (code, s))
             }
             Some(code) if !current.host().usb && self.link != UsbLink::None => {
                 let _cable = self.cable_turn.take();
                 let left = wait.saturating_sub(started.elapsed());
-                self.cable(&code, false, screen, left, false, None)
+                self.cable(&code, false, screen, left, false, None, Some(&attempt))
+                    .and_then(|s| kept_unless_cancelled(s, &attempt))
                     .ok()
                     .map(|s| (code, s))
             }
@@ -387,7 +489,7 @@ impl Client {
             return Some(session);
         }
         // Don't let a caller's loop spin when attempts fail at once.
-        std::thread::sleep(wait.saturating_sub(started.elapsed()));
+        attempt.pause(wait.saturating_sub(started.elapsed()));
         None
     }
 }
@@ -472,7 +574,7 @@ impl Client {
 
     /// The network and the USB cable at once; the first to connect is
     /// used (the handshake, and pairing, happen only on that one).
-    /// `take_over`: see [`Session::establish`].
+    /// `take_over`: see [`Session::establish`]. `stop` ends it early.
     fn race(
         &self,
         code: &str,
@@ -480,6 +582,7 @@ impl Client {
         screen: ClientScreen,
         wait: Duration,
         take_over: bool,
+        stop: Option<&Attempt>,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
         let cable = self.cable_link();
@@ -488,7 +591,7 @@ impl Client {
         let (keep, connection) = runtime.block_on(async {
             let network = crate::dial_network(&offer, identity.clone());
             let cable = listen_cable(cable, &identity, offer.fingerprint, wait);
-            Box::pin(first_ok(network, cable)).await
+            unless_stopped(stop, Box::pin(first_ok(network, cable))).await
         })?;
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
         Session::establish(
@@ -499,12 +602,14 @@ impl Client {
             pairing,
             screen,
             take_over,
+            stop,
         )
     }
 
     /// The USB cable only. Fails at once, without starting a runtime, when
-    /// there is no cable link. Stops listening when `taps` sees a tap.
-    /// The caller holds the cable ([`CableTurn`]).
+    /// there is no cable link. Stops listening when `taps` sees a tap, or
+    /// `stop` is cancelled. The caller holds the cable ([`CableTurn`]).
+    #[allow(clippy::too_many_arguments)]
     fn cable(
         &self,
         code: &str,
@@ -513,17 +618,18 @@ impl Client {
         wait: Duration,
         take_over: bool,
         taps: Option<tokio::sync::watch::Receiver<u64>>,
+        stop: Option<&Attempt>,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
         let cable = self.cable_link().ok_or_else(InkbridgeError::no_cable)?;
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
-        let (keep, connection) = runtime.block_on(async {
+        let (keep, connection) = runtime.block_on(unless_stopped(stop, async {
             tokio::select! {
                 listened = listen_cable(Some(cable), &identity, offer.fingerprint, wait) => listened,
                 () = tapped(taps) => Err(InkbridgeError::no_cable()),
             }
-        })?;
+        }))?;
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
         Session::establish(
             runtime,
@@ -533,8 +639,33 @@ impl Client {
             pairing,
             screen,
             take_over,
+            stop,
         )
     }
+}
+
+/// `work`, unless `stop` is cancelled first.
+pub(crate) async fn unless_stopped<T>(
+    stop: Option<&Attempt>,
+    work: impl std::future::Future<Output = Result<T, InkbridgeError>>,
+) -> Result<T, InkbridgeError> {
+    match stop {
+        Some(attempt) => attempt.unless_cancelled(work).await,
+        None => work.await,
+    }
+}
+
+/// `session`, unless `attempt` was cancelled as it started: then it is
+/// closed.
+fn kept_unless_cancelled(
+    session: Arc<Session>,
+    attempt: &Attempt,
+) -> Result<Arc<Session>, InkbridgeError> {
+    if attempt.is_cancelled() {
+        session.disconnect();
+        return Err(InkbridgeError::cancelled());
+    }
+    Ok(session)
 }
 
 /// Waits for the computer on the USB link ([`Client::cable_link`]).
@@ -817,7 +948,9 @@ mod tests {
     fn a_tap_takes_over_and_a_taken_over_session_stays_ended() {
         let (code, _host, answers) = busy_host(true);
         let client = Client::open(temp_dir("take-over"), "Tablet".into(), UsbLink::None).unwrap();
-        let session = client.connect(code.clone(), true, screen()).unwrap();
+        let session = client
+            .connect(code.clone(), true, screen(), Attempt::new())
+            .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while session.end_reason().is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -829,7 +962,11 @@ mod tests {
             Some("iPad is using Test host now.")
         );
         assert!(!session.is_connected());
-        assert!(client.better_session(session, screen(), 300).is_none());
+        assert!(
+            client
+                .better_session(session, screen(), 300, Attempt::new())
+                .is_none()
+        );
         assert_eq!(*answers.lock().unwrap(), [true], "no automatic reconnect");
     }
 
@@ -840,7 +977,9 @@ mod tests {
         let (code, _host, answers) = busy_host(false);
         let client =
             Client::open(temp_dir("no-take-over"), "Tablet".into(), UsbLink::None).unwrap();
-        let session = client.connect(code, true, screen()).unwrap();
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while session.is_connected() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -849,24 +988,136 @@ mod tests {
         assert_eq!(session.end_reason(), None, "it just dropped");
         assert_eq!(session.taken_over_by(), None);
         assert_eq!(session.taken_over_notice(), None);
-        assert!(client.better_session(session, screen(), 1500).is_none());
+        assert!(
+            client
+                .better_session(session, screen(), 1500, Attempt::new())
+                .is_none()
+        );
         assert_eq!(*answers.lock().unwrap(), [true, false]);
     }
 
     /// Bringing a pad back after the app restarted is the app's own
-    /// doing: it doesn't take the computer from the tablet using it.
+    /// doing: it doesn't take the computer from the tablet using it. The
+    /// pad's Cancel stops it like any connecting.
     #[test]
     fn a_restored_pad_does_not_take_over() {
         let (code, _host, answers) = busy_host(false);
         let client = Client::open(temp_dir("restore"), "Tablet".into(), UsbLink::None).unwrap();
         // Paired by a tap (which takes over); then the app restarts.
-        drop(client.connect(code.clone(), true, screen()).unwrap());
-        let restored = client.reconnect(code, screen());
+        drop(
+            client
+                .connect(code.clone(), true, screen(), Attempt::new())
+                .unwrap(),
+        );
+        let restored = client.reconnect(code.clone(), screen(), Attempt::new());
         assert!(
             matches!(&restored, Err(InkbridgeError::Busy(by)) if by == "Pad"),
             "{restored:?}"
         );
         assert_eq!(*answers.lock().unwrap(), [true, false]);
+
+        let cancelled = Attempt::new();
+        cancelled.cancel();
+        assert!(matches!(
+            client.reconnect(code, screen(), cancelled),
+            Err(InkbridgeError::Cancelled(_))
+        ));
+        assert_eq!(*answers.lock().unwrap(), [true, false], "never dialled");
+    }
+
+    /// A computer that takes connections and never answers them (TCP
+    /// accepted by the kernel, UDP read by nobody): connecting hangs until
+    /// it times out. Keep the sockets for as long as it should hang.
+    fn silent_code() -> (String, std::net::TcpListener, std::net::UdpSocket) {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = std::net::UdpSocket::bind(addr).unwrap();
+        let code = PairingOffer {
+            addrs: vec![addr],
+            fingerprint: Identity::generate().unwrap().fingerprint(),
+            secret: PairingSecret::random(),
+        }
+        .to_uri();
+        (code, tcp, udp)
+    }
+
+    /// Cancel on the connecting screen: the call returns at once, also
+    /// when the cancel came before it started.
+    #[test]
+    fn a_cancelled_connect_returns_at_once() {
+        let (code, _tcp, _udp) = silent_code();
+        let client = Client::open(temp_dir("cancel"), "Tablet".into(), UsbLink::None).unwrap();
+        let attempt = Attempt::new();
+        let started = std::time::Instant::now();
+        let stopper = std::thread::spawn({
+            let attempt = attempt.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                attempt.cancel();
+            }
+        });
+        let result = client.connect(code.clone(), false, screen(), attempt.clone());
+        let took = started.elapsed();
+        stopper.join().unwrap();
+        assert!(
+            matches!(result, Err(InkbridgeError::Cancelled(_))),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert!(attempt.is_cancelled());
+
+        let early = Attempt::new();
+        early.cancel();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            client.connect(code, false, screen(), early),
+            Err(InkbridgeError::Cancelled(_))
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(client.paired_hosts().is_empty(), "nothing remembered");
+    }
+
+    /// Cancel on the reconnecting screen: the look ends at once, and the
+    /// keeper's next looks with the same attempt do nothing.
+    #[test]
+    fn a_cancelled_reconnect_returns_at_once() {
+        let (code, _host) = test_host();
+        let client = Client::open(temp_dir("cancel-re"), "Tablet".into(), UsbLink::None).unwrap();
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
+        session.disconnect();
+        let attempt = Attempt::new();
+        attempt.cancel();
+        let started = std::time::Instant::now();
+        assert!(
+            client
+                .better_session(session.clone(), screen(), 5000, attempt)
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Cancelled during the pause after a look that found nothing.
+        let other = Client::open(temp_dir("cancel-pause"), "Tablet".into(), UsbLink::None).unwrap();
+        let attempt = Attempt::new();
+        let started = std::time::Instant::now();
+        let stopper = std::thread::spawn({
+            let attempt = attempt.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                attempt.cancel();
+            }
+        });
+        // `session` belongs to a computer `other` doesn't know: nothing to
+        // reconnect, so the look is the pause alone.
+        assert!(
+            other
+                .better_session(session, screen(), 5000, attempt)
+                .is_none()
+        );
+        stopper.join().unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "took {took:?}");
     }
 
     fn screen() -> ClientScreen {
@@ -948,7 +1199,9 @@ mod tests {
         let (code, _host) = test_host();
         let dir = temp_dir("connect");
         let client = Client::open(dir.clone(), "Tablet".into(), UsbLink::None).unwrap();
-        let session = client.connect(code.clone(), true, screen()).unwrap();
+        let session = client
+            .connect(code.clone(), true, screen(), Attempt::new())
+            .unwrap();
         assert_eq!(session.host().name, "Test host");
         let hosts = client.paired_hosts();
         assert_eq!((hosts.len(), hosts[0].name.as_str()), (1, "Test host"));
@@ -958,13 +1211,13 @@ mod tests {
         // A live session on the network with no USB link: nothing better.
         assert!(
             client
-                .better_session(session.clone(), screen(), 50)
+                .better_session(session.clone(), screen(), 50, Attempt::new())
                 .is_none()
         );
         // The session drops: better_session reconnects (already paired).
         session.disconnect();
         let fresh = client
-            .better_session(session, screen(), 3000)
+            .better_session(session, screen(), 3000, Attempt::new())
             .expect("reconnected");
         assert!(fresh.is_connected());
     }

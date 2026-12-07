@@ -13,6 +13,7 @@ use ib_inject::{InjectError, PenSink, TouchPoint};
 use ib_protocol::{PenBatch, PenSample, TouchContact};
 use ib_session::PenStream;
 
+use crate::problems::{ProblemKind, Problems};
 use crate::scroll::ScrollEngine;
 use crate::touch::{TouchMapper, TouchMapping};
 
@@ -55,10 +56,12 @@ pub enum PenInput {
 pub type SinkFactory = Box<dyn FnOnce() -> Result<Box<dyn PenSink>, InjectError> + Send>;
 
 /// Starts the pen thread. The sink is created **on** the thread, so
-/// backends with thread affinity are safe.
+/// backends with thread affinity are safe. A backend that can't be used
+/// (or isn't allowed to post input) is raised in `problems`.
 pub fn spawn(
     make_sink: SinkFactory,
     region: Region,
+    problems: Problems,
 ) -> std::io::Result<(Sender<PenInput>, JoinHandle<()>)> {
     let (tx, rx) = channel();
     let handle = std::thread::Builder::new()
@@ -66,16 +69,19 @@ pub fn spawn(
         .spawn(move || {
             crate::platform::raise_thread_priority();
             match make_sink() {
-                Ok(sink) => run(sink, region, &rx),
-                Err(e) => tracing::error!("pen injection unavailable: {e}"),
+                Ok(sink) => run(sink, region, &rx, problems),
+                Err(e) => {
+                    tracing::error!("pen injection unavailable: {e}");
+                    problems.pen_failed(&e);
+                }
             }
         })?;
     Ok((tx, handle))
 }
 
-fn run(sink: Box<dyn PenSink>, region: Region, rx: &Receiver<PenInput>) {
+fn run(sink: Box<dyn PenSink>, region: Region, rx: &Receiver<PenInput>, problems: Problems) {
     tracing::info!(backend = sink.name(), ?region, "pen thread ready");
-    let mut t = PenThread::new(sink, region);
+    let mut t = PenThread::new(sink, region, problems);
     event_loop(&mut t, ib_clock::now_us, |deadline_us| match deadline_us {
         Some(due) => rx.recv_timeout(Duration::from_micros(
             due.saturating_sub(ib_clock::now_us()),
@@ -126,10 +132,15 @@ struct PenThread {
     fling_due_us: u64,
     /// Host time (µs) the fingers were last sent to the sink.
     last_touch_us: u64,
+    /// Where a pen backend that stops working is reported.
+    problems: Problems,
+    /// The last pen sample failed: one that goes through clears the
+    /// problem. A flag, so samples that go through cost nothing more.
+    failing: bool,
 }
 
 impl PenThread {
-    fn new(sink: Box<dyn PenSink>, region: Region) -> Self {
+    fn new(sink: Box<dyn PenSink>, region: Region, problems: Problems) -> Self {
         Self {
             sink,
             region,
@@ -146,6 +157,8 @@ impl PenThread {
             scroll_open: false,
             fling_due_us: 0,
             last_touch_us: 0,
+            problems,
+            failing: false,
         }
     }
 
@@ -261,7 +274,19 @@ impl PenThread {
             self.scroll.stop(); // writing stops any inertia at once
             self.finish_scroll_if_over();
         }
-        self.pointer = emit(&mut self.sink, s, self.region);
+        let (at, result) = emit(&mut self.sink, s, self.region);
+        self.pointer = at;
+        match result {
+            Ok(()) if self.failing => {
+                self.failing = false;
+                self.problems.clear(ProblemKind::PenInjection);
+            }
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!("{e}");
+                self.failing = self.problems.pen_failed(&e);
+            }
+        }
     }
 
     #[expect(
@@ -351,8 +376,13 @@ impl PenThread {
     }
 }
 
-/// Injects one pen sample; returns where it landed (the pointer position).
-fn emit(sink: &mut Box<dyn PenSink>, s: PenSample, region: Region) -> DesktopPoint {
+/// Injects one pen sample; returns where it landed (the pointer position)
+/// and whether the sink took it.
+fn emit(
+    sink: &mut Box<dyn PenSink>,
+    s: PenSample,
+    region: Region,
+) -> (DesktopPoint, Result<(), InjectError>) {
     let at = to_desktop(region, Rotation::None, s.x, s.y);
     // For measuring pen quality: RUST_LOG=ib_host::pen_samples=trace
     tracing::trace!(
@@ -367,10 +397,7 @@ fn emit(sink: &mut Box<dyn PenSink>, s: PenSample, region: Region) -> DesktopPoi
         state = ?s.state,
         "sample"
     );
-    if let Err(e) = sink.emit(&s, at) {
-        tracing::warn!("{e}");
-    }
-    at
+    (at, sink.emit(&s, at))
 }
 
 #[cfg(test)]
@@ -447,7 +474,7 @@ mod tests {
             width: 1001,
             height: 1001,
         };
-        let mut t = PenThread::new(Box::new(Shared(fake.clone())), region);
+        let mut t = PenThread::new(Box::new(Shared(fake.clone())), region, Problems::default());
         let clock = Cell::new(0u64);
         let mut script = script.into_iter().peekable();
         let (mut scroll_at, mut touch_at) = (Vec::new(), Vec::new());
@@ -630,7 +657,7 @@ mod tests {
             width: 100,
             height: 100,
         };
-        let t = PenThread::new(Box::new(Shared(fake)), region);
+        let t = PenThread::new(Box::new(Shared(fake)), region, Problems::default());
         assert_eq!(t.next_deadline_us(), None);
     }
 
@@ -647,6 +674,7 @@ mod tests {
         let (tx, h) = spawn(
             Box::new(move || Ok(Box::new(Shared(f2)) as Box<dyn PenSink>)),
             region,
+            Problems::default(),
         )
         .unwrap();
         for i in inputs {
@@ -707,6 +735,115 @@ mod tests {
         assert_eq!(fake.scroll_ends, 0);
     }
 
+    /// A pen backend that can't be created is a problem in the host's
+    /// status, with the backend's own reason.
+    #[test]
+    fn a_pen_backend_that_cant_start_is_reported() {
+        let problems = Problems::default();
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let (_tx, h) = spawn(
+            Box::new(|| Err(InjectError::Unavailable("no /dev/uinput".into()))),
+            region,
+            problems.clone(),
+        )
+        .unwrap();
+        h.join().unwrap();
+        let status = problems.status().borrow().clone();
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(status.problems[0].kind, ProblemKind::PenInjection);
+        assert!(status.problems[0].summary.contains("no /dev/uinput"));
+    }
+
+    /// Fails every pen sample with `error()` until `refuse` is cleared.
+    struct Refusing {
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+        error: fn() -> InjectError,
+    }
+
+    impl PenSink for Refusing {
+        fn name(&self) -> &'static str {
+            "refusing-fake"
+        }
+
+        fn features(&self) -> ib_protocol::PenFeatures {
+            ib_protocol::PenFeatures::default()
+        }
+
+        fn emit(&mut self, _: &PenSample, _: ib_geometry::DesktopPoint) -> Result<(), InjectError> {
+            if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+                Err((self.error)())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn release(&mut self) -> Result<(), InjectError> {
+            Ok(())
+        }
+    }
+
+    fn refusing(
+        error: fn() -> InjectError,
+    ) -> (PenThread, Problems, Arc<std::sync::atomic::AtomicBool>) {
+        let problems = Problems::default();
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sink = Refusing {
+            refuse: refuse.clone(),
+            error,
+        };
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        (
+            PenThread::new(Box::new(sink), region, problems.clone()),
+            problems,
+            refuse,
+        )
+    }
+
+    /// The pen stops reaching the computer: reported, and cleared once a
+    /// sample goes through again.
+    #[test]
+    fn a_pen_backend_that_stops_working_is_reported_until_it_works() {
+        let (mut t, problems, refuse) =
+            refusing(|| InjectError::Unavailable("the desktop ended remote control".into()));
+        t.handle(hover(1, 1), 1);
+        assert!(problems.has(ProblemKind::PenInjection));
+        t.handle(hover(2, 2), 2);
+        assert!(problems.has(ProblemKind::PenInjection));
+        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        t.handle(hover(3, 3), 3);
+        assert_eq!(problems.status().borrow().problems, []);
+    }
+
+    /// macOS asks for the Accessibility permission at the first pen event:
+    /// that is the problem shown, not a broken backend.
+    #[test]
+    fn a_pen_not_allowed_to_post_input_asks_for_the_permission() {
+        let (mut t, problems, _refuse) =
+            refusing(|| InjectError::PermissionDenied("Accessibility".into()));
+        t.handle(hover(1, 1), 1);
+        let status = problems.status().borrow().clone();
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(status.problems[0].kind, ProblemKind::Accessibility);
+    }
+
+    /// An event the OS rejected now and then is no problem of the host's.
+    #[test]
+    fn a_rejected_event_is_not_a_problem() {
+        let (mut t, problems, _refuse) = refusing(|| InjectError::Rejected("one event".into()));
+        t.handle(hover(1, 1), 1);
+        assert_eq!(problems.status().borrow().problems, []);
+    }
+
     #[test]
     fn maps_and_injects_then_releases_on_disconnect() {
         let fake = Arc::new(Mutex::new(FakePenSink::default()));
@@ -720,6 +857,7 @@ mod tests {
         let (tx, h) = spawn(
             Box::new(move || Ok(Box::new(Shared(f2)) as Box<dyn PenSink>)),
             region,
+            Problems::default(),
         )
         .unwrap();
 
