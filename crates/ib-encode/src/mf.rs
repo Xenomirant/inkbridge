@@ -3,8 +3,9 @@
 //! Pipeline, entirely on the GPU that captured the frame:
 //! 1. D3D11 video processor: BGRA → NV12, scaling and BT.709 colour in one
 //!    pass (input: the capture texture; output: our NV12 texture);
-//! 2. the vendor's hardware H.264 MFT (NVENC / Quick Sync / AMF, whichever
-//!    drives that adapter), selected by adapter LUID, in **low-latency mode**:
+//! 2. a hardware H.264 MFT that can encode this device's textures — the
+//!    capture adapter's vendor's first, then the others (NVENC / Quick Sync /
+//!    AMF) — in **low-latency mode**:
 //!    no B-frames, CBR, keyframes only on demand.
 //!
 //! Hardware MFTs are asynchronous: they signal `METransformNeedInput` and
@@ -44,11 +45,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video,
     MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-    eAVEncH264VProfile_Main,
+    MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
@@ -120,54 +121,45 @@ impl MfEncoder {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(err("MFStartup"))?;
 
-            let (transform, name) = find_hardware_encoder(device)?;
-            let attrs = transform
-                .GetAttributes()
-                .map_err(err("encoder attributes"))?;
-            attrs
-                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
-                .map_err(err("unlock async MFT"))?;
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-
-            let mut token = 0u32;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)
-                .map_err(err("DXGI device manager"))?;
-            let manager =
-                manager.ok_or(EncodeError::Unavailable("no DXGI device manager".into()))?;
-            manager
-                .ResetDevice(device, token)
-                .map_err(err("ResetDevice"))?;
-            transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-                .map_err(err("encoder rejected our GPU device"))?;
-
-            set_output_type(&transform, &config)?;
-            set_input_type(&transform, &config)?;
-            let codec_api = transform.cast::<ICodecAPI>().ok();
-            if let Some(api) = &codec_api {
-                configure_low_latency(api, &config);
+            // Try every hardware encoder, the capture adapter's own vendor
+            // first: on systems with more than one GPU the enumeration may
+            // list another adapter's encoder first, and that encoder can
+            // fail to set up for this device's textures — even at
+            // activation (e.g. 0x8000FFFF) — while another vendor's works.
+            let mut failures = Vec::new();
+            let mut opened = None;
+            for (activate, name) in hardware_encoders(device)? {
+                match open_encoder(&activate, device, &config) {
+                    Ok(o) => {
+                        opened = Some((o, name));
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = activate.ShutdownObject();
+                        failures.push(format!("{name}: {e}"));
+                    }
+                }
             }
-
-            let info = transform
-                .GetOutputStreamInfo(0)
-                .map_err(err("output stream info"))?;
-            let provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-            let sequence_header = transform
-                .GetOutputCurrentType(0)
-                .ok()
-                .and_then(|t| blob(&t, &MF_MT_MPEG_SEQUENCE_HEADER))
-                .unwrap_or_default();
-
-            transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                .map_err(err("begin streaming"))?;
-            transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .map_err(err("start of stream"))?;
-            let events = transform
-                .cast::<IMFMediaEventGenerator>()
-                .map_err(err("encoder events"))?;
+            let (
+                Opened {
+                    transform,
+                    manager,
+                    codec_api,
+                    provides_samples,
+                    sequence_header,
+                    events,
+                },
+                name,
+            ) = opened.ok_or_else(|| {
+                EncodeError::Unavailable(if failures.is_empty() {
+                    "no hardware H.264 encoder on this GPU".into()
+                } else {
+                    format!(
+                        "no hardware H.264 encoder works on this GPU ({})",
+                        failures.join("; ")
+                    )
+                })
+            })?;
 
             let (video_device, video_context, vp_enum, processor, nv12, output_view) =
                 create_converter(device, source, (config.width, config.height))?;
@@ -430,19 +422,105 @@ impl VideoEncoder for MfEncoder {
     }
 }
 
-/// The first hardware H.264 encoder on the adapter that owns `device`.
-unsafe fn find_hardware_encoder(
+/// A hardware encoder MFT that is activated, bound to our device,
+/// configured and streaming.
+struct Opened {
+    transform: IMFTransform,
+    manager: IMFDXGIDeviceManager,
+    codec_api: Option<ICodecAPI>,
+    provides_samples: bool,
+    sequence_header: Vec<u8>,
+    events: IMFMediaEventGenerator,
+}
+
+/// Activates `activate` and sets it up to encode `device`'s textures with
+/// `config`. Fails at the first step the encoder refuses.
+unsafe fn open_encoder(
+    activate: &IMFActivate,
     device: &ID3D11Device,
-) -> Result<(IMFTransform, String), EncodeError> {
+    config: &EncoderConfig,
+) -> Result<Opened, EncodeError> {
+    // SAFETY (whole fn): COM method calls on live interfaces with valid
+    // arguments; results are checked.
+    unsafe {
+        let transform = activate
+            .ActivateObject::<IMFTransform>()
+            .map_err(err("activating encoder"))?;
+        let attrs = transform
+            .GetAttributes()
+            .map_err(err("encoder attributes"))?;
+        attrs
+            .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+            .map_err(err("unlock async MFT"))?;
+        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+
+        let mut token = 0u32;
+        let mut manager = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(err("DXGI device manager"))?;
+        let manager = manager.ok_or(EncodeError::Unavailable("no DXGI device manager".into()))?;
+        manager
+            .ResetDevice(device, token)
+            .map_err(err("ResetDevice"))?;
+        transform
+            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+            .map_err(err("encoder rejected our GPU device"))?;
+
+        set_output_type(&transform, config)?;
+        set_input_type(&transform, config)?;
+        let codec_api = transform.cast::<ICodecAPI>().ok();
+        if let Some(api) = &codec_api {
+            configure_low_latency(api, config);
+        }
+
+        let info = transform
+            .GetOutputStreamInfo(0)
+            .map_err(err("output stream info"))?;
+        let provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+        let sequence_header = transform
+            .GetOutputCurrentType(0)
+            .ok()
+            .and_then(|t| blob(&t, &MF_MT_MPEG_SEQUENCE_HEADER))
+            .unwrap_or_default();
+
+        transform
+            .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+            .map_err(err("begin streaming"))?;
+        transform
+            .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+            .map_err(err("start of stream"))?;
+        let events = transform
+            .cast::<IMFMediaEventGenerator>()
+            .map_err(err("encoder events"))?;
+        Ok(Opened {
+            transform,
+            manager,
+            codec_api,
+            provides_samples,
+            sequence_header,
+            events,
+        })
+    }
+}
+
+/// The hardware H.264 encoders to try for `device`, best first: those of
+/// the adapter's vendor, then the rest (in Media Foundation's order).
+///
+/// The `MFT_ENUM_ADAPTER_LUID` filter is set but can't be relied on: on
+/// systems with more than one GPU, Media Foundation may return other
+/// adapters' MFTs as well, possibly first, for either adapter (the MFTs
+/// carry no adapter LUID of their own).
+unsafe fn hardware_encoders(
+    device: &ID3D11Device,
+) -> Result<Vec<(IMFActivate, String)>, EncodeError> {
     // SAFETY (whole fn): COM calls with valid arguments; the activation array
     // is released and freed exactly once below.
     unsafe {
         let dxgi = device.cast::<IDXGIDevice>().map_err(err("DXGI device"))?;
-        let luid = dxgi
+        let desc = dxgi
             .GetAdapter()
             .and_then(|a| a.GetDesc())
-            .map_err(err("adapter"))?
-            .AdapterLuid;
+            .map_err(err("adapter"))?;
+        let luid = desc.AdapterLuid;
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1).map_err(err("attributes"))?;
         let attrs = attrs.ok_or(EncodeError::Unavailable("no attributes".into()))?;
@@ -476,22 +554,58 @@ unsafe fn find_hardware_encoder(
         } else {
             std::slice::from_raw_parts_mut(list, count as usize)
         };
-        let first = activations.first().cloned().flatten();
-        for a in activations.iter_mut() {
-            drop(a.take());
-        }
+        let all: Vec<IMFActivate> = activations.iter_mut().filter_map(Option::take).collect();
         if !list.is_null() {
             CoTaskMemFree(Some(list.cast()));
         }
-        let activate = first.ok_or(EncodeError::Unavailable(
-            "no hardware H.264 encoder on this GPU".into(),
-        ))?;
-        let name = friendly_name(&activate).unwrap_or_else(|| "hardware H.264 encoder".into());
-        let transform = activate
-            .ActivateObject::<IMFTransform>()
-            .map_err(err("activating encoder"))?;
-        Ok((transform, name))
+        let vendors: Vec<Option<u32>> = all.iter().map(hardware_vendor).collect();
+        let mut all: Vec<Option<IMFActivate>> = all.into_iter().map(Some).collect();
+        Ok(rank_by_vendor(&vendors, desc.VendorId)
+            .into_iter()
+            .filter_map(|i| all[i].take())
+            .map(|a| {
+                let name = friendly_name(&a).unwrap_or_else(|| "hardware H.264 encoder".into());
+                (a, name)
+            })
+            .collect())
     }
+}
+
+/// Indices of encoders in the order to try them: the adapter's vendor
+/// first, unknown vendors next, other vendors last; stable within each.
+fn rank_by_vendor(vendors: &[Option<u32>], adapter_vendor: u32) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..vendors.len()).collect();
+    order.sort_by_key(|&i| match vendors[i] {
+        Some(v) if v == adapter_vendor => 0,
+        None => 1,
+        Some(_) => 2,
+    });
+    order
+}
+
+/// PCI vendor id of a hardware MFT (`MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`,
+/// e.g. `VEN_8086`).
+fn hardware_vendor(activate: &IMFActivate) -> Option<u32> {
+    let mut buf = [0u16; 64];
+    let mut len = 0u32;
+    // SAFETY: buffer and length pointers are valid for the call.
+    unsafe {
+        activate.GetString(
+            &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
+            &mut buf,
+            Some(&mut len),
+        )
+    }
+    .ok()?;
+    parse_vendor_id(&String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn parse_vendor_id(s: &str) -> Option<u32> {
+    let hex = s
+        .trim()
+        .strip_prefix("VEN_")
+        .or_else(|| s.trim().strip_prefix("ven_"))?;
+    u32::from_str_radix(hex, 16).ok()
 }
 
 fn friendly_name(activate: &IMFActivate) -> Option<String> {
@@ -775,5 +889,27 @@ mod tests {
         ];
         assert!(has_nal(&au, 7) && has_nal(&au, 8) && has_nal(&au, 5));
         assert!(!has_nal(&au, 1));
+    }
+
+    #[test]
+    fn parses_hardware_vendor_ids() {
+        assert_eq!(parse_vendor_id("VEN_10DE"), Some(0x10DE));
+        assert_eq!(parse_vendor_id("VEN_8086"), Some(0x8086));
+        assert_eq!(parse_vendor_id("ven_1002"), Some(0x1002));
+        assert_eq!(parse_vendor_id(""), None);
+        assert_eq!(parse_vendor_id("NVIDIA"), None);
+    }
+
+    #[test]
+    fn the_capture_adapters_encoders_are_tried_first() {
+        // Another vendor's encoder listed first, as the enumeration can do
+        // on systems with more than one GPU.
+        let vendors = [Some(0x2222), Some(0x1111), Some(0x1111)];
+        assert_eq!(rank_by_vendor(&vendors, 0x1111), [1, 2, 0]);
+        assert_eq!(rank_by_vendor(&vendors, 0x2222), [0, 1, 2]);
+        // Unknown vendors before foreign ones; order kept within a group.
+        let vendors = [Some(0x3333), None, Some(0x1111), None];
+        assert_eq!(rank_by_vendor(&vendors, 0x1111), [2, 1, 3, 0]);
+        assert_eq!(rank_by_vendor(&[], 0x1111), Vec::<usize>::new());
     }
 }
