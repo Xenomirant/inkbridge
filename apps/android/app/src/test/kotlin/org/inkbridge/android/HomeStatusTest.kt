@@ -21,6 +21,13 @@ class HomeStatusTest {
     }
 
     @Test
+    fun connectingAndReconnectingNameTheComputer() {
+        assertEquals("Connecting to Desk PC…", HomeStatus.connecting("Desk PC", pair = false))
+        assertEquals("Pairing with 192.168.1.5…", HomeStatus.connecting("192.168.1.5", pair = true))
+        assertEquals("Connection lost. Reconnecting to Desk PC…", HomeStatus.reconnecting("Desk PC"))
+    }
+
+    @Test
     fun otherFailuresSayTheConnectionFailed() {
         assertEquals("Connection failed: boom", HomeStatus.failure(IllegalStateException("boom")))
     }

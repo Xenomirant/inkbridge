@@ -13,6 +13,12 @@ object HomeStatus {
     fun idle(notice: String?, hasHosts: Boolean): String =
         notice ?: if (hasHosts) "" else "Start Inkbridge on your computer to get its QR code."
 
+    /** While connecting: which computer ([label]) this tablet is trying. */
+    fun connecting(label: String, pair: Boolean): String = if (pair) "Pairing with $label…" else "Connecting to $label…"
+
+    /** Over the pad while a lost connection to [computer] is made again. */
+    fun reconnecting(computer: String): String = "Connection lost. Reconnecting to $computer…"
+
     /** A connection that failed, in the core's own words ("In use by Pad."). */
     fun failure(t: Throwable): String = when (t) {
         is InkbridgeException -> t.message?.takeIf { it.isNotBlank() } ?: "Connection failed."
