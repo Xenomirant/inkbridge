@@ -27,6 +27,9 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
 
     @Volatile private var running = false
     private var thread: Thread? = null
+
+    // Owned by the decoder thread, which releases it when its loop ends.
+    // stop() releases it only once that thread has ended.
     private var codec: MediaCodec? = null
     private var width = 0
     private var height = 0
@@ -53,37 +56,45 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
         thread = Thread(::loop, "inkbridge-decoder").apply { start() }
     }
 
+    /**
+     * Asks the decoder thread to end. If it ends within the wait, the decoder
+     * is released here. Otherwise (a slow start still running) the thread
+     * releases it itself when it ends, so the two never use it at once.
+     */
     fun stop() {
         running = false
-        thread?.join(500)
+        val t = thread
+        t?.join(500)
         thread = null
-        release()
+        if (t?.isAlive != true) release()
+    }
+
+    private fun loop() {
+        try {
+            session.requestKeyframe() // start from a clean picture
+            while (running) step()
+        } finally {
+            release() // also a decoder that started after stop() gave up waiting
+        }
     }
 
     // Any failure of the decoder or the session's video resynchronises the
     // stream with a new keyframe instead of ending it.
     @Suppress("TooGenericExceptionCaught")
-    private fun loop() {
-        session.requestKeyframe() // start from a clean picture
-        while (running) {
-            // After a failed start, try again with a fresh keyframe.
-            if (backoff.due(nowMs())) session.requestKeyframe()
-            // While the decoder still holds a frame, come back quickly to
-            // show it: otherwise it would wait for the next frame to arrive,
-            // which on a still screen can be much later.
-            try {
-                val frame = session.nextVideoFrame(if (pending > 0) 4u else 100u)
-                if (frame == null) {
-                    drain(0)
-                    continue
-                }
-                decode(frame)
-            } catch (e: Exception) {
-                if (!running) return
-                Log.w(TAG, "decoder error, resynchronising", e)
-                release()
-                session.requestKeyframe()
-            }
+    private fun step() {
+        // After a failed start, try again with a fresh keyframe.
+        if (backoff.due(nowMs())) session.requestKeyframe()
+        // While the decoder still holds a frame, come back quickly to
+        // show it: otherwise it would wait for the next frame to arrive,
+        // which on a still screen can be much later.
+        try {
+            val frame = session.nextVideoFrame(if (pending > 0) 4u else 100u)
+            if (frame == null) drain(0) else decode(frame)
+        } catch (e: Exception) {
+            if (!running) return
+            Log.w(TAG, "decoder error, resynchronising", e)
+            release()
+            session.requestKeyframe()
         }
     }
 
@@ -122,6 +133,11 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
             val wait = backoff.failed(nowMs())
             Log.w(TAG, "no decoder format started for ${w}x$h, next try in $wait ms", e)
             problem = "The video decoder won't start"
+            return null
+        }
+        if (!running) {
+            // Stopped while starting: nobody will use or release it.
+            runCatching { decoder.release() }
             return null
         }
         backoff.started()
