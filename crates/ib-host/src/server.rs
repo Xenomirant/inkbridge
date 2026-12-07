@@ -12,7 +12,7 @@ use ib_transport::{Connection, HostEndpoint, Identity, PairingOffer, PairingSecr
 use tokio::sync::Mutex;
 
 use crate::clock::now_us;
-use crate::pen_thread::PenInput;
+use crate::pen_thread::{Input, PenInput, SessionId};
 use crate::touch::TouchMapping;
 use crate::video::VideoPipeline;
 
@@ -304,6 +304,9 @@ pub struct Host {
     /// pairing closed.
     pairing: Mutex<Option<(PairingSecret, std::time::Instant)>>,
     pen: Sender<PenInput>,
+    /// The session the pen thread hears about. One runs at a time, so it
+    /// is the host's; each session gets its own with several (ADR-0014).
+    pen_session: std::sync::atomic::AtomicU64,
     /// The tablet in session: one at a time, as there is one pen.
     current: std::sync::Mutex<Option<Current>>,
     /// Bounds of the display being shown; the tablet can change it.
@@ -367,6 +370,7 @@ impl Host {
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
             pen,
+            pen_session: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -477,6 +481,16 @@ impl Host {
     /// e.g. to show a new QR code.
     pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync) {
         tokio::join!(self.accept_loop(&on_paired), self.links_loop());
+    }
+
+    /// The running session, as the pen thread knows it.
+    fn pen_session(&self) -> SessionId {
+        SessionId(self.pen_session.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Sends the running session's `input` to the pen thread.
+    fn to_pen(&self, input: Input) {
+        let _ = self.pen.send(PenInput::Session(self.pen_session(), input));
     }
 
     /// The tablet in session, if any.
@@ -671,6 +685,12 @@ impl Host {
     ) -> Running<'a> {
         let conn = admitted.conn.clone();
         let started = std::time::Instant::now();
+        // A new session for the pen thread: the previous one has ended.
+        let pen = SessionId(
+            self.pen_session
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1,
+        );
         self.set_current(Some(Current {
             fingerprint: conn.peer_fingerprint(),
             name: admitted.hello.device_name.clone(),
@@ -684,7 +704,7 @@ impl Host {
         let kind = transport_of(conn.remote_addr().ip(), conn.is_tcp(), &tablets);
         let (stop, stop_rx) = tokio::sync::oneshot::channel();
         Running {
-            future: Box::pin(self.run_session(admitted, kind, on_paired, stop_rx)),
+            future: Box::pin(self.run_session(admitted, kind, pen, on_paired, stop_rx)),
             fingerprint: conn.peer_fingerprint(),
             started,
             conn,
@@ -755,11 +775,13 @@ impl Host {
 
     /// Runs one session and releases what it held: the pen, the extra
     /// display (after a grace period, unless another session starts), the
-    /// connection and the status.
+    /// connection and the status. `pen` is the session as the pen thread
+    /// knows it.
     async fn run_session(
         &self,
         admitted: Admitted,
         transport: TransportKind,
+        pen: SessionId,
         on_paired: &(impl Fn(&str) + Send + Sync),
         mut stop: tokio::sync::oneshot::Receiver<Stop>,
     ) {
@@ -781,7 +803,7 @@ impl Host {
             Ok(_) => {}
             Err(e) => tracing::warn!("session ended: {e}"),
         }
-        let _ = self.pen.send(PenInput::Disconnected);
+        let _ = self.pen.send(PenInput::Session(pen, Input::Disconnected));
         crate::platform::session_ended();
         conn.close("session over");
         *self
@@ -944,9 +966,13 @@ impl Host {
         // Datagrams → pen thread, on their own task.
         let pen_rx = conn.pen();
         let pen_tx = self.pen.clone();
+        let pen = self.pen_session();
         let datagrams = tokio::spawn(async move {
             while let Ok(batch) = pen_rx.recv().await {
-                if pen_tx.send(PenInput::Batch(batch)).is_err() {
+                if pen_tx
+                    .send(PenInput::Session(pen, Input::Batch(batch)))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -957,6 +983,8 @@ impl Host {
             Self::tell_why(conn, &mut ctl, why, hello.version.minor).await;
         }
         datagrams.abort();
+        // Its last batch reaches the pen thread before the session's end.
+        let _ = datagrams.await;
         drop(session); // stops capture and encoding
         if let Some(t) = video_task {
             t.abort();
@@ -1034,7 +1062,7 @@ impl Host {
         } else {
             TouchMapping::AnchoredAtPointer
         };
-        let _ = self.pen.send(PenInput::SetTouchMapping(mapping));
+        self.to_pen(Input::SetTouchMapping(mapping));
         if minor >= ib_protocol::TOUCH_GESTURES_MINOR {
             ctl.send(&ControlMessage::TouchGestures {
                 native: self.config.touch && video,
@@ -1214,9 +1242,7 @@ impl Host {
             .display
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = display.bounds;
-        let _ = self
-            .pen
-            .send(PenInput::SetDisplay(display.id, display.bounds));
+        self.to_pen(Input::SetDisplay(display.id, display.bounds));
     }
 
     /// The tablet chose another display, or to be an extra one: move the
@@ -1343,7 +1369,7 @@ impl Host {
         session: Option<&SessionState>,
         region: Region,
     ) -> anyhow::Result<()> {
-        let _ = self.pen.send(PenInput::SetRegion(region));
+        self.to_pen(Input::SetRegion(region));
         if let Some(v) = session.and_then(|s| s.video.as_ref()) {
             v.set_region(region);
         }
@@ -1369,7 +1395,7 @@ impl Host {
             };
             match msg {
                 ControlMessage::PenTransition(s) => {
-                    let _ = self.pen.send(PenInput::Transition(s));
+                    self.to_pen(Input::Transition(s));
                 }
                 ControlMessage::Ping { t0_us } => {
                     let t1_us = now_us();
@@ -1381,7 +1407,7 @@ impl Host {
                     .await?;
                 }
                 ControlMessage::Touch(contacts) => {
-                    let _ = self.pen.send(PenInput::Touch(contacts));
+                    self.to_pen(Input::Touch(contacts));
                 }
                 ControlMessage::Scroll {
                     x,
@@ -1391,7 +1417,7 @@ impl Host {
                     t_us,
                     end,
                 } => {
-                    let _ = self.pen.send(PenInput::Scroll {
+                    self.to_pen(Input::Scroll {
                         x,
                         y,
                         dx,
@@ -1402,11 +1428,11 @@ impl Host {
                 }
                 ControlMessage::Text(text) if self.config.keyboard => {
                     if text.len() <= ib_protocol::MAX_TEXT_LEN {
-                        let _ = self.pen.send(PenInput::Text(text));
+                        self.to_pen(Input::Text(text));
                     }
                 }
                 ControlMessage::Key { key, modifiers } if self.config.keyboard => {
-                    let _ = self.pen.send(PenInput::Key(key, modifiers));
+                    self.to_pen(Input::Key(key, modifiers));
                 }
                 ControlMessage::Viewport { width, height } => {
                     session.aspect = f64::from(width.max(1)) / f64::from(height.max(1));
@@ -2439,7 +2465,7 @@ mod tests {
         assert_eq!(listed.len(), real.len() + 4, "{listed:?}");
         assert!(
             pen_rx.try_iter().any(
-                |i| matches!(i, PenInput::SetDisplay(id, _) if !real.iter().any(|d| d.id == id))
+                |i| matches!(i, PenInput::Session(_, Input::SetDisplay(id, _)) if !real.iter().any(|d| d.id == id))
             )
         );
         let frame = loop {
@@ -2616,11 +2642,9 @@ mod tests {
                 display.bounds
             );
             // The pen follows, and the picture restarts with a keyframe.
-            assert!(
-                pen_rx
-                    .try_iter()
-                    .any(|i| matches!(i, PenInput::SetDisplay(id, _) if id == display.id))
-            );
+            assert!(pen_rx.try_iter().any(
+                |i| matches!(i, PenInput::Session(_, Input::SetDisplay(id, _)) if id == display.id)
+            ));
             let key = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     let chunk = video.recv().await.unwrap();
@@ -2792,8 +2816,8 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap()
             {
-                PenInput::Text(t) => text = Some(t),
-                PenInput::Key(k, _) => key = Some(k),
+                PenInput::Session(_, Input::Text(t)) => text = Some(t),
+                PenInput::Session(_, Input::Key(k, _)) => key = Some(k),
                 _ => {}
             }
         }
