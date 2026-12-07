@@ -41,7 +41,9 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
   into that list; the host answers with `Displays` and then `SetRegion`, and the video restarts with
   a keyframe. Hosts send `Displays` only to clients whose hello says 0.2 or newer. A host that
   can make the tablet an extra screen ends the list with its offers (entries without a size);
-  choosing one adds a display, which then appears in the list as the current one.
+  choosing one adds a display, which then appears in the list as the current one. The host
+  remembers each tablet's choice and starts its next session there. The list holds the displays and
+  the tablet's own extra screen, not another tablet's.
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning

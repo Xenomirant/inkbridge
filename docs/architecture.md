@@ -100,6 +100,12 @@ inkbridge/
 - Low-latency settings: no B-frames, CBR/VBR capped, short GOP + **intra-refresh**, encoder fed from GPU textures (zero-copy where possible), frame pacing on damage (static screen → no frames).
 - Software fallback: OpenH264 (Cisco binary, patent-licensed) loaded at runtime.
 - Default: stream the display that the region maps to, scaled to the tablet's resolution and aspect; user can pick a region or a single window.
+- Displays per tablet (`ib-host/src/displays.rs`): each tablet, by its fingerprint, has its own shown
+  display, extra-screen kind and size step, and extra-screen grace. It starts on the display it
+  showed last (kept in `displays.txt` in the config folder), or on the main display if that one is
+  gone or another tablet in session shows it. There is one extra screen, and the tablet that asked
+  for it last has it. A session passes its display to capture and to the pen thread. Nothing reads
+  a host-wide choice.
 
 ### 5.4 Tablet client (`apps/android`)
 - Kotlin + Jetpack Compose UI; **SurfaceView** with `MediaCodec` low-latency decode (`KEY_LOW_LATENCY`), presented as soon as decoded.

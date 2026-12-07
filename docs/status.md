@@ -117,9 +117,9 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   (a switch takes 120-180 ms) and the pen on the second display.
 - **The tablet as an extra screen:** in the tablet's Screen menu, or `--extend` on the host. The
   host adds a virtual display (`CGVirtualDisplay`, a private API: ADR-0008), captures it and puts
-  the pen on it. It follows the tablet's rotation, and stays 15 s after a session ends so a
-  reconnect keeps the windows in place. Two kinds, because the TB331FC's decoders stop at 1920x1088
-  while its screen is 1920x1200:
+  the pen on it. It follows the tablet's rotation, and stays 15 s after a session ends so the
+  same tablet reconnecting keeps the windows in place. Two kinds, because the TB331FC's decoders
+  stop at 1920x1088 while its screen is 1920x1200:
   - "fill the tablet": the display has the tablet's shape (2560x1600, 1280x800 points at 2x). The
     picture is 1740x1088, stretched by 10 % on the tablet, so text is soft.
   - "sharpest picture (thin bars)" (`--extend --sharp`): the display is exactly what the decoder
@@ -312,8 +312,24 @@ changes yet. Tested with two simulated tablets (clocks hours apart, contact taki
 hovering tablet, strokes never taken over, one tablet leaving during the other's stroke, fingers
 waiting for the stroke). The pen thread's own time per pen batch stays at about 45 ns in release on
 the MacBook (`time_per_pen_batch`, an ignored timing test). To do with several sessions (step 4): tell
-admission when each session last used the pen, and send each session's display at its start, so the
-pen can move there at hand-over.
+admission when each session last used the pen.
+
+Step 3 done: display state per tablet (`ib-host/src/displays.rs`, ADR-0014 decision 3). The display
+model keeps, per tablet fingerprint, the display it shows, its extra-screen kind and size step, and
+its own 15 s extra-screen grace (only the same tablet coming back keeps the extra screen). A tablet
+starts on the display it showed last, also after a restart: the host writes it to `displays.txt` in
+the config folder, next to `paired-devices.txt`. If that display is gone, or another tablet in
+session shows it, the tablet shows the main display. `--display`, `--extend` and `--sharp` on the
+command line win over what tablets showed last. There is one extra screen: a tablet that asks for it
+takes it, and the tablet that had it shows the main display (it is not closed). Another tablet's
+extra screen is not in a tablet's display menu. Capture (`platform::mac_source`, `windows_source`,
+`capture_source`) and `VideoPipeline::start` take the session's display instead of a global choice,
+and each session tells the pen thread its display at its start (a sink already there is left alone,
+so nothing slow such as GNOME's tablet mapping runs again). With one session nothing changes except
+that each tablet starts where it was last. Tested on the fake display backend with two tablets
+(their own displays, a taken display, the extra screen moving to the newer request, the grace per
+tablet, the file in a temporary folder across a restart). Not checked on real displays yet. To do
+with several sessions (step 4): tell the tablet whose extra screen was taken (`DisplaysChanged`).
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
