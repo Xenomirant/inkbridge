@@ -571,7 +571,7 @@ mod tests {
                 secret,
             };
             tokio::spawn(async move {
-                let mut store = PairingStore::in_memory();
+                let store = tokio::sync::Mutex::new(PairingStore::in_memory());
                 while let Some(Ok(conn)) = endpoint.accept().await {
                     let Ok(mut ctl) = conn.accept_control().await else {
                         continue;
@@ -597,7 +597,7 @@ mod tests {
                         &mut ctl,
                         conn.peer_fingerprint(),
                         &settings,
-                        &mut store,
+                        &store,
                         Some(secret),
                     )
                     .await;

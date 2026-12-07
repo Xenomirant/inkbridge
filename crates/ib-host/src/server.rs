@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 use ib_protocol::{
     Capabilities, ControlMessage, PenFeatures, Region, TransportKind, VideoChunk, VideoCodec,
 };
-use ib_session::{HostSettings, PairingStore, host_handshake};
+use ib_session::{HostSettings, PairingStore, host_authenticate, host_hello};
 use ib_transport::{Connection, HostEndpoint, Identity, PairingOffer, PairingSecret};
 use tokio::sync::Mutex;
 
@@ -19,6 +19,12 @@ use crate::video::VideoPipeline;
 /// How often a tablet in a Wi-Fi session is dialled over a USB tethering
 /// link, to move the session onto the cable.
 const USB_UPGRADE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a connected peer has to open its control stream and
+/// authenticate (pair, or say hello as a paired tablet). There is one
+/// session slot, so a peer that stays silent must not keep it; the tablet
+/// app does all of this right after connecting.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Encoded frames waiting for the network. Small on purpose: a deep queue is
 /// latency; when it's full the pipeline skips to a keyframe instead.
@@ -446,32 +452,68 @@ impl Host {
         transport: TransportKind,
         on_paired: &(impl Fn(&str) + Send + Sync),
     ) {
-        let protocol = if conn.is_tcp() { "TCP" } else { "QUIC" };
-        tracing::info!(peer = %conn.remote_addr(), ?transport, protocol, "tablet connected");
-        match self.serve(conn, transport).await {
+        let mut started = false;
+        match self.serve(conn, transport, &mut started).await {
             Ok(Some(name)) => on_paired(&name),
             Ok(None) => {}
-            Err(e) => tracing::warn!("session ended: {e}"),
+            Err(e) if started => tracing::warn!("session ended: {e}"),
+            Err(e) => tracing::warn!(peer = %conn.remote_addr(), "connection not admitted: {e}"),
         }
         let _ = self.pen.send(PenInput::Disconnected);
-        crate::platform::session_ended();
+        if started {
+            crate::platform::session_ended();
+        }
         conn.close("session over");
         *self
             .link
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.status.send_modify(|s| s.tablet = None);
-        tracing::info!("tablet disconnected");
+        if started {
+            tracing::info!("tablet disconnected");
+        }
+    }
+
+    /// Waits for the peer's control stream and authenticates it, within
+    /// [`HANDSHAKE_TIMEOUT`]: until then the peer holds the only session
+    /// slot. Returns the control stream, the client's hello and whether it
+    /// paired now (the pairing code is then closed).
+    async fn authenticate(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<(ib_transport::Control, ib_protocol::ClientHello, bool)> {
+        let (ctl, hello, newly_paired) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut ctl = conn.accept_control().await?;
+            let pending = self.pairing_secret().await;
+            let peer = conn.peer_fingerprint();
+            let host_name = &self.config.host_name;
+            let (hello, newly_paired) =
+                host_authenticate(&mut ctl, peer, host_name, &self.store, pending).await?;
+            anyhow::Ok((ctl, hello, newly_paired))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("no handshake within {} s", HANDSHAKE_TIMEOUT.as_secs()))??;
+        if newly_paired {
+            // One-time secret: never accept it twice, not even from a
+            // tablet that was paired before.
+            self.close_pairing().await;
+        }
+        Ok((ctl, hello, newly_paired))
     }
 
     /// One session. Returns the device name if it paired during this session.
+    /// Sets `started` once the peer has authenticated and the session has
+    /// taken over the displays; nothing else happens before.
     async fn serve(
         &self,
         conn: &Connection,
         transport: TransportKind,
+        started: &mut bool,
     ) -> anyhow::Result<Option<String>> {
-        let mut ctl = conn.accept_control().await?;
-        let peer = conn.peer_fingerprint();
+        let (mut ctl, hello, newly_paired) = self.authenticate(conn).await?;
+        let protocol = if conn.is_tcp() { "TCP" } else { "QUIC" };
+        tracing::info!(peer = %conn.remote_addr(), ?transport, protocol, "tablet connected");
+        *started = true;
         if let Some(main) = crate::platform::session_started() {
             tracing::info!("the display shown last is gone, showing the main one");
             self.show(&main);
@@ -492,17 +534,7 @@ impl Host {
             region: self.display(),
             transport,
         };
-
-        let pending = self.pairing_secret().await;
-        let (hello, newly_paired) = {
-            let mut store = self.store.lock().await;
-            host_handshake(&mut ctl, peer, &settings, &mut store, pending).await?
-        };
-        if newly_paired {
-            // One-time secret: never accept it twice, not even from a
-            // tablet that was paired before.
-            self.close_pairing().await;
-        }
+        host_hello(&mut ctl, &hello, &settings).await?;
         tracing::info!(device = %hello.device_name, "session started");
         self.publish_tablet(conn, &hello.device_name, transport);
         self.restore_extra_display(
@@ -1105,6 +1137,16 @@ mod tests {
         }
     }
 
+    /// Polls `done` until it holds, within [`TEST_TIMEOUT`].
+    #[track_caller]
+    fn until(done: impl Fn() -> bool) -> impl Future<Output = ()> {
+        within(async move {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+    }
+
     #[test]
     fn incoming_links_are_classified() {
         let tether = [Ipv4Addr::new(192, 168, 152, 140)];
@@ -1297,6 +1339,71 @@ mod tests {
             .unwrap();
         within(join(&conn, None)).await.unwrap();
         within(old.closed()).await;
+    }
+
+    /// A paired tablet and its session ending, on a running host.
+    async fn paired_tablet(
+        host: &Host,
+        identity: &Identity,
+        addr: SocketAddr,
+        offer: &PairingOffer,
+    ) -> Identity {
+        let tablet = Identity::generate().unwrap();
+        let endpoint = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&conn, Some(offer.secret))).await.unwrap();
+        conn.close("done");
+        until(|| host.session.try_lock().is_ok()).await;
+        tablet
+    }
+
+    /// Checks that the paired `tablet` gets in while a silent peer holds
+    /// the session slot, and that the paired tablets aren't locked away
+    /// meanwhile. Without the handshake deadline the tablet would wait for
+    /// as long as the silent peer stays: [`within`] catches that, as
+    /// [`TEST_TIMEOUT`] is twice [`HANDSHAKE_TIMEOUT`].
+    async fn gets_in_past(host: &Host, identity: &Identity, addr: SocketAddr, tablet: Identity) {
+        until(|| host.session.try_lock().is_err()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            host.store.try_lock().is_ok(),
+            "the pairing store is locked while a peer is silent"
+        );
+        let endpoint = ib_transport::ClientEndpoint::new(tablet).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&conn, None)).await.unwrap();
+    }
+
+    /// A peer that connects over QUIC and never opens its control stream
+    /// must not keep a paired tablet out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_quic_peer_does_not_keep_the_session_slot() {
+        let (host, identity, addr, offer) = running_host().await;
+        let tablet = paired_tablet(&host, &identity, addr, &offer).await;
+        let stranger = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        let silent = within(stranger.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        gets_in_past(&host, &identity, addr, tablet).await;
+        within(silent.closed()).await;
+    }
+
+    /// A peer that connects over TCP (the control stream exists at once)
+    /// and sends nothing must not keep a paired tablet out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_tcp_peer_does_not_keep_the_session_slot() {
+        let (host, identity, addr, offer) = running_host().await;
+        let tablet = paired_tablet(&host, &identity, addr, &offer).await;
+        let stranger = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        let silent = within(stranger.connect_tcp(host.tcp_addr().unwrap(), identity.fingerprint()))
+            .await
+            .unwrap();
+        gets_in_past(&host, &identity, addr, tablet).await;
+        within(silent.closed()).await;
     }
 
     /// Apps from before the display menu stop reading the control stream at

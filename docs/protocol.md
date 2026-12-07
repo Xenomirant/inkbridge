@@ -20,6 +20,8 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
    - otherwise → `Reject { reason, host_version }` and the connection closes.
 3. Both sides use the intersection of their `PenFeatures`; `codec` is the first entry in the host's preference list that the client also supports (`None` = pen-only session).
 
+The host serves one tablet at a time. A peer that hasn't opened its control stream and passed step 2 (pairing included) within 5 s is dropped, so a silent connection can't keep paired tablets out.
+
 ## Running session
 - **Pen:** the client sends `PenBatch` datagrams as soon as samples arrive. Each `PenSample` has coordinates normalised to the streamed region (`0..=1`), pressure, tilt, rotation, state (`Hover`/`Contact`/`OutOfRange`), tool and buttons. Every change of state, tool or buttons is **also** sent as `ControlMessage::PenTransition` on the reliable stream, so a lost datagram can never leave the pen "stuck down". The host sanitises every sample before injecting it.
 - **Clock sync:** either side sends `Ping { t0 }` about once a second, and the peer answers `Pong { t0, t1, t2 }`. `ib-clock::ClockSync` keeps a min-RTT estimate of the offset.

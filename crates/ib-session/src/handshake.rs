@@ -5,6 +5,7 @@ use ib_protocol::{
     Region, Reject, RejectReason, TransportKind,
 };
 use ib_transport::{Control, Fingerprint, PairingSecret, TransportError};
+use tokio::sync::Mutex;
 
 use crate::PairingStore;
 
@@ -29,15 +30,21 @@ pub struct HostSettings {
     pub transport: TransportKind,
 }
 
-/// Host side. `pending_secret` is the secret currently shown in the QR code,
-/// if pairing mode is open. Returns the client's hello and whether it used
-/// that secret (the caller must then retire it); on failure the client has
-/// already been told why.
-pub async fn host_handshake(
+/// Host side, first part: authenticates the peer. `host_name` is told to a
+/// tablet that pairs; `pending_secret` is the secret currently shown in the
+/// QR code, if pairing mode is open. Returns the client's hello and whether
+/// it used that secret (the caller must then retire it); on failure the
+/// client has already been told why.
+///
+/// `store` is locked only around its own reads and writes, never while
+/// waiting on the network, so a slow or silent peer can't keep the paired
+/// tablets from anyone else. Nothing here times out: the caller bounds the
+/// whole exchange.
+pub async fn host_authenticate(
     ctl: &mut Control,
     peer: Fingerprint,
-    settings: &HostSettings,
-    store: &mut PairingStore,
+    host_name: &str,
+    store: &Mutex<PairingStore>,
     pending_secret: Option<PairingSecret>,
 ) -> Result<(ClientHello, bool), SessionError> {
     let mut msg = ctl.recv().await?;
@@ -52,8 +59,12 @@ pub async fn host_handshake(
             reject(ctl, RejectReason::BadPairingSecret).await?;
             return Err(SessionError::Rejected(RejectReason::BadPairingSecret));
         }
-        let known = store.is_paired(peer);
-        store.add(peer, device_name)?;
+        let known = {
+            let mut store = store.lock().await;
+            let known = store.is_paired(peer);
+            store.add(peer, device_name)?;
+            known
+        };
         used_secret = true;
         if known {
             tracing::info!(device = %device_name, fingerprint = ?peer, "known device paired again");
@@ -61,7 +72,7 @@ pub async fn host_handshake(
             tracing::info!(device = %device_name, fingerprint = ?peer, "paired new device");
         }
         ctl.send(&ControlMessage::PairAccepted {
-            host_name: settings.host_name.clone(),
+            host_name: host_name.to_owned(),
         })
         .await?;
         msg = ctl.recv().await?;
@@ -70,18 +81,32 @@ pub async fn host_handshake(
     let ControlMessage::ClientHello(hello) = msg else {
         return Err(SessionError::Unexpected("expected ClientHello"));
     };
-    if !store.is_paired(peer) {
+    let paired = {
+        let mut store = store.lock().await;
+        let paired = store.is_paired(peer);
+        if paired && let Err(e) = store.mark_used(peer) {
+            tracing::warn!("could not save when the tablet was last used: {e}");
+        }
+        paired
+    };
+    if !paired {
         reject(ctl, RejectReason::NotPaired).await?;
         return Err(SessionError::Rejected(RejectReason::NotPaired));
-    }
-    if let Err(e) = store.mark_used(peer) {
-        tracing::warn!("could not save when the tablet was last used: {e}");
     }
     if !hello.version.is_compatible_with(PROTOCOL_VERSION) {
         reject(ctl, RejectReason::IncompatibleVersion).await?;
         return Err(SessionError::Rejected(RejectReason::IncompatibleVersion));
     }
+    Ok((hello, used_secret))
+}
 
+/// Host side, second part: answers an authenticated client's hello with
+/// what this host offers.
+pub async fn host_hello(
+    ctl: &mut Control,
+    hello: &ClientHello,
+    settings: &HostSettings,
+) -> Result<(), SessionError> {
     let mut caps = settings.caps.clone();
     caps.pen = caps.pen.intersect(hello.caps.pen);
     ctl.send(&ControlMessage::HostHello(HostHello {
@@ -94,6 +119,20 @@ pub async fn host_handshake(
         transport: settings.transport,
     }))
     .await?;
+    Ok(())
+}
+
+/// Host side, both parts: [`host_authenticate`], then [`host_hello`].
+pub async fn host_handshake(
+    ctl: &mut Control,
+    peer: Fingerprint,
+    settings: &HostSettings,
+    store: &Mutex<PairingStore>,
+    pending_secret: Option<PairingSecret>,
+) -> Result<(ClientHello, bool), SessionError> {
+    let (hello, used_secret) =
+        host_authenticate(ctl, peer, &settings.host_name, store, pending_secret).await?;
+    host_hello(ctl, &hello, settings).await?;
     Ok((hello, used_secret))
 }
 
@@ -139,6 +178,9 @@ mod tests {
     use super::*;
     use ib_protocol::{PenFeatures, VideoCodec};
     use ib_transport::{ClientEndpoint, HostEndpoint, Identity};
+
+    /// Bounds every network wait, so a regression fails instead of hanging.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     fn caps(pen: PenFeatures) -> Capabilities {
         Capabilities {
@@ -198,21 +240,21 @@ mod tests {
         let host = HostEndpoint::bind(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = host.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let mut store = store;
+            let store = Mutex::new(store);
             let conn = host.accept().await.unwrap().unwrap();
             let mut ctl = conn.accept_control().await.unwrap();
             let r = host_handshake(
                 &mut ctl,
                 conn.peer_fingerprint(),
                 &settings(),
-                &mut store,
+                &store,
                 pending,
             )
             .await
             .map(|(hello, _)| hello);
             // Keep the connection open until the client is done reading.
             conn.closed().await;
-            (r, store)
+            (r, store.into_inner())
         });
         let client = ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
         let conn = client.connect(addr, host_id.fingerprint()).await.unwrap();
@@ -272,6 +314,68 @@ mod tests {
             c,
             Err(SessionError::Rejected(RejectReason::BadPairingSecret))
         ));
+    }
+
+    /// A tablet that paired and then says nothing must not keep the
+    /// paired-device list locked: the host reads and writes it only
+    /// between messages.
+    #[tokio::test]
+    async fn the_store_is_not_locked_while_waiting_for_the_peer() {
+        let host_id = Identity::generate().unwrap();
+        let host = HostEndpoint::bind(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = host.local_addr().unwrap();
+        let secret = PairingSecret::random();
+        let store = std::sync::Arc::new(Mutex::new(PairingStore::in_memory()));
+        let server = tokio::spawn({
+            let store = store.clone();
+            async move {
+                let conn = host.accept().await.unwrap().unwrap();
+                let mut ctl = conn.accept_control().await.unwrap();
+                host_authenticate(
+                    &mut ctl,
+                    conn.peer_fingerprint(),
+                    "PC",
+                    &store,
+                    Some(secret),
+                )
+                .await
+                .map(|(hello, _)| hello)
+            }
+        });
+        let client = ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        let conn = tokio::time::timeout(TIMEOUT, client.connect(addr, host_id.fingerprint()))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ctl = conn.open_control().await.unwrap();
+        ctl.send(&ControlMessage::PairRequest {
+            secret: secret.0,
+            device_name: "Tablet".into(),
+        })
+        .await
+        .unwrap();
+        let accepted = tokio::time::timeout(TIMEOUT, ctl.recv()).await.unwrap();
+        assert_eq!(
+            accepted.unwrap(),
+            ControlMessage::PairAccepted {
+                host_name: "PC".into()
+            }
+        );
+        // The host now waits for a hello that doesn't come.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let paired = store
+            .try_lock()
+            .expect("the store is locked while the host waits for the tablet")
+            .devices()
+            .len();
+        assert_eq!(paired, 1);
+        assert!(!server.is_finished());
+        conn.close("gone");
+        let r = tokio::time::timeout(TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(r, Err(SessionError::Transport(_))), "{r:?}");
     }
 
     #[tokio::test]
