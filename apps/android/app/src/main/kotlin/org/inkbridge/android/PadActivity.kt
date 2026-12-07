@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -95,15 +96,19 @@ class PadActivity : ComponentActivity() {
                 status("Disconnected", warning = true)
                 return
             }
-            val ended = s.endReason()
-            if (ended != null) {
-                leaveTakenOver(s, ended)
-                return
-            }
-            if (!s.isConnected()) {
-                // The keeper reconnects.
-                status("Connection lost, reconnecting…", warning = true)
-                return
+            when (val tick = PadReturn.tick(s.takenOverNotice(), s.isConnected(), SystemClock.elapsedRealtime())) {
+                is PadTick.Leave -> {
+                    leaveTakenOver(s, tick.notice)
+                    return
+                }
+
+                PadTick.Reconnecting -> {
+                    // The keeper reconnects.
+                    status("Connection lost, reconnecting…", warning = true)
+                    return
+                }
+
+                PadTick.Running -> {}
             }
             val host = s.host()
             screens?.visibility = if (s.displays().size > 1) android.view.View.VISIBLE else android.view.View.GONE
@@ -142,15 +147,18 @@ class PadActivity : ComponentActivity() {
     }
 
     /**
-     * Another tablet took the computer over ([reason], from the core): back to the home screen,
-     * which says who uses the computer now. Getting it back is the user's tap on the computer
-     * (it takes over in turn): the keeper stops with the session and doesn't fight for it.
+     * Another tablet took the computer over ([PadReturn.tick]): back to the home screen, which
+     * shows the core's [notice] ("iPad is using Desk PC now."). Getting it back is the user's
+     * tap on the computer (it takes over in turn): the keeper stops with the session and doesn't
+     * fight for it.
      */
-    private fun leaveTakenOver(session: org.inkbridge.core.Session, reason: String) {
-        SessionHolder.notice = HomeStatus.takenOver(reason, session.host().name)
-        // Not at the next start either: that would take the computer back unasked.
+    private fun leaveTakenOver(session: org.inkbridge.core.Session, notice: Notice) {
+        SessionHolder.notice = notice
+        // Not at the next start either.
         Storage(this).openPad = null
         if (SessionHolder.session === session) SessionHolder.session = null
+        // A dialog still open when the pad goes would leak its window.
+        displayDialog?.dismiss()
         finish()
     }
 
@@ -329,7 +337,7 @@ class PadActivity : ComponentActivity() {
         val names = displays.map {
             if (it.width == 0u) it.name else "${it.name} · ${it.width}×${it.height}"
         }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        displayDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Show which screen?")
             .setSingleChoiceItems(names, displays.indexOfFirst { it.current }) { dialog, which ->
                 if (!displays[which].current) {
@@ -339,9 +347,15 @@ class PadActivity : ComponentActivity() {
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
-            .setOnDismissListener { hideSystemBars() }
+            .setOnDismissListener {
+                displayDialog = null
+                hideSystemBars()
+            }
             .show()
     }
+
+    /** The open "Show which screen?" dialog, closed before the pad goes. */
+    private var displayDialog: android.app.AlertDialog? = null
 
     @Volatile private var keeping = false
 
@@ -378,6 +392,7 @@ class PadActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        displayDialog?.dismiss()
         super.onDestroy()
         decoder?.stop()
         decoder = null

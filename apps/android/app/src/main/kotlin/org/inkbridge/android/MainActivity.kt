@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -66,6 +67,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         usbWatcher.stop()
+        status.removeCallbacks(noticeExpired) // onResume shows the line again
     }
 
     /** One USB watcher thread at most, also over a quick pause and resume while it waits. */
@@ -206,8 +208,18 @@ class MainActivity : ComponentActivity() {
                 ).apply { bottomMargin = gap }
             )
         }
-        if (!busy) status.text = HomeStatus.idle(SessionHolder.notice, hosts.isNotEmpty())
+        if (!busy) showNotice(hosts.isNotEmpty())
     }
+
+    /** The idle status line, again when its notice expires ([Notice.untilMs]). */
+    private fun showNotice(hasHosts: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        status.removeCallbacks(noticeExpired)
+        status.text = HomeStatus.idle(SessionHolder.notice, now, hasHosts)
+        HomeStatus.changesIn(SessionHolder.notice, now)?.let { status.postDelayed(noticeExpired, it) }
+    }
+
+    private val noticeExpired = Runnable { refresh() }
 
     /**
      * Which hand the user draws with. Asked once at the first start; tapping the line on the
@@ -247,7 +259,7 @@ class MainActivity : ComponentActivity() {
     private fun pair(code: String) {
         val info = runCatching { parsePairingCode(code) }.getOrElse {
             // The core says what is wrong with the code; a connection under way goes on.
-            SessionHolder.notice = HomeStatus.failure(it)
+            SessionHolder.notice = Notice(HomeStatus.failure(it))
             refresh()
             return
         }
@@ -292,7 +304,7 @@ class MainActivity : ComponentActivity() {
     private fun fail(t: Throwable) {
         busy = false
         // Stays on the home screen until the next connection.
-        SessionHolder.notice = HomeStatus.failure(t)
+        SessionHolder.notice = Notice(HomeStatus.failure(t))
         refresh()
     }
 
