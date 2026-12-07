@@ -24,73 +24,70 @@ use crate::problems::{HostProblem, ProblemKind, Problems};
 const SOFTWARE_MAX_PIXELS: u64 = 1920 * 1088;
 const FPS: u16 = 60;
 
-/// A software encoder made while another one runs (a second tablet's
-/// session, with no hardware encoder) gets this pixel budget and frame rate
-/// instead (ADR-0014, decision 6): two full ones would make both tablets
-/// lag. The hardware path is not limited.
+/// While two software encoders run (a second tablet's session, with no
+/// hardware encoder), the one that started later gets this pixel budget
+/// and frame rate instead (ADR-0014, decision 6): two full ones would make
+/// both tablets lag. Once it runs alone it goes back to the full ones. The
+/// hardware path is not limited.
 const SHARED_SOFTWARE_MAX_PIXELS: u64 = 1280 * 720;
 const SHARED_SOFTWARE_FPS: u16 = 30;
 
-/// Counts the software encoders running, to tell a second one.
+/// How often a pipeline with a reduced software encoder looks whether it
+/// runs alone now.
+const SHARE_CHECK: Duration = Duration::from_secs(1);
+
+/// The software encoders running, in the order they started, to tell the
+/// later ones.
 #[derive(Debug, Default)]
-pub struct SoftwareEncoders(std::sync::atomic::AtomicUsize);
+pub struct SoftwareEncoders {
+    next: std::sync::atomic::AtomicU64,
+    /// The tickets of those running.
+    live: std::sync::Mutex<Vec<u64>>,
+}
 
 /// The software encoders of this process.
-static SOFTWARE_ENCODERS: SoftwareEncoders =
-    SoftwareEncoders(std::sync::atomic::AtomicUsize::new(0));
+static SOFTWARE_ENCODERS: SoftwareEncoders = SoftwareEncoders {
+    next: std::sync::atomic::AtomicU64::new(0),
+    live: std::sync::Mutex::new(Vec::new()),
+};
 
 impl SoftwareEncoders {
+    fn live(&self) -> std::sync::MutexGuard<'_, Vec<u64>> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A place among them while the returned slot lives.
     fn join(&'static self) -> SoftwareSlot {
-        let before = self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let ticket = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.live().push(ticket);
         SoftwareSlot {
             count: self,
-            shared: before > 0,
+            ticket,
         }
     }
 }
 
-/// A software encoder's place among those running.
+/// A pipeline's place among the software encoders running. The pipeline
+/// keeps it while it encodes in software, also when it rebuilds its
+/// encoder for a new region, so it stays the first if it was.
 #[derive(Debug)]
 struct SoftwareSlot {
     count: &'static SoftwareEncoders,
-    /// Another software encoder ran when this one was made.
-    shared: bool,
+    ticket: u64,
+}
+
+impl SoftwareSlot {
+    /// A software encoder that started before this one still runs.
+    fn shared(&self) -> bool {
+        self.count.live().iter().any(|&t| t < self.ticket)
+    }
 }
 
 impl Drop for SoftwareSlot {
     fn drop(&mut self) {
-        self.count
-            .0
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// The software encoder, holding its place among those running.
-struct Software {
-    encoder: OpenH264Encoder,
-    _slot: SoftwareSlot,
-}
-
-impl VideoEncoder for Software {
-    fn name(&self) -> &'static str {
-        self.encoder.name()
-    }
-
-    fn config(&self) -> EncoderConfig {
-        self.encoder.config()
-    }
-
-    fn encode(
-        &mut self,
-        frame: &Frame,
-        force_keyframe: bool,
-    ) -> Result<ib_encode::EncodedFrame, ib_encode::EncodeError> {
-        self.encoder.encode(frame, force_keyframe)
-    }
-
-    fn set_bitrate(&mut self, kbps: u32) {
-        self.encoder.set_bitrate(kbps);
+        self.count.live().retain(|&t| t != self.ticket);
     }
 }
 
@@ -341,12 +338,14 @@ fn hardware_config(region: Region, client_max: (u32, u32)) -> EncoderConfig {
 }
 
 /// Builds an encoder for `frame`: hardware (Media Foundation, VideoToolbox)
-/// for GPU frames, software (openh264) for CPU frames.
+/// for GPU frames, software (openh264) for CPU frames. `software_shared`
+/// is asked only for a software encoder: whether it gets the reduced size
+/// and rate (see [`SHARED_SOFTWARE_MAX_PIXELS`]).
 fn make_encoder(
     frame: &Frame,
     region: Region,
     client_max: (u32, u32),
-    software: &'static SoftwareEncoders,
+    software_shared: impl FnOnce() -> bool,
 ) -> anyhow::Result<Box<dyn VideoEncoder>> {
     match &frame.data {
         #[cfg(windows)]
@@ -384,11 +383,11 @@ fn make_encoder(
             if let Some(enc) = vaapi_encoder(region, client_max) {
                 return Ok(enc);
             }
-            let slot = software.join();
-            Ok(Box::new(Software {
-                encoder: encoder_for(region, client_max, slot.shared)?,
-                _slot: slot,
-            }))
+            Ok(Box::new(encoder_for(
+                region,
+                client_max,
+                software_shared(),
+            )?))
         }
     }
 }
@@ -552,6 +551,7 @@ fn run(
         if p.apply_commands(commands)? == Flow::Stop {
             return Ok(());
         }
+        p.check_alone();
         let Some(frame) = p.next_input()? else {
             continue;
         };
@@ -597,6 +597,11 @@ struct Pipeline {
     problems: Problems,
     /// The software encoders running, to tell whether this one is a second.
     software: &'static SoftwareEncoders,
+    /// Its place among them while it encodes in software.
+    software_slot: Option<SoftwareSlot>,
+    /// When it last looked whether its reduced software encoder runs alone
+    /// now (see [`SHARE_CHECK`]).
+    share_checked: std::time::Instant,
     /// When the last frame was encoded, to hold an encoder below
     /// [`FPS`] to its own rate.
     last_encoded: Option<std::time::Instant>,
@@ -628,6 +633,8 @@ impl Pipeline {
             last_cut: None,
             problems,
             software: &SOFTWARE_ENCODERS,
+            software_slot: None,
+            share_checked: std::time::Instant::now(),
             last_encoded: None,
         })
     }
@@ -646,6 +653,22 @@ impl Pipeline {
         let interval = Duration::from_secs(1) / u32::from(fps);
         self.last_encoded
             .map_or(Duration::ZERO, |t| interval.saturating_sub(t.elapsed()))
+    }
+
+    /// About once a [`SHARE_CHECK`]: a software encoder reduced because
+    /// another one ran first is rebuilt at the full size and rate once
+    /// that one is gone (its tablet left, or it moved to another display).
+    fn check_alone(&mut self) {
+        if self.share_checked.elapsed() < SHARE_CHECK {
+            return;
+        }
+        self.share_checked = std::time::Instant::now();
+        let reduced = self.encoder.as_ref().is_some_and(|e| e.config().fps < FPS);
+        if reduced && self.software_slot.as_ref().is_some_and(|s| !s.shared()) {
+            tracing::info!("the software encoder runs alone now: full size and frame rate");
+            self.encoder = None; // rebuilt on the next frame
+            self.force_key = true;
+        }
     }
 
     fn apply_commands(&mut self, commands: &Receiver<VideoCommand>) -> anyhow::Result<Flow> {
@@ -704,7 +727,18 @@ impl Pipeline {
         if self.encoder.is_some() {
             return Ok(true);
         }
-        match make_encoder(frame, self.region, self.client_max, self.software) {
+        let software = self.software;
+        let slot = &mut self.software_slot;
+        let mut in_software = false;
+        let made = make_encoder(frame, self.region, self.client_max, || {
+            in_software = true;
+            slot.get_or_insert_with(|| software.join()).shared()
+        });
+        if !in_software {
+            // Hardware (or none): no place among the software encoders.
+            self.software_slot = None;
+        }
+        match made {
             Ok(e) => {
                 note_hardware_given_up(&self.problems, hardware_given_up().as_deref());
                 self.encoder_max = e.config().bitrate_kbps;
@@ -1186,9 +1220,9 @@ mod tests {
         );
     }
 
-    /// A software encoder made while another runs (a second tablet's
-    /// session) gets a smaller picture and half the frame rate; once the
-    /// other is gone, the next one is full again.
+    /// A software encoder that starts while another runs (a second
+    /// tablet's session) gets a smaller picture and half the frame rate,
+    /// until the one that started first is gone.
     #[test]
     fn a_second_software_encoder_gets_a_smaller_picture_and_rate() {
         let screen = Region {
@@ -1207,9 +1241,106 @@ mod tests {
         let count: &'static SoftwareEncoders = Box::leak(Box::default());
         let first = count.join();
         let other = count.join();
-        assert_eq!((first.shared, other.shared), (false, true));
-        drop((first, other));
-        assert!(!count.join().shared, "alone again");
+        assert_eq!((first.shared(), other.shared()), (false, true));
+        drop(first);
+        assert!(!other.shared(), "alone once the first is gone");
+        let third = count.join();
+        assert!(third.shared(), "a newer one is the second");
+        assert!(!other.shared(), "the older one stays the first");
+    }
+
+    /// The first software encoder keeps its place when the tablet zooms or
+    /// turns (its encoder is rebuilt for the new region): a tablet that
+    /// came later doesn't make it the reduced one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_software_encoder_stays_full_across_a_new_region() {
+        let count: &'static SoftwareEncoders = Box::leak(Box::default());
+        let screen = Region {
+            x: 0,
+            y: 0,
+            width: 1600,
+            height: 900,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let p = VideoPipeline::start_among(
+            Box::new(FakeScreenSource::default()),
+            None,
+            screen,
+            (1920, 1080),
+            tx,
+            &Problems::default(),
+            count,
+        )
+        .unwrap();
+        assert_eq!(rx.recv().await.unwrap().width, screen.width);
+        let _later = count.join();
+        let zoomed = Region {
+            width: 1440,
+            ..screen
+        };
+        p.set_region(zoomed);
+        let next = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let c = rx.recv().await.unwrap();
+                if c.kind == FrameKind::Key && c.width != screen.width {
+                    return c;
+                }
+            }
+        })
+        .await
+        .expect("no picture of the new region");
+        assert_eq!((next.width, next.height), (zoomed.width, zoomed.height));
+        drop(p);
+    }
+
+    /// A pipeline reduced because another software encoder ran first gets
+    /// the full picture (and with it the full frame rate) back once that
+    /// one is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reduced_software_encoder_is_full_again_once_alone() {
+        let count: &'static SoftwareEncoders = Box::leak(Box::default());
+        let first = count.join();
+        let screen = Region {
+            x: 0,
+            y: 0,
+            width: 1600,
+            height: 900,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let p = VideoPipeline::start_among(
+            Box::new(FakeScreenSource::default()),
+            None,
+            screen,
+            (1920, 1080),
+            tx,
+            &Problems::default(),
+            count,
+        )
+        .unwrap();
+        let reduced = rx.recv().await.unwrap();
+        assert_eq!(reduced.kind, FrameKind::Key);
+        assert!(
+            u64::from(reduced.width) * u64::from(reduced.height) <= SHARED_SOFTWARE_MAX_PIXELS,
+            "{}x{}",
+            reduced.width,
+            reduced.height
+        );
+        drop(first);
+        let full = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let c = rx.recv().await.unwrap();
+                if c.width == screen.width {
+                    return c;
+                }
+            }
+        })
+        .await
+        .expect("the encoder was not rebuilt at full size");
+        assert_eq!(full.kind, FrameKind::Key);
+        assert_eq!(full.height, screen.height);
+        // Rebuilt as the only one: the full rate too (see
+        // `a_second_software_encoder_gets_a_smaller_picture_and_rate`).
+        drop(p);
     }
 
     /// A second software encoder takes a frame at most every 1/30 s, even
