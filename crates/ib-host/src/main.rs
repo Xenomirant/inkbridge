@@ -60,9 +60,9 @@ fn parse_args() -> anyhow::Result<Args> {
                     platform::extend_supported(),
                     "the tablet as an extra screen needs macOS, or on Windows the virtual display driver (`--install-virtual-display`)"
                 );
-                platform::set_extend_wanted(true);
+                platform::set_extend_by_default(true);
             }
-            "--sharp" => platform::set_sharp_wanted(true),
+            "--sharp" => platform::set_sharp_by_default(true),
             "--list-displays" => {
                 println!("{}", platform::describe_displays());
                 std::process::exit(0);

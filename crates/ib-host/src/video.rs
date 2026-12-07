@@ -45,10 +45,12 @@ pub struct VideoPipeline {
 }
 
 impl VideoPipeline {
-    /// Starts capturing `region`, encoding for a client that can show at most
-    /// `client_max` pixels, and sending chunks to `out`. What goes wrong
-    /// meanwhile (capture, the hardware encoder) is raised in `problems`.
+    /// Starts capturing `region` of display `display` (`None`: the main
+    /// one), encoding for a client that can show at most `client_max`
+    /// pixels, and sending chunks to `out`. What goes wrong meanwhile
+    /// (capture, the hardware encoder) is raised in `problems`.
     pub fn start(
+        display: Option<u64>,
         region: Region,
         client_max: (u32, u32),
         out: tokio::sync::mpsc::Sender<VideoChunk>,
@@ -59,9 +61,9 @@ impl VideoPipeline {
         #[cfg(windows)]
         {
             let fallback: SourceFactory =
-                Box::new(|| Box::new(crate::platform::windows_source(false)));
+                Box::new(move || Box::new(crate::platform::windows_source(false, display)));
             Self::start_with(
-                Box::new(crate::platform::windows_source(true)),
+                Box::new(crate::platform::windows_source(true, display)),
                 Some(fallback),
                 region,
                 client_max,
@@ -74,7 +76,7 @@ impl VideoPipeline {
         {
             let reporter = problems.clone();
             let fallback: SourceFactory =
-                Box::new(move || match crate::platform::mac_source(false) {
+                Box::new(move || match crate::platform::mac_source(false, display) {
                     Ok(source) => Box::new(source),
                     Err(e) => {
                         tracing::error!("screen capture: {e}");
@@ -84,7 +86,7 @@ impl VideoPipeline {
                     }
                 });
             Self::start_with(
-                Box::new(crate::platform::mac_source(true)?),
+                Box::new(crate::platform::mac_source(true, display)?),
                 Some(fallback),
                 region,
                 client_max,
@@ -95,7 +97,7 @@ impl VideoPipeline {
         #[cfg(not(any(windows, target_os = "macos")))]
         {
             Self::start_with(
-                crate::platform::capture_source()?,
+                crate::platform::capture_source(display)?,
                 None,
                 region,
                 client_max,

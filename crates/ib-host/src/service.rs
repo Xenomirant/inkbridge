@@ -17,6 +17,10 @@ use crate::pen_thread::{self, PenInput, SinkFactory};
 use crate::problems::{Problems, Runner};
 use crate::{Host, HostConfig, HostStatus, platform, storage};
 
+/// What each tablet showed last, in the config folder (see
+/// [`crate::displays`]).
+const DISPLAYS_FILE: &str = "displays.txt";
+
 /// How to start the host. The defaults are the plain `inkbridge-host`.
 #[derive(Debug, Clone)]
 pub struct ServiceOptions {
@@ -74,7 +78,7 @@ impl Service {
         // After a crash or restart the driver's monitor may be left on the
         // desktop; it belongs there only while a tablet is an extra screen.
         #[cfg(windows)]
-        if !platform::extend_wanted()
+        if !platform::extend_by_default()
             && let Err(e) = ib_capture::detach_virtual_monitor()
         {
             tracing::warn!("virtual display: {e}");
@@ -86,6 +90,10 @@ impl Service {
             .unwrap_or_else(storage::config_dir);
         let identity = storage::load_or_create_identity(&dir)?;
         let store = PairingStore::load(&dir.join("paired-devices.txt"))?;
+        // Each tablet starts on the display it showed last.
+        if let Err(e) = platform::remember_displays_in(&dir.join(DISPLAYS_FILE)) {
+            tracing::warn!("the displays tablets showed last are not known: {e}");
+        }
         let problems = Problems::new(options.runner);
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         if crate::wayland::is_wayland_session() && !options.fake_sink {
@@ -106,10 +114,16 @@ impl Service {
                 ));
             }
         }
-        let region = match options.display {
-            Some(number) => platform::select_display(number)?,
-            None => platform::primary_display(),
+        // Where the pen starts, until a tablet's session puts it elsewhere.
+        let start = match options.display {
+            Some(number) => Some(platform::select_display(number)?),
+            None => platform::main_display(),
         };
+        let region = match &start {
+            Some(display) if options.display.is_some() => display.bounds,
+            _ => platform::primary_display(),
+        };
+        let on = start.as_ref().filter(|d| !d.primary).map(|d| d.id);
         // The app shows the permissions it lacks in its window instead.
         if options.runner == Runner::Cli {
             platform::explain_permissions();
@@ -119,10 +133,11 @@ impl Service {
         let make_sink: SinkFactory = if fake {
             Box::new(|| Ok(Box::new(LoggingSink(FakePenSink::default())) as Box<dyn PenSink>))
         } else {
-            Box::new(move || platform::pen_sink(region))
+            Box::new(move || platform::pen_sink(region, on))
         };
-        let (pen_features, keyboard, touch) = probe_pen(fake, region, &problems);
-        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region, None, problems.clone())?;
+        let (pen_features, keyboard, touch) = probe_pen(fake, region, on, &problems);
+        let sink_on = start.map(|d| (d.id, d.bounds));
+        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region, sink_on, problems.clone())?;
 
         let name = platform::host_name();
         let config = HostConfig {
@@ -186,13 +201,13 @@ impl Service {
     }
 
     /// Stops the host: ends the tablet's session, removes the extra screen
-    /// (it would stay on the desktop after the process) and releases the
-    /// pen.
+    /// (it would stay on the desktop after the process), stops writing down
+    /// the tablets' displays and releases the pen.
     pub fn shutdown(mut self) {
         self.host.end_session();
         self.task.abort();
         self.recheck.abort();
-        platform::stop_extending();
+        platform::stop_displays();
         let _ = self.pen_tx.send(PenInput::Shutdown);
         if let Some(t) = self.pen_thread.take() {
             let _ = t.join();
@@ -206,6 +221,7 @@ impl Service {
 fn probe_pen(
     fake: bool,
     region: ib_geometry::Region,
+    display: Option<u64>,
     problems: &Problems,
 ) -> (ib_protocol::PenFeatures, bool, bool) {
     let probe = |s: &mut dyn PenSink| {
@@ -218,7 +234,7 @@ fn probe_pen(
     if fake {
         return probe(&mut FakePenSink::default());
     }
-    platform::pen_sink(region).map_or_else(
+    platform::pen_sink(region, display).map_or_else(
         |e| {
             tracing::warn!("{e}");
             problems.pen_failed(&e);

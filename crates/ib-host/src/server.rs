@@ -12,6 +12,7 @@ use ib_transport::{Connection, HostEndpoint, Identity, PairingOffer, PairingSecr
 use tokio::sync::Mutex;
 
 use crate::clock::now_us;
+use crate::displays::{Displays, Owner};
 use crate::pen_thread::{Input, PenInput, SessionId};
 use crate::touch::TouchMapping;
 use crate::video::VideoPipeline;
@@ -177,6 +178,12 @@ enum Event {
 /// Per-session resources, released when the session ends.
 #[derive(Debug)]
 struct SessionState {
+    /// The tablet, as the display model knows it.
+    owner: Owner,
+    /// Bounds of the display it shows.
+    display: Region,
+    /// The display it shows, if not the main one (for capture).
+    capture_on: Option<u64>,
     video: Option<VideoPipeline>,
     /// Where encoded frames go and the tablet's decoder limit, to start
     /// the pipeline again on another display. `None` without video.
@@ -309,8 +316,6 @@ pub struct Host {
     pen_session: std::sync::atomic::AtomicU64,
     /// The tablet in session: one at a time, as there is one pen.
     current: std::sync::Mutex<Option<Current>>,
-    /// Bounds of the display being shown; the tablet can change it.
-    display: std::sync::Mutex<Region>,
     /// What brings tablets on a cable here (tethering, usbmuxd, adb).
     links: std::sync::Mutex<Vec<Arc<dyn crate::links::CableLink>>>,
     /// Tablets reached by dialling over USB, handed to the accept loop,
@@ -353,7 +358,6 @@ impl Host {
             }
             other => other?,
         };
-        let display = std::sync::Mutex::new(config.region);
         let (dialed_tx, dialed_rx) = tokio::sync::mpsc::channel(1);
         Ok(Arc::new(Self {
             status: problems.status().clone(),
@@ -365,7 +369,6 @@ impl Host {
             store: Mutex::new(store),
             pairing: Mutex::new(None),
             current: std::sync::Mutex::new(None),
-            display,
             links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
@@ -774,7 +777,7 @@ impl Host {
     }
 
     /// Runs one session and releases what it held: the pen, the extra
-    /// display (after a grace period, unless another session starts), the
+    /// display (after a grace period, unless the tablet comes back), the
     /// connection and the status. `pen` is the session as the pen thread
     /// knows it.
     async fn run_session(
@@ -792,11 +795,9 @@ impl Host {
         }
         let protocol = if conn.is_tcp() { "TCP" } else { "QUIC" };
         tracing::info!(peer = %conn.remote_addr(), ?transport, protocol, "tablet connected");
-        if let Some(main) = crate::platform::session_started() {
-            tracing::info!("the display shown last is gone, showing the main one");
-            self.show(&main);
-        }
-        match self.serve(admitted, transport, &mut stop).await {
+        let owner = conn.peer_fingerprint();
+        let shown = Displays::get().session_started(owner);
+        match self.serve(admitted, transport, shown, &mut stop).await {
             Ok(Some(Stop::TakenOver(by))) => {
                 tracing::info!(tablet = %name, %by, "session taken over");
             }
@@ -804,7 +805,7 @@ impl Host {
             Err(e) => tracing::warn!("session ended: {e}"),
         }
         let _ = self.pen.send(PenInput::Session(pen, Input::Disconnected));
-        crate::platform::session_ended();
+        Displays::get().session_ended(owner);
         conn.close("session over");
         *self
             .link
@@ -879,12 +880,14 @@ impl Host {
         Ok(None)
     }
 
-    /// One session of an authenticated tablet, until it ends or `stop`
-    /// says so. Returns why the host stopped it, if it did.
+    /// One session of an authenticated tablet, starting on display
+    /// `shown`, until it ends or `stop` says so. Returns why the host
+    /// stopped it, if it did.
     async fn serve(
         &self,
         admitted: Admitted,
         transport: TransportKind,
+        shown: Option<ib_capture::Display>,
         stop: &mut tokio::sync::oneshot::Receiver<Stop>,
     ) -> anyhow::Result<Option<Stop>> {
         let Admitted {
@@ -894,6 +897,7 @@ impl Host {
             ..
         } = admitted;
         let conn = &conn;
+        let display = shown.as_ref().map_or(self.config.region, |d| d.bounds);
         let settings = HostSettings {
             host_name: self.config.host_name.clone(),
             caps: Capabilities {
@@ -902,63 +906,50 @@ impl Host {
                 } else {
                     vec![]
                 },
-                max_width: self.display().width,
-                max_height: self.display().height,
+                max_width: display.width,
+                max_height: display.height,
                 max_fps: 60,
                 pen: self.config.pen_features,
             },
-            region: self.display(),
+            region: display,
             transport,
         };
         host_hello(&mut ctl, &hello, &settings).await?;
         tracing::info!(device = %hello.device_name, "session started");
         self.publish_tablet(conn, &hello.device_name, transport);
-        self.restore_extra_display(
-            (hello.screen_width, hello.screen_height),
-            (hello.caps.max_width, hello.caps.max_height),
-        );
-        let region = self
-            .apply_viewport(&mut ctl, hello.screen_width, hello.screen_height)
-            .await?;
-
-        // Video: only if both sides support it (codec negotiated).
         let mut session = SessionState {
+            owner: conn.peer_fingerprint(),
+            display,
+            capture_on: None,
             video: None,
             video_out: None,
             aspect: f64::from(hello.screen_width.max(1)) / f64::from(hello.screen_height.max(1)),
             viewport: (hello.screen_width, hello.screen_height),
-            display_choice: false,
+            display_choice: hello.version.minor >= ib_protocol::DISPLAY_CHOICE_MINOR,
             client_max: (hello.caps.max_width, hello.caps.max_height),
         };
-        session.display_choice = hello.version.minor >= ib_protocol::DISPLAY_CHOICE_MINOR;
+        // The pen thread learns where this tablet starts before an extra
+        // screen is made again (under the same id, on Linux).
+        if let Some(shown) = &shown {
+            self.show(&mut session, shown);
+        }
+        self.restore_extra_display(&mut session);
+        let region = self
+            .apply_viewport(
+                &mut ctl,
+                session.display,
+                hello.screen_width,
+                hello.screen_height,
+            )
+            .await?;
+
+        // Video: only if both sides support it (codec negotiated).
         self.announce(&mut ctl, &session, hello.version.minor)
             .await?;
-        let mut video_task = None;
-        if settings.caps.negotiate_codec(&hello.caps).is_some() {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<VideoChunk>(VIDEO_QUEUE);
-            let client_max = (hello.caps.max_width, hello.caps.max_height);
-            match VideoPipeline::start(region, client_max, tx.clone(), &self.problems) {
-                Ok(p) => {
-                    session.video = Some(p);
-                    session.video_out = Some((tx, client_max));
-                    let conn = conn.clone();
-                    video_task = Some(tokio::spawn(async move {
-                        let mut stream = conn.open_video().await?;
-                        let mut link = LinkLog::new(&conn);
-                        while let Some(chunk) = rx.recv().await {
-                            let started = std::time::Instant::now();
-                            stream.send(&chunk).await?;
-                            link.sent(&conn, started.elapsed());
-                        }
-                        Ok::<_, ib_transport::TransportError>(())
-                    }));
-                }
-                Err(e) => {
-                    tracing::warn!("screen streaming unavailable: {e:#}");
-                    self.problems.capture_failed(&e);
-                }
-            }
-        }
+        let video_task = settings
+            .caps
+            .negotiate_codec(&hello.caps)
+            .and_then(|_| self.start_video(conn, &mut session, region));
 
         self.set_up_touch(&mut ctl, session.video.is_some(), hello.version.minor)
             .await?;
@@ -992,6 +983,46 @@ impl Host {
         result
     }
 
+    /// Starts the session's picture of `region` and the task sending it.
+    /// `None` if the screen can't be captured.
+    fn start_video(
+        &self,
+        conn: &Connection,
+        session: &mut SessionState,
+        region: Region,
+    ) -> Option<tokio::task::JoinHandle<Result<(), ib_transport::TransportError>>> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VideoChunk>(VIDEO_QUEUE);
+        let client_max = session.client_max;
+        match VideoPipeline::start(
+            session.capture_on,
+            region,
+            client_max,
+            tx.clone(),
+            &self.problems,
+        ) {
+            Ok(p) => {
+                session.video = Some(p);
+                session.video_out = Some((tx, client_max));
+                let conn = conn.clone();
+                Some(tokio::spawn(async move {
+                    let mut stream = conn.open_video().await?;
+                    let mut link = LinkLog::new(&conn);
+                    while let Some(chunk) = rx.recv().await {
+                        let started = std::time::Instant::now();
+                        stream.send(&chunk).await?;
+                        link.sent(&conn, started.elapsed());
+                    }
+                    Ok(())
+                }))
+            }
+            Err(e) => {
+                tracing::warn!("screen streaming unavailable: {e:#}");
+                self.problems.capture_failed(&e);
+                None
+            }
+        }
+    }
+
     /// Tells a tablet of protocol 0.6 or later that another tablet took
     /// the computer over, and waits for it to close the connection: closing
     /// it here could drop the message before the app has read it. Older
@@ -1016,17 +1047,11 @@ impl Host {
         }
     }
 
-    fn display(&self) -> Region {
-        *self
-            .display
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// The displays the tablet can choose from, then the offers to become
     /// an extra screen (without a size: those displays don't exist yet).
     fn display_choices(session: &SessionState) -> Vec<ib_protocol::DisplayInfo> {
-        let mut choices: Vec<ib_protocol::DisplayInfo> = crate::platform::displays()
+        let mut choices: Vec<ib_protocol::DisplayInfo> = Displays::get()
+            .for_tablet(session.owner)
             .into_iter()
             .map(|d| ib_protocol::DisplayInfo {
                 name: d.name,
@@ -1112,31 +1137,41 @@ impl Host {
         if !session.display_choice || displays.len() < 2 {
             return Ok(());
         }
-        let current = u8::try_from(crate::platform::current_display()).unwrap_or(0);
+        let current = u8::try_from(Displays::get().current(session.owner)).unwrap_or(0);
         ctl.send(&ControlMessage::Displays { displays, current })
             .await?;
         Ok(())
     }
 
     /// A session starts while the tablet should be an extra display
-    /// (`--extend`, or it was one in its last session): make it one again.
-    fn restore_extra_display(&self, screen: (u32, u32), client_max: (u32, u32)) {
-        if !crate::platform::extend_wanted() {
+    /// (`--extend`, or it was one in its last session): make it one again,
+    /// unless another tablet in session is the extra screen.
+    fn restore_extra_display(&self, session: &mut SessionState) {
+        let displays = Displays::get();
+        let owner = session.owner;
+        if !displays.extend_wanted(owner) {
+            return;
+        }
+        if displays.extra_taken(owner) {
+            tracing::info!("another tablet is the extra screen, this one shows a display");
             return;
         }
         // One left from the last session keeps its shape: the drawing
         // area (sent next) can be smaller than the screen.
-        let viewport = crate::platform::extra_screen().map_or(screen, |e| e.viewport);
-        let sharp = crate::platform::sharp_wanted();
-        match Self::extend(viewport, client_max, sharp) {
-            Ok(extra) => self.show(&extra),
+        let viewport = displays
+            .extra_screen(owner)
+            .map_or(session.viewport, |e| e.viewport);
+        let sharp = displays.sharp_wanted(owner);
+        match Self::extend(owner, viewport, session.client_max, sharp) {
+            Ok(extra) => self.show(session, &extra),
             Err(e) => tracing::warn!("the tablet is not an extra screen: {e:#}"),
         }
     }
 
-    /// What the extra display should be for a tablet with this drawing
-    /// area and decoder limit.
+    /// What the extra display should be for tablet `owner` with this
+    /// drawing area and decoder limit.
     fn extra_screen(
+        owner: Owner,
         viewport: (u32, u32),
         client_max: (u32, u32),
         sharp: bool,
@@ -1146,7 +1181,7 @@ impl Host {
         let picture = crate::video::picture_size(width, height, client_max);
         #[cfg(not(any(windows, target_os = "macos")))]
         let picture = (width.min(client_max.0), height.min(client_max.1));
-        let step = crate::platform::step_wanted(sharp);
+        let step = Displays::get().step_wanted(owner, sharp);
         if !sharp {
             return crate::platform::ExtraScreen {
                 viewport,
@@ -1175,15 +1210,21 @@ impl Host {
         }
     }
 
-    /// Makes the tablet an extra display (or changes the one it is) and
-    /// selects it.
+    /// Makes tablet `owner` an extra display (or changes the one it is)
+    /// and selects it.
     fn extend(
+        owner: Owner,
         viewport: (u32, u32),
         client_max: (u32, u32),
         sharp: bool,
     ) -> anyhow::Result<ib_capture::Display> {
-        crate::platform::extend(Self::extra_screen(viewport, client_max, sharp))
-            .and_then(crate::platform::switch_display)
+        let displays = Displays::get();
+        displays
+            .extend(
+                owner,
+                Self::extra_screen(owner, viewport, client_max, sharp),
+            )
+            .and_then(|index| displays.switch(owner, index))
     }
 
     /// What the tablet's menu offers besides the displays: the kinds of
@@ -1192,18 +1233,19 @@ impl Host {
     /// picture are different things), and while it is one, a step to
     /// larger text or more space (macOS).
     fn extra_offers(session: &SessionState) -> Vec<(String, Offer)> {
-        if !crate::platform::extend_supported() {
+        let displays = Displays::get();
+        if !displays.extend_supported() {
             return Vec::new();
         }
-        let fill = Self::extra_screen(session.viewport, session.client_max, false);
-        let current = crate::platform::extra_screen();
+        let fill = Self::extra_screen(session.owner, session.viewport, session.client_max, false);
+        let current = displays.extra_screen(session.owner);
         let mut offers = Vec::new();
         if let Some(extra) = current {
             for (name, step) in [
                 ("larger text", extra.step.checked_sub(1)),
                 (
                     "more space",
-                    Some(extra.step + 1).filter(|&s| s < crate::platform::size_steps()),
+                    Some(extra.step + 1).filter(|&s| s < displays.size_steps()),
                 ),
             ] {
                 let Some(step) = step else { continue };
@@ -1236,12 +1278,10 @@ impl Host {
         offers
     }
 
-    /// Makes `display` the one this host maps the tablet to.
-    fn show(&self, display: &ib_capture::Display) {
-        *self
-            .display
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = display.bounds;
+    /// Makes `display` the one this host maps the tablet to and captures.
+    fn show(&self, session: &mut SessionState, display: &ib_capture::Display) {
+        session.display = display.bounds;
+        session.capture_on = (!display.primary).then_some(display.id);
         self.to_pen(Input::SetDisplay(display.id, display.bounds));
     }
 
@@ -1253,9 +1293,11 @@ impl Host {
         session: &mut SessionState,
         index: usize,
     ) -> anyhow::Result<()> {
-        // Past the real displays come the offers to be an extra screen.
+        let displays = Displays::get();
+        let owner = session.owner;
+        // Past the displays come the offers to be an extra screen.
         let offer = index
-            .checked_sub(crate::platform::displays().len())
+            .checked_sub(displays.for_tablet(owner).len())
             .and_then(|n| Self::extra_offers(session).into_iter().nth(n))
             .map(|(_, offer)| offer);
         let switched = match offer {
@@ -1264,18 +1306,18 @@ impl Host {
                 session.video = None;
                 let sharp = match offer {
                     Offer::Kind(sharp) => {
-                        crate::platform::set_sharp_wanted(sharp);
-                        crate::platform::set_step_wanted(None);
+                        displays.set_sharp_wanted(owner, sharp);
+                        displays.set_step_wanted(owner, None);
                         sharp
                     }
                     Offer::Size(step) => {
-                        crate::platform::set_step_wanted(Some(step));
-                        crate::platform::sharp_wanted()
+                        displays.set_step_wanted(owner, Some(step));
+                        displays.sharp_wanted(owner)
                     }
                 };
-                Self::extend(session.viewport, session.client_max, sharp)
+                Self::extend(owner, session.viewport, session.client_max, sharp)
             }
-            None => crate::platform::switch_display(index),
+            None => displays.switch(owner, index),
         };
         let chosen = match switched {
             Ok(display) => display,
@@ -1285,13 +1327,14 @@ impl Host {
             }
         };
         tracing::info!(name = %chosen.name, bounds = ?chosen.bounds, "tablet chose a display");
-        crate::platform::set_extend_wanted(chosen.name == crate::platform::EXTRA_NAME);
-        if !crate::platform::extend_wanted() {
+        let extend = chosen.name == crate::platform::EXTRA_NAME;
+        displays.set_extend_wanted(owner, extend);
+        if !extend {
             // Capture stops first: it may be running on the extra display.
             session.video = None;
-            crate::platform::stop_extending();
+            displays.stop_extending(owner);
         }
-        self.show(&chosen);
+        self.show(session, &chosen);
         self.remap(ctl, session).await
     }
 
@@ -1308,9 +1351,17 @@ impl Host {
         // region, then start again there.
         session.video = None;
         let (width, height) = session.viewport;
-        let region = self.apply_viewport(ctl, width, height).await?;
+        let region = self
+            .apply_viewport(ctl, session.display, width, height)
+            .await?;
         if let Some((out, client_max)) = &session.video_out {
-            match VideoPipeline::start(region, *client_max, out.clone(), &self.problems) {
+            match VideoPipeline::start(
+                session.capture_on,
+                region,
+                *client_max,
+                out.clone(),
+                &self.problems,
+            ) {
                 Ok(p) => session.video = Some(p),
                 Err(e) => {
                     tracing::warn!("screen streaming unavailable: {e:#}");
@@ -1324,21 +1375,24 @@ impl Host {
     /// The drawing area of a tablet that is an extra display changed (it
     /// was rotated, or reported its real area after connecting): give the
     /// display that shape. Returns whether it changed.
-    fn reshape_extra_display(&self, width: u32, height: u32, client_max: (u32, u32)) -> bool {
-        let Some(made_for) = crate::platform::extra_screen() else {
+    fn reshape_extra_display(&self, session: &mut SessionState) -> bool {
+        let displays = Displays::get();
+        let owner = session.owner;
+        let (width, height) = session.viewport;
+        let Some(made_for) = displays.extra_screen(owner) else {
             return false;
         };
-        if !crate::platform::extend_wanted()
+        if !displays.extend_wanted(owner)
             || made_for.viewport == (width, height)
             || width == 0
             || height == 0
         {
             return false;
         }
-        match Self::extend((width, height), client_max, made_for.sharp) {
+        match Self::extend(owner, (width, height), session.client_max, made_for.sharp) {
             Ok(extra) => {
                 tracing::info!(bounds = ?extra.bounds, "the extra display follows the tablet's shape");
-                self.show(&extra);
+                self.show(session, &extra);
                 true
             }
             Err(e) => {
@@ -1348,15 +1402,16 @@ impl Host {
         }
     }
 
-    /// Picks the desktop region for the tablet's current viewport and tells
-    /// both the pen thread and the tablet.
+    /// Picks the region of `display` (its bounds) for the tablet's current
+    /// viewport and tells both the pen thread and the tablet.
     async fn apply_viewport(
         &self,
         ctl: &mut ib_transport::Control,
+        display: Region,
         width: u32,
         height: u32,
     ) -> anyhow::Result<Region> {
-        let region = ib_geometry::region_for_viewport(self.display(), width, height);
+        let region = ib_geometry::region_for_viewport(display, width, height);
         tracing::info!(width, height, ?region, "tablet viewport");
         self.set_region(ctl, None, region).await?;
         Ok(region)
@@ -1437,17 +1492,20 @@ impl Host {
                 ControlMessage::Viewport { width, height } => {
                     session.aspect = f64::from(width.max(1)) / f64::from(height.max(1));
                     session.viewport = (width, height);
-                    if self.reshape_extra_display(width, height, session.client_max) {
+                    if self.reshape_extra_display(session) {
                         self.remap(ctl, session).await?;
                     } else {
-                        let region = self.apply_viewport(ctl, width, height).await?;
+                        let region = self
+                            .apply_viewport(ctl, session.display, width, height)
+                            .await?;
                         if let Some(v) = &session.video {
                             v.set_region(region);
                         }
                     }
                 }
                 ControlMessage::RequestView(requested) => {
-                    let region = ib_geometry::clamp_view(self.display(), requested, session.aspect);
+                    let region =
+                        ib_geometry::clamp_view(session.display, requested, session.aspect);
                     tracing::info!(?requested, ?region, "tablet view");
                     self.set_region(ctl, Some(session), region).await?;
                 }
