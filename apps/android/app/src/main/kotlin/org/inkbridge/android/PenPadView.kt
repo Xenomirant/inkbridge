@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
 import androidx.input.motionprediction.MotionEventPredictor
@@ -281,12 +282,21 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         } else {
             -1
         }
+        // A rejected palm leaves with FLAG_CANCELED (Android 13+): that
+        // finger is cancelled, not lifted, so it never clicks.
+        if (leaving >= 0 && ev.getToolType(leaving) == MotionEvent.TOOL_TYPE_FINGER && cancelled(ev)) {
+            input.fingerCancelled(ev.getPointerId(leaving).toUInt(), t)
+        }
         val touching = (0 until ev.pointerCount)
             .filter { ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER && it != leaving }
             .map { RawFinger(ev.getPointerId(it).toUInt(), ev.getX(it), ev.getY(it)) }
         input.fingers(touching, t)
         return true
     }
+
+    /** The OS cancelled the pointer going up (Android 13 and later say so). */
+    private fun cancelled(ev: MotionEvent): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        (ev.flags and MotionEvent.FLAG_CANCELED) != 0
 
     private fun nowUs(): ULong = (android.os.SystemClock.uptimeMillis() * 1000).toULong()
 
