@@ -1,6 +1,7 @@
 # ADR-0013: One tablet at a time; the tablet whose user asks takes over
 
-- Status: Accepted
+- Status: Accepted. Extended by [ADR-0014](0014-several-tablets.md): several tablets at once, behind
+  a setting; with it off, or beyond its limit, this decision applies.
 - Date: 2026-12-08
 
 ## Context
