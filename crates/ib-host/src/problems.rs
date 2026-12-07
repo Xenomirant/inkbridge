@@ -1,0 +1,500 @@
+//! What keeps the host from working fully, with what the user can do about
+//! it: the window and the tray show it, the command line prints it
+//! ([`HostStatus::problems`]).
+//!
+//! A problem is raised where the host finds it (capture, the encoder, the
+//! pen backend, the desktop's portal) and cleared when it is solved: the
+//! ones of a session ([`ProblemKind::per_session`]) when it ends, a missing
+//! permission once the OS grants it ([`Problems::recheck`]).
+
+use crate::HostStatus;
+
+/// Who runs the host: the fixes name what the user allows in the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Runner {
+    /// `inkbridge-host` in a terminal: macOS asks on behalf of the
+    /// terminal app.
+    #[default]
+    Cli,
+    /// The Inkbridge app.
+    App,
+}
+
+impl Runner {
+    /// What the OS lists for the user to allow.
+    fn allowed_app(self) -> &'static str {
+        match self {
+            Self::App => "Inkbridge",
+            Self::Cli => "the app that runs inkbridge-host (your terminal app)",
+        }
+    }
+
+    /// How to start the host again.
+    fn restart(self) -> &'static str {
+        match self {
+            Self::App => "quit Inkbridge and open it again",
+            Self::Cli => "start inkbridge-host again",
+        }
+    }
+}
+
+/// The kinds of problem, at most one of each at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProblemKind {
+    /// macOS hasn't allowed screen recording.
+    ScreenRecording,
+    /// macOS hasn't allowed posting input (Accessibility).
+    Accessibility,
+    /// The pen can't reach the computer.
+    PenInjection,
+    /// The screen can't be captured.
+    ScreenCapture,
+    /// The desktop's screen-sharing portal (Wayland) didn't start.
+    WaylandPortal,
+    /// The hardware encoder failed: the CPU encodes, with more delay.
+    SoftwareEncoder,
+}
+
+impl ProblemKind {
+    /// Every kind, for looking one up by [`id`](Self::id).
+    pub const ALL: [Self; 6] = [
+        Self::ScreenRecording,
+        Self::Accessibility,
+        Self::PenInjection,
+        Self::ScreenCapture,
+        Self::WaylandPortal,
+        Self::SoftwareEncoder,
+    ];
+
+    /// A stable name, for a user interface to refer to the kind.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ScreenRecording => "screen-recording",
+            Self::Accessibility => "accessibility",
+            Self::PenInjection => "pen-injection",
+            Self::ScreenCapture => "screen-capture",
+            Self::WaylandPortal => "wayland-portal",
+            Self::SoftwareEncoder => "software-encoder",
+        }
+    }
+
+    /// The kind named `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+
+    /// Whether it belongs to a session: cleared when the session ends
+    /// (the next one tries again).
+    pub fn per_session(self) -> bool {
+        matches!(self, Self::ScreenCapture | Self::SoftwareEncoder)
+    }
+
+    /// The pane of macOS System Settings where the user fixes it.
+    pub fn settings_url(self) -> Option<&'static str> {
+        match self {
+            Self::ScreenRecording => Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            ),
+            Self::Accessibility => Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            ),
+            _ => None,
+        }
+    }
+
+    /// Whether the fix takes effect only once the host starts again.
+    pub fn needs_restart(self) -> bool {
+        matches!(
+            self,
+            Self::ScreenRecording | Self::PenInjection | Self::WaylandPortal
+        )
+    }
+}
+
+/// Something that keeps the host from working fully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProblem {
+    pub kind: ProblemKind,
+    /// What doesn't work, as a sentence.
+    pub summary: String,
+    /// What the user can do about it.
+    pub fix: String,
+}
+
+impl HostProblem {
+    /// macOS hasn't allowed `runner` to record the screen.
+    pub fn screen_recording(runner: Runner) -> Self {
+        Self {
+            kind: ProblemKind::ScreenRecording,
+            summary: "The tablet can't show this screen: macOS hasn't allowed screen recording."
+                .into(),
+            fix: format!(
+                "Allow {} in System Settings > Privacy & Security > Screen & System Audio \
+                 Recording, then {}. Inkbridge only shows the screen on your tablet: no audio, \
+                 nothing is stored.",
+                runner.allowed_app(),
+                runner.restart()
+            ),
+        }
+    }
+
+    /// macOS hasn't allowed `runner` to post input.
+    pub fn accessibility(runner: Runner) -> Self {
+        Self {
+            kind: ProblemKind::Accessibility,
+            summary: "The pen can't move the pointer: macOS hasn't allowed Inkbridge to control \
+                      the computer."
+                .into(),
+            fix: format!(
+                "Allow {} in System Settings > Privacy & Security > Accessibility. If the pen \
+                 still does nothing afterwards, {}.",
+                runner.allowed_app(),
+                runner.restart()
+            ),
+        }
+    }
+
+    /// The screen can't be captured, for the reason `detail`.
+    pub fn screen_capture(detail: &str) -> Self {
+        Self {
+            kind: ProblemKind::ScreenCapture,
+            summary: format!("The tablet can't show this screen ({detail})."),
+            fix: "The pen works without the picture. Connect the tablet again to retry; \
+                  Inkbridge's log has the details."
+                .into(),
+        }
+    }
+
+    /// The pen backend can't be used, for the reason `detail` (the
+    /// backend's message, which says what to set up where it knows).
+    pub fn pen_injection(runner: Runner, detail: &str) -> Self {
+        Self {
+            kind: ProblemKind::PenInjection,
+            summary: format!("The pen can't reach this computer ({detail})."),
+            fix: format!("Once that is fixed, {}.", runner.restart()),
+        }
+    }
+
+    /// The desktop's screen-sharing portal didn't start (Wayland).
+    pub fn wayland_portal(runner: Runner, detail: &str) -> Self {
+        Self {
+            kind: ProblemKind::WaylandPortal,
+            summary: format!("The desktop didn't share the screen with Inkbridge ({detail})."),
+            fix: format!(
+                "Allow screen sharing when the desktop asks: {}. The desktop needs \
+                 xdg-desktop-portal with screen sharing (see docs/linux.md).",
+                runner.restart()
+            ),
+        }
+    }
+
+    /// The hardware encoder failed, for the reason `detail`.
+    pub fn software_encoder(detail: &str) -> Self {
+        Self {
+            kind: ProblemKind::SoftwareEncoder,
+            summary: format!(
+                "The picture is encoded on the CPU, with more delay: the graphics hardware's \
+                 encoder didn't work ({detail})."
+            ),
+            fix: "Update the graphics driver. Inkbridge tries the hardware encoder again at the \
+                  next connection."
+                .into(),
+        }
+    }
+}
+
+/// Raises and clears the problems in the host's status. Clones share it.
+#[derive(Debug, Clone)]
+pub struct Problems {
+    status: tokio::sync::watch::Sender<HostStatus>,
+    runner: Runner,
+}
+
+impl Default for Problems {
+    fn default() -> Self {
+        Self::new(Runner::default())
+    }
+}
+
+impl Problems {
+    /// A fresh status (no tablet, no problems) for a host run by `runner`.
+    pub fn new(runner: Runner) -> Self {
+        Self {
+            status: tokio::sync::watch::Sender::new(HostStatus::default()),
+            runner,
+        }
+    }
+
+    /// The status the problems are part of.
+    pub fn status(&self) -> &tokio::sync::watch::Sender<HostStatus> {
+        &self.status
+    }
+
+    pub fn runner(&self) -> Runner {
+        self.runner
+    }
+
+    /// Adds `problem`, replacing one of its kind. Returns whether it is
+    /// news (the status changed).
+    pub fn raise(&self, problem: HostProblem) -> bool {
+        self.status.send_if_modified(|s| {
+            match s.problems.iter_mut().find(|p| p.kind == problem.kind) {
+                Some(same) if *same == problem => return false,
+                Some(same) => *same = problem,
+                None => {
+                    s.problems.push(problem);
+                    s.problems.sort_by_key(|p| p.kind);
+                }
+            }
+            true
+        })
+    }
+
+    /// The problem of `kind` is solved.
+    pub fn clear(&self, kind: ProblemKind) {
+        self.status.send_if_modified(|s| {
+            let before = s.problems.len();
+            s.problems.retain(|p| p.kind != kind);
+            s.problems.len() != before
+        });
+    }
+
+    /// Whether a problem of `kind` is raised.
+    pub fn has(&self, kind: ProblemKind) -> bool {
+        self.status.borrow().problems.iter().any(|p| p.kind == kind)
+    }
+
+    /// A session ended: its problems go with it.
+    pub fn session_ended(&self) {
+        self.status.send_if_modified(|s| {
+            let before = s.problems.len();
+            s.problems.retain(|p| !p.kind.per_session());
+            s.problems.len() != before
+        });
+    }
+
+    /// Clears the problems `granted` says are solved now (`Some(true)`;
+    /// `None`: it can't tell). For missing permissions, which the user
+    /// grants outside Inkbridge.
+    pub fn recheck(&self, granted: impl Fn(ProblemKind) -> Option<bool>) {
+        let raised: Vec<ProblemKind> = self
+            .status
+            .borrow()
+            .problems
+            .iter()
+            .map(|p| p.kind)
+            .collect();
+        for kind in raised {
+            if granted(kind) == Some(true) {
+                self.clear(kind);
+            }
+        }
+    }
+
+    /// Screen capture failed with `e`: a missing permission (macOS) or
+    /// another reason.
+    pub fn capture_failed(&self, e: &anyhow::Error) {
+        self.raise(self.capture_problem(e));
+    }
+
+    fn capture_problem(&self, e: &anyhow::Error) -> HostProblem {
+        let capture = e
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ib_capture::CaptureError>());
+        match capture {
+            Some(ib_capture::CaptureError::PermissionDenied(_)) if cfg!(target_os = "macos") => {
+                HostProblem::screen_recording(self.runner)
+            }
+            Some(c) => HostProblem::screen_capture(&c.to_string()),
+            None => HostProblem::screen_capture(&format!("{e:#}")),
+        }
+    }
+
+    /// The pen backend failed with `e`. Returns whether that is a problem
+    /// of the host's: an event the OS rejected isn't (the session goes on).
+    pub fn pen_failed(&self, e: &ib_inject::InjectError) -> bool {
+        match e {
+            ib_inject::InjectError::PermissionDenied(_) => {
+                self.raise(HostProblem::accessibility(self.runner));
+            }
+            ib_inject::InjectError::Unavailable(why) => {
+                self.raise(HostProblem::pen_injection(self.runner, why));
+            }
+            ib_inject::InjectError::Rejected(_) => return false,
+        }
+        true
+    }
+}
+
+/// Whether the OS grants what a problem of `kind` lacks, where it can tell
+/// without asking the user (macOS permissions).
+pub fn granted(kind: ProblemKind) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        match kind {
+            ProblemKind::ScreenRecording => Some(ib_capture::screen_access_granted()),
+            ProblemKind::Accessibility => Some(ib_inject::pen_access_granted()),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(problems: &Problems) -> Vec<ProblemKind> {
+        problems
+            .status()
+            .borrow()
+            .problems
+            .iter()
+            .map(|p| p.kind)
+            .collect()
+    }
+
+    #[test]
+    fn one_problem_of_each_kind_sorted_and_raised_again_only_when_it_changed() {
+        let problems = Problems::default();
+        let mut status = problems.status().subscribe();
+        assert!(problems.raise(HostProblem::software_encoder("no driver")));
+        assert!(problems.raise(HostProblem::screen_capture("no display")));
+        assert_eq!(
+            kinds(&problems),
+            [ProblemKind::ScreenCapture, ProblemKind::SoftwareEncoder]
+        );
+        status.borrow_and_update();
+        assert!(!problems.raise(HostProblem::screen_capture("no display")));
+        assert!(
+            !status.has_changed().unwrap(),
+            "the same problem is no news"
+        );
+        assert!(problems.raise(HostProblem::screen_capture("display gone")));
+        assert_eq!(problems.status().borrow().problems.len(), 2);
+        assert!(
+            problems.status().borrow().problems[0]
+                .summary
+                .contains("display gone")
+        );
+        problems.clear(ProblemKind::ScreenCapture);
+        assert_eq!(kinds(&problems), [ProblemKind::SoftwareEncoder]);
+    }
+
+    #[test]
+    fn a_session_takes_its_problems_along_when_it_ends() {
+        let problems = Problems::default();
+        problems.raise(HostProblem::screen_capture("no display"));
+        problems.raise(HostProblem::software_encoder("no driver"));
+        problems.raise(HostProblem::accessibility(Runner::App));
+        problems.raise(HostProblem::wayland_portal(Runner::App, "declined"));
+        problems.session_ended();
+        assert_eq!(
+            kinds(&problems),
+            [ProblemKind::Accessibility, ProblemKind::WaylandPortal]
+        );
+    }
+
+    #[test]
+    fn a_permission_granted_meanwhile_clears_its_problem() {
+        let problems = Problems::default();
+        problems.raise(HostProblem::accessibility(Runner::Cli));
+        problems.raise(HostProblem::screen_recording(Runner::Cli));
+        problems.raise(HostProblem::pen_injection(Runner::Cli, "no uinput"));
+        problems.recheck(|kind| match kind {
+            ProblemKind::Accessibility => Some(true),
+            ProblemKind::ScreenRecording => Some(false),
+            _ => None,
+        });
+        assert_eq!(
+            kinds(&problems),
+            [ProblemKind::ScreenRecording, ProblemKind::PenInjection]
+        );
+    }
+
+    /// The app asks to allow Inkbridge; only the command line mentions the
+    /// terminal app, which macOS asks about then.
+    #[test]
+    fn the_fix_names_who_runs_the_host() {
+        for problem in [
+            HostProblem::screen_recording(Runner::App),
+            HostProblem::accessibility(Runner::App),
+        ] {
+            assert!(
+                problem.fix.starts_with("Allow Inkbridge in "),
+                "{}",
+                problem.fix
+            );
+            assert!(!problem.fix.contains("terminal"), "{}", problem.fix);
+        }
+        assert!(
+            HostProblem::screen_recording(Runner::App)
+                .fix
+                .contains("quit Inkbridge and open it again")
+        );
+        let cli = HostProblem::screen_recording(Runner::Cli);
+        assert!(cli.fix.contains("your terminal app"), "{}", cli.fix);
+        assert!(
+            cli.fix.contains("start inkbridge-host again"),
+            "{}",
+            cli.fix
+        );
+    }
+
+    #[test]
+    fn errors_become_the_right_problems() {
+        let problems = Problems::new(Runner::App);
+        let denied = anyhow::Error::new(ib_capture::CaptureError::PermissionDenied("no".into()))
+            .context("screen streaming");
+        problems.capture_failed(&denied);
+        let expected = if cfg!(target_os = "macos") {
+            ProblemKind::ScreenRecording
+        } else {
+            ProblemKind::ScreenCapture
+        };
+        assert_eq!(kinds(&problems), [expected]);
+
+        let problems = Problems::new(Runner::App);
+        problems.capture_failed(&anyhow::anyhow!("encoder broke"));
+        let summary = problems.status().borrow().problems[0].summary.clone();
+        assert!(summary.contains("encoder broke"), "{summary}");
+
+        let problems = Problems::new(Runner::App);
+        assert!(!problems.pen_failed(&ib_inject::InjectError::Rejected("one event".into())));
+        assert!(problems.pen_failed(&ib_inject::InjectError::PermissionDenied("no".into())));
+        assert!(problems.pen_failed(&ib_inject::InjectError::Unavailable("no device".into())));
+        assert!(
+            problems.pen_failed(&ib_inject::InjectError::Unavailable("no device".into())),
+            "still a problem when it is no news"
+        );
+        assert_eq!(
+            kinds(&problems),
+            [ProblemKind::Accessibility, ProblemKind::PenInjection]
+        );
+    }
+
+    #[test]
+    fn kinds_have_stable_ids_and_the_permissions_a_settings_pane() {
+        for kind in ProblemKind::ALL {
+            assert_eq!(ProblemKind::from_id(kind.id()), Some(kind));
+        }
+        assert_eq!(ProblemKind::from_id("nonsense"), None);
+        assert!(
+            ProblemKind::ScreenRecording
+                .settings_url()
+                .is_some_and(|u| u.ends_with("Privacy_ScreenCapture"))
+        );
+        assert!(
+            ProblemKind::Accessibility
+                .settings_url()
+                .is_some_and(|u| u.ends_with("Privacy_Accessibility"))
+        );
+        assert_eq!(ProblemKind::ScreenCapture.settings_url(), None);
+        assert!(ProblemKind::ScreenRecording.needs_restart());
+        assert!(!ProblemKind::Accessibility.needs_restart());
+    }
+}

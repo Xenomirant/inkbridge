@@ -9,8 +9,8 @@
 //!   with `--sharp` it is shaped so the tablet shows it pixel for pixel;
 //! - `--fake-sink`: log pen events instead of injecting them (testing).
 
-use ib_host::platform;
 use ib_host::service::{Service, ServiceOptions};
+use ib_host::{HostStatus, platform};
 use ib_session::PairingStore;
 use ib_transport::PairingOffer;
 use tracing_subscriber::EnvFilter;
@@ -271,6 +271,22 @@ fn show_offer(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
     }
 }
 
+/// Prints the problems in `now` that weren't in `before`, with their fix.
+fn print_problems(before: &HostStatus, now: &HostStatus) {
+    for line in new_problems(before, now) {
+        println!("{line}");
+    }
+}
+
+/// What [`print_problems`] prints: a problem and its fix, for each new one.
+fn new_problems(before: &HostStatus, now: &HostStatus) -> Vec<String> {
+    now.problems
+        .iter()
+        .filter(|p| !before.problems.contains(p))
+        .map(|p| format!("Problem: {}\n  Fix: {}", p.summary, p.fix))
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -285,6 +301,7 @@ async fn main() -> anyhow::Result<()> {
         adb: args.adb,
         fake_sink: args.fake_sink,
         config_dir: None,
+        runner: ib_host::Runner::Cli,
     })?;
     if args.force_pairing || service.host().paired_count().await == 0 {
         show_offer(
@@ -295,20 +312,22 @@ async fn main() -> anyhow::Result<()> {
     } else {
         println!("Tablets already paired; run with --pair to pair another one.");
     }
-    // Tell the user when a tablet pairs or comes and goes.
+    // Tell the user when a tablet pairs, and what keeps the host from
+    // working fully.
     let mut status = service.status();
-    let mut last = status.borrow().clone();
+    let mut last = HostStatus::default();
     loop {
+        let now = status.borrow_and_update().clone();
+        if last.pairing_open && !now.pairing_open && now.tablet.is_some() {
+            println!("Paired. Pairing is now closed.");
+        }
+        print_problems(&last, &now);
+        last = now;
         tokio::select! {
             changed = status.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                let now = status.borrow().clone();
-                if last.pairing_open && !now.pairing_open && now.tablet.is_some() {
-                    println!("Paired. Pairing is now closed.");
-                }
-                last = now;
             }
             _ = tokio::signal::ctrl_c() => {
                 println!("Shutting down.");
@@ -318,4 +337,26 @@ async fn main() -> anyhow::Result<()> {
     }
     service.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ib_host::{HostProblem, Runner};
+
+    /// Each problem is printed once, when it appears, with its fix.
+    #[test]
+    fn new_problems_are_printed_once_with_their_fix() {
+        let none = HostStatus::default();
+        let one = HostStatus {
+            problems: vec![HostProblem::accessibility(Runner::Cli)],
+            ..HostStatus::default()
+        };
+        let lines = new_problems(&none, &one);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Problem: The pen can't move the pointer"));
+        assert!(lines[0].contains("\n  Fix: Allow the app that runs inkbridge-host"));
+        assert_eq!(new_problems(&one, &one), Vec::<String>::new());
+        assert_eq!(new_problems(&one, &none), Vec::<String>::new());
+    }
 }

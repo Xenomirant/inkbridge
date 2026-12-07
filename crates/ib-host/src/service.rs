@@ -14,6 +14,7 @@ use ib_session::PairingStore;
 use ib_transport::PairingOffer;
 
 use crate::pen_thread::{self, PenInput, SinkFactory};
+use crate::problems::{Problems, Runner};
 use crate::{Host, HostConfig, HostStatus, platform, storage};
 
 /// How to start the host. The defaults are the plain `inkbridge-host`.
@@ -29,6 +30,8 @@ pub struct ServiceOptions {
     /// Where the identity, pairings and settings live; `None` is the
     /// user's ([`storage::config_dir`]). Tests pass a folder of their own.
     pub config_dir: Option<PathBuf>,
+    /// Who runs the host, for the fixes of [`HostStatus::problems`].
+    pub runner: Runner,
 }
 
 impl Default for ServiceOptions {
@@ -39,6 +42,7 @@ impl Default for ServiceOptions {
             adb: false,
             fake_sink: false,
             config_dir: None,
+            runner: Runner::default(),
         }
     }
 }
@@ -49,6 +53,8 @@ pub struct Service {
     pen_tx: std::sync::mpsc::Sender<PenInput>,
     pen_thread: Option<std::thread::JoinHandle<()>>,
     task: tokio::task::JoinHandle<()>,
+    /// Clears a missing permission's problem once the OS grants it.
+    recheck: tokio::task::JoinHandle<()>,
     config_dir: PathBuf,
     name: String,
 }
@@ -80,6 +86,7 @@ impl Service {
             .unwrap_or_else(storage::config_dir);
         let identity = storage::load_or_create_identity(&dir)?;
         let store = PairingStore::load(&dir.join("paired-devices.txt"))?;
+        let problems = Problems::new(options.runner);
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         if crate::wayland::is_wayland_session() && !options.fake_sink {
             // Pointer control is only needed when the pressure pen (uinput)
@@ -93,13 +100,20 @@ impl Service {
             let uinput = ib_inject::UinputPenSink::new(probe).is_ok();
             if let Err(e) = crate::wayland::connect(&dir, !uinput) {
                 tracing::warn!("Wayland screen sharing unavailable: {e:#}");
+                problems.raise(crate::HostProblem::wayland_portal(
+                    options.runner,
+                    &format!("{e:#}"),
+                ));
             }
         }
         let region = match options.display {
             Some(number) => platform::select_display(number)?,
             None => platform::primary_display(),
         };
-        platform::explain_permissions();
+        // The app shows the permissions it lacks in its window instead.
+        if options.runner == Runner::Cli {
+            platform::explain_permissions();
+        }
 
         let fake = options.fake_sink;
         let make_sink: SinkFactory = if fake {
@@ -107,26 +121,8 @@ impl Service {
         } else {
             Box::new(move || platform::pen_sink(region))
         };
-        // Advertise what the backend actually delivers (probe it once).
-        let probe = |s: &mut dyn PenSink| {
-            (
-                s.features(),
-                s.keys().is_some(),
-                s.pointer().is_some_and(PointerSink::native_touch),
-            )
-        };
-        let (pen_features, keyboard, touch) = if fake {
-            probe(&mut FakePenSink::default())
-        } else {
-            platform::pen_sink(region).map_or_else(
-                |e| {
-                    tracing::warn!("{e}");
-                    (ib_protocol::PenFeatures::default(), false, false)
-                },
-                |mut s| probe(&mut *s),
-            )
-        };
-        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region)?;
+        let (pen_features, keyboard, touch) = probe_pen(fake, region, &problems);
+        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region, problems.clone())?;
 
         let name = platform::host_name();
         let config = HostConfig {
@@ -138,7 +134,7 @@ impl Service {
             touch,
             video: platform::video_supported(),
         };
-        let host = Host::new(identity, config, store, pen_tx.clone())?;
+        let host = Host::with_problems(identity, config, store, pen_tx.clone(), problems.clone())?;
         tracing::info!(addr = %host.local_addr()?, ?region, config = %dir.display(), "host listening");
         // Cable links: tethering and iPads (usbmuxd) need no setup.
         for link in crate::links::defaults() {
@@ -152,11 +148,13 @@ impl Service {
         let task = tokio::spawn(host.clone().run(|name| {
             tracing::info!(device = name, "paired; pairing is closed");
         }));
+        let recheck = tokio::spawn(recheck_permissions(problems));
         Ok(Self {
             host,
             pen_tx,
             pen_thread: Some(pen_thread),
             task,
+            recheck,
             config_dir: dir,
             name,
         })
@@ -193,6 +191,7 @@ impl Service {
     pub fn shutdown(mut self) {
         self.host.end_session();
         self.task.abort();
+        self.recheck.abort();
         platform::stop_extending();
         let _ = self.pen_tx.send(PenInput::Shutdown);
         if let Some(t) = self.pen_thread.take() {
@@ -200,6 +199,46 @@ impl Service {
         }
     }
 }
+
+/// What the pen backend delivers (probed once, to advertise it): its
+/// features, whether it types and whether it injects real touch. A backend
+/// that can't be used is raised in `problems`.
+fn probe_pen(
+    fake: bool,
+    region: ib_geometry::Region,
+    problems: &Problems,
+) -> (ib_protocol::PenFeatures, bool, bool) {
+    let probe = |s: &mut dyn PenSink| {
+        (
+            s.features(),
+            s.keys().is_some(),
+            s.pointer().is_some_and(PointerSink::native_touch),
+        )
+    };
+    if fake {
+        return probe(&mut FakePenSink::default());
+    }
+    platform::pen_sink(region).map_or_else(
+        |e| {
+            tracing::warn!("{e}");
+            problems.pen_failed(&e);
+            (ib_protocol::PenFeatures::default(), false, false)
+        },
+        |mut s| probe(&mut *s),
+    )
+}
+
+/// Clears a missing permission's problem once the user has granted it.
+async fn recheck_permissions(problems: Problems) {
+    loop {
+        tokio::time::sleep(PERMISSION_RECHECK).await;
+        problems.recheck(crate::problems::granted);
+    }
+}
+
+/// How often a missing permission is looked at again: the user grants it
+/// in the OS's settings while Inkbridge runs.
+const PERMISSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The Advanced adb link, if adb was found. Without adb the host runs
 /// without it: everything else still works, so it is no reason to stop.
@@ -284,6 +323,7 @@ mod tests {
         assert_eq!(service.config_dir(), dir);
         let mut status = service.status();
         assert_eq!(status.borrow().tablet, None);
+        assert_eq!(status.borrow().problems, [], "the fake pen works");
         let offer = service.open_pairing().await.unwrap();
         assert!(offer.to_uri().starts_with("inkbridge:pair?"));
         status.changed().await.unwrap();

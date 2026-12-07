@@ -231,6 +231,9 @@ pub struct HostStatus {
     pub tablet: Option<TabletStatus>,
     /// Whether a pairing code is open (shown and not yet used or expired).
     pub pairing_open: bool,
+    /// What keeps the host from working fully, with fixes; one of each
+    /// kind, in the order of [`crate::ProblemKind`].
+    pub problems: Vec<crate::HostProblem>,
 }
 
 /// The connected tablet.
@@ -248,6 +251,8 @@ pub struct TabletStatus {
 pub struct Host {
     /// Published status; see [`Host::status`].
     status: tokio::sync::watch::Sender<HostStatus>,
+    /// The problems in that status.
+    problems: crate::Problems,
     /// The connection of the session in progress (for its round trip).
     link: std::sync::Mutex<Option<Connection>>,
     endpoint: HostEndpoint,
@@ -277,6 +282,18 @@ impl Host {
         store: PairingStore,
         pen: Sender<PenInput>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::with_problems(identity, config, store, pen, crate::Problems::default())
+    }
+
+    /// Like [`new`](Self::new), publishing its status through `problems`
+    /// (shared with the pen thread and the rest of the service).
+    pub fn with_problems(
+        identity: Identity,
+        config: HostConfig,
+        store: PairingStore,
+        pen: Sender<PenInput>,
+        problems: crate::Problems,
+    ) -> anyhow::Result<Arc<Self>> {
         let endpoint = match HostEndpoint::bind(&identity, config.bind) {
             // The preferred port can be reserved by other software (e.g. WSL's
             // mirrored networking reserves a block of Windows ports). Any port
@@ -295,7 +312,8 @@ impl Host {
         let display = std::sync::Mutex::new(config.region);
         let (dialed_tx, dialed_rx) = tokio::sync::mpsc::channel(1);
         Ok(Arc::new(Self {
-            status: tokio::sync::watch::Sender::new(HostStatus::default()),
+            status: problems.status().clone(),
+            problems,
             link: std::sync::Mutex::new(None),
             endpoint,
             identity,
@@ -359,9 +377,14 @@ impl Host {
         });
     }
 
-    /// Follows the host's status (tablet connected, pairing open).
+    /// Follows the host's status (tablet connected, pairing open, problems).
     pub fn status(&self) -> tokio::sync::watch::Receiver<HostStatus> {
         self.status.subscribe()
+    }
+
+    /// Raises and clears the problems in the status.
+    pub fn problems(&self) -> &crate::Problems {
+        &self.problems
     }
 
     /// Round trip to the connected tablet.
@@ -711,6 +734,8 @@ impl Host {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.status.send_modify(|s| s.tablet = None);
+        // The next session tries capture and the encoder again.
+        self.problems.session_ended();
         tracing::info!("tablet disconnected");
     }
 
@@ -837,7 +862,7 @@ impl Host {
         if settings.caps.negotiate_codec(&hello.caps).is_some() {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<VideoChunk>(VIDEO_QUEUE);
             let client_max = (hello.caps.max_width, hello.caps.max_height);
-            match VideoPipeline::start(region, client_max, tx.clone()) {
+            match VideoPipeline::start(region, client_max, tx.clone(), &self.problems) {
                 Ok(p) => {
                     session.video = Some(p);
                     session.video_out = Some((tx, client_max));
@@ -853,7 +878,10 @@ impl Host {
                         Ok::<_, ib_transport::TransportError>(())
                     }));
                 }
-                Err(e) => tracing::warn!("screen streaming unavailable: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("screen streaming unavailable: {e:#}");
+                    self.problems.capture_failed(&e);
+                }
             }
         }
 
@@ -1203,9 +1231,12 @@ impl Host {
         let (width, height) = session.viewport;
         let region = self.apply_viewport(ctl, width, height).await?;
         if let Some((out, client_max)) = &session.video_out {
-            match VideoPipeline::start(region, *client_max, out.clone()) {
+            match VideoPipeline::start(region, *client_max, out.clone(), &self.problems) {
                 Ok(p) => session.video = Some(p),
-                Err(e) => tracing::warn!("screen streaming unavailable: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("screen streaming unavailable: {e:#}");
+                    self.problems.capture_failed(&e);
+                }
             }
         }
         Ok(())
