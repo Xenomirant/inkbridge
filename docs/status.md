@@ -302,7 +302,18 @@ Several tablets (ADR-0014), step 1 done: the host decides who gets a session in 
 `admit` (`ib-host/src/server/admission.rs`), with a limit of one session, so nothing changes yet.
 With a higher limit, a tablet whose user asks takes the place of the session whose pen was used
 longest ago (the oldest session on a tie), and connections an app makes on its own are refused as
-today. Pen use isn't tracked yet: that comes with the pen arbiter (step 2).
+today. Pen use isn't tracked yet: with one session there is nothing to choose.
+
+Step 2 done: a pen arbiter in the one pen thread (`ib-host/src/pen_thread.rs`, rules in
+`docs/architecture.md` §5.5). Every input carries its session, each session keeps its own pen
+stream, region, display, touch mapping and scrolling, and only the session holding the pen reaches
+the sink. The host still runs one session, which takes the free pen with its first input, so nothing
+changes yet. Tested with two simulated tablets (clocks hours apart, contact taking the pen from a
+hovering tablet, strokes never taken over, one tablet leaving during the other's stroke, fingers
+waiting for the stroke). The pen thread's own time per pen batch stays at about 45 ns in release on
+the MacBook (`time_per_pen_batch`, an ignored timing test). To do with several sessions (step 4): tell
+admission when each session last used the pen, and send each session's display at its start, so the
+pen can move there at hand-over.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with

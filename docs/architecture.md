@@ -118,6 +118,22 @@ inkbridge/
 | macOS | `CGEvent` mouse events with tablet sub-type (pressure, tilt) + proximity events | plain mouse | No; needs **Accessibility** permission (one-time OS prompt). True virtual HID would need DriverKit entitlement — out of scope. |
 | Linux | `uinput` virtual tablet (`BTN_TOOL_PEN`, `ABS_PRESSURE`, tilt) — works on X11 and Wayland | libei / RemoteDesktop portal (no root; pointer-only until tablet support lands) · X11 XTest | uinput needs write access to `/dev/uinput` (one-time udev rule — offered, never required). |
 
+The host has one sink, on one high-priority pen thread (`ib-host/src/pen_thread.rs`). Inputs reach it
+tagged with their session, and each session has its own pen stream reassembler, region, display,
+finger gestures and scrolling, since every tablet has its own clock and sequence numbers. The
+computer has one pen, so one session holds it and only its input reaches the sink
+([ADR-0014](adr/0014-several-tablets.md), decisions 4 and 5):
+- A hovering pen takes only a free pen.
+- A pen touching its screen takes the pen from a holder that is only hovering or out of range, never
+  in the middle of a stroke.
+- Fingers (touch and scrolling) from another tablet are dropped while the holder's stroke runs.
+  Otherwise they take the pen, so that the sink is on that tablet's display.
+- Keys and text always go through.
+
+Hand-over takes the old holder's pen out of proximity, puts the sink on the new holder's display if it
+differs, and then injects the new sample. A session that leaves releases the sink only if it held the
+pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
+
 ### 5.6 Geometry (`ib-geometry`)
 Normalised tablet coordinates → streamed region → desktop global coordinates, handling multi-monitor layouts, DPI scaling, rotation and letterboxing. Pure functions, exhaustively unit/property tested.
 
