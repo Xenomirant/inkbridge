@@ -141,24 +141,24 @@ final class PadViewController: UIViewController {
         handle(touches, event, ended: true)
     }
 
+    /// Only the touches given are cancelled (a rejected palm, say): those
+    /// fingers are cancelled in the core, without a click; the others go on.
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if touches.contains(where: { $0.type == .direct }) {
-            for touch in touches where touch.type == .direct { fingers[ObjectIdentifier(touch)] = nil }
-            input.fingersCancelled(tUs: Self.now())
-        }
-        handle(touches.filter { $0.type == .pencil }, event, ended: true)
+        handle(touches, event, ended: true, cancelled: true)
     }
 
-    private func handle(_ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {
+    private func handle(_ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool, cancelled: Bool = false) {
         if let pencil = touches.first(where: { $0.type == .pencil }) {
             self.pencil(pencil, event, ended: ended)
         }
         let direct = touches.filter { $0.type == .direct }
         guard !direct.isEmpty else { return }
+        let now = Self.now()
         for touch in direct {
             let key = ObjectIdentifier(touch)
             if ended {
-                fingers[key] = nil
+                let finger = fingers.removeValue(forKey: key)
+                if cancelled, let finger { input.fingerCancelled(id: finger.id, tUs: now) }
             } else if fingers[key] == nil {
                 fingers[key] = (nextFingerId, touch)
                 nextFingerId &+= 1
@@ -168,7 +168,7 @@ final class PadViewController: UIViewController {
             let point = finger.touch.location(in: view)
             return RawFinger(id: finger.id, x: Float(point.x), y: Float(point.y))
         }
-        input.fingers(touching: touching, tUs: Self.now())
+        input.fingers(touching: touching, tUs: now)
     }
 
     /// Every coalesced touch (240 Hz on Pencil 2 and Pro) goes to the core.
