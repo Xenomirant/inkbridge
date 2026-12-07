@@ -33,9 +33,8 @@ struct RootView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onChange(of: phase) { _, now in
-            // Only a foreground app can take a USB session.
-            if now == .active { model.watchUsb() } else { model.stopWatching() }
+        .onChange(of: phase, initial: true) { _, now in
+            model.setActive(now == .active)
         }
     }
 }

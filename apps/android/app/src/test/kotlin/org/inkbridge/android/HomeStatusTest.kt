@@ -2,14 +2,31 @@ package org.inkbridge.android
 
 import org.inkbridge.core.InkbridgeException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class HomeStatusTest {
     @Test
     fun aNoticeStaysUntilTheNextConnection() {
-        assertEquals("In use by Pad.", HomeStatus.idle("In use by Pad.", hasHosts = true))
-        assertEquals("", HomeStatus.idle(null, hasHosts = true))
-        assertEquals("Start Inkbridge on your computer to get its QR code.", HomeStatus.idle(null, hasHosts = false))
+        val failed = Notice("In use by Pad.")
+        assertEquals("In use by Pad.", HomeStatus.idle(failed, nowMs = Long.MAX_VALUE - 1, hasHosts = true))
+        assertNull(HomeStatus.changesIn(failed, nowMs = 0))
+        assertEquals("", HomeStatus.idle(null, nowMs = 0, hasHosts = true))
+        assertEquals(
+            "Start Inkbridge on your computer to get its QR code.",
+            HomeStatus.idle(null, nowMs = 0, hasHosts = false)
+        )
+    }
+
+    @Test
+    fun aTakeOverNoticeExpiresAfterAFewMinutes() {
+        val notice = Notice.takenOver("iPad is using Desk PC now.", nowMs = 1_000)
+        assertEquals("iPad is using Desk PC now.", HomeStatus.idle(notice, nowMs = 1_000, hasHosts = true))
+        assertEquals(Notice.TAKEN_OVER_MS, HomeStatus.changesIn(notice, nowMs = 1_000))
+        assertEquals(1L, HomeStatus.changesIn(notice, nowMs = Notice.TAKEN_OVER_MS + 999))
+        val later = Notice.TAKEN_OVER_MS + 1_000
+        assertEquals("", HomeStatus.idle(notice, nowMs = later, hasHosts = true))
+        assertNull(HomeStatus.changesIn(notice, nowMs = later))
     }
 
     @Test
@@ -23,20 +40,5 @@ class HomeStatusTest {
     @Test
     fun otherFailuresSayTheConnectionFailed() {
         assertEquals("Connection failed: boom", HomeStatus.failure(IllegalStateException("boom")))
-    }
-
-    @Test
-    fun aTakeOverSaysWhoUsesTheComputerNow() {
-        assertEquals("iPad is using Desk PC now.", HomeStatus.takenOver("Taken over by iPad.", "Desk PC"))
-        assertEquals(
-            "Lenovo TB331FC is using Desk PC now.",
-            HomeStatus.takenOver("Taken over by Lenovo TB331FC.", "Desk PC")
-        )
-    }
-
-    @Test
-    fun anEndReasonThatReadsOtherwiseShowsAsItIs() {
-        assertEquals("The computer closed the session.", HomeStatus.takenOver("The computer closed the session.", "PC"))
-        assertEquals("Taken over by .", HomeStatus.takenOver("Taken over by .", "PC"))
     }
 }
