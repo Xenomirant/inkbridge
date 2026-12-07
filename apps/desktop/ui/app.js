@@ -36,6 +36,7 @@ function render(s) {
     $("status-detail").textContent =
       "Open Inkbridge on the tablet and tap this computer, or plug in the USB cable.";
   }
+  renderProblems(s.problems);
   // The code closes once a tablet used it (or it expired).
   if (pairingShown && !s.pairing_open) showPairing(null);
 
@@ -70,6 +71,43 @@ function render(s) {
   }
   $("paired-empty").hidden = s.paired.length > 0;
   return s;
+}
+
+// What keeps Inkbridge from working fully, each with its fix and, where
+// one helps, a button: System Settings (macOS permissions), a restart.
+function renderProblems(problems) {
+  const list = $("problems");
+  list.replaceChildren();
+  list.hidden = problems.length === 0;
+  $("dot").classList.toggle("warn", problems.length > 0);
+  for (const p of problems) {
+    const li = document.createElement("li");
+    const what = document.createElement("div");
+    what.className = "problem-summary";
+    what.textContent = p.summary;
+    const fix = document.createElement("div");
+    fix.className = "muted small";
+    fix.textContent = p.fix;
+    li.append(what, fix);
+    const actions = document.createElement("div");
+    if (p.settings) {
+      const open = document.createElement("button");
+      open.textContent = "Open System Settings";
+      open.onclick = () => invoke("open_settings", { kind: p.kind }).catch((e) => { fix.textContent = String(e); });
+      actions.append(open);
+    }
+    if (p.restart) {
+      const restart = document.createElement("button");
+      restart.textContent = "Restart Inkbridge";
+      restart.onclick = () => invoke("restart_app");
+      actions.append(restart);
+    }
+    if (actions.childElementCount > 0) {
+      actions.className = "problem-actions";
+      li.append(actions);
+    }
+    list.append(li);
+  }
 }
 
 function showPairing(p) {
