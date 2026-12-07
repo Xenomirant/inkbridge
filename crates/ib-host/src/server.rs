@@ -2,8 +2,9 @@
 //!
 //! The host runs up to [`HostConfig::max_sessions`] sessions at once, one
 //! per tablet (ADR-0014): one unless the user turned on "Several tablets
-//! at once". Each session has its own connection, control loop, video
-//! pipeline, display choice and status entry; the pen thread (with its
+//! at once". Each session runs on a task of its own, with its own
+//! connection, control loop, video pipeline, display choice and status
+//! entry; the pen thread (with its
 //! arbiter), the display model, the pairing store and the cable links are
 //! shared. Which tablet gets a session is [`admission::admit`].
 
@@ -220,9 +221,15 @@ impl Entry {
     }
 }
 
-/// A session the accept loop runs.
-struct Running<'a> {
-    future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+/// What runs when a tablet has paired (see [`Host::run`]).
+type OnPaired = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A session the accept loop started: a task of its own, so what one
+/// session waits for (an extra screen appearing, capture starting or
+/// stopping) never holds up the others or the accept loop. Aborted if the
+/// accept loop goes away (the host stops).
+struct Running {
+    task: tokio::task::JoinHandle<()>,
     fingerprint: ib_transport::Fingerprint,
     /// When it started.
     started: std::time::Instant,
@@ -232,7 +239,13 @@ struct Running<'a> {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
 }
 
-impl Running<'_> {
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Running {
     fn info(&self) -> SessionInfo {
         SessionInfo {
             fingerprint: self.fingerprint,
@@ -658,7 +671,8 @@ impl Host {
     /// Serves tablets until the endpoint closes: tablets connecting over
     /// Wi-Fi, and tablets on a cable, which this host dials. `on_paired`
     /// runs when a tablet has paired, e.g. to show a new QR code.
-    pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync) {
+    pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync + 'static) {
+        let on_paired: OnPaired = Arc::new(on_paired);
         tokio::join!(self.accept_loop(&on_paired), self.links_loop());
     }
 
@@ -673,12 +687,12 @@ impl Host {
     /// replaces its own tablet's session, takes a session over if its user
     /// asked for it, and is turned away as busy otherwise (the rule is
     /// [`admission::admit`]).
-    async fn accept_loop<'a>(self: &'a Arc<Self>, on_paired: &'a (impl Fn(&str) + Send + Sync)) {
+    async fn accept_loop(self: &Arc<Self>, on_paired: &OnPaired) {
         // One accept is kept across sessions: dropping it part-way would
         // drop the tablet whose handshake it is carrying.
         let mut accept = Box::pin(self.endpoint.accept());
         let mut dialed = self.dialed_rx.lock().await;
-        let mut sessions: Vec<Running<'a>> = Vec::new();
+        let mut sessions: Vec<Running> = Vec::new();
         let mut authenticating = tokio::task::JoinSet::new();
         let unpaired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let unknown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -714,8 +728,8 @@ impl Host {
                     sessions.swap_remove(i);
                 }
                 Event::Closed => {
-                    for running in sessions.drain(..) {
-                        running.future.await;
+                    for mut running in sessions.drain(..) {
+                        let _ = (&mut running.task).await;
                     }
                     return;
                 }
@@ -729,8 +743,8 @@ impl Host {
                         tracing::info!("the tablet reconnected, ending its previous session");
                         running.conn.close("replaced by a new connection");
                     }
-                    // Not waiting for the store: the sessions this loop
-                    // polls would stall meanwhile. While it is busy (a
+                    // Not waiting for the store: placing the tablets that
+                    // authenticated would stall meanwhile. While it is busy (a
                     // tablet being saved), the peer's pairing is unknown
                     // and has a small cap of its own.
                     let paired = self.store.try_lock().ok().map(|s| s.is_paired(peer));
@@ -763,10 +777,13 @@ impl Host {
 
     /// Where among the running `sessions` one ended; never, if none runs.
     /// A session that ended must be removed before this is awaited again.
-    async fn any_ended(sessions: &mut [Running<'_>]) -> usize {
+    async fn any_ended(sessions: &mut [Running]) -> usize {
         std::future::poll_fn(|cx| {
             for (i, running) in sessions.iter_mut().enumerate() {
-                if running.future.as_mut().poll(cx).is_ready() {
+                if let Poll::Ready(ended) = std::pin::Pin::new(&mut running.task).poll(cx) {
+                    if let Err(e) = ended {
+                        tracing::warn!("session task failed: {e}");
+                    }
                     return Poll::Ready(i);
                 }
             }
@@ -777,12 +794,12 @@ impl Host {
 
     /// Starts the session of an authenticated tablet, or ends a running
     /// one first, or turns the tablet away (see [`Host::accept_loop`]).
-    async fn place<'a>(
-        self: &'a Arc<Self>,
+    async fn place(
+        self: &Arc<Self>,
         admitted: Admitted,
-        sessions: &mut Vec<Running<'a>>,
+        sessions: &mut Vec<Running>,
         authenticating: &mut tokio::task::JoinSet<anyhow::Result<Option<Admitted>>>,
-        on_paired: &'a (impl Fn(&str) + Send + Sync),
+        on_paired: &OnPaired,
     ) {
         let peer = admitted.conn.peer_fingerprint();
         let name = admitted.hello.device_name.clone();
@@ -806,7 +823,7 @@ impl Host {
                     // The other sessions go on meanwhile.
                     loop {
                         tokio::select! {
-                            () = ending.future.as_mut() => break,
+                            _ = &mut ending.task => break,
                             i = Self::any_ended(sessions) => {
                                 sessions.swap_remove(i);
                             }
@@ -846,12 +863,8 @@ impl Host {
         sessions.push(self.start(admitted, on_paired));
     }
 
-    /// Runs the session of `admitted` on the accept loop.
-    fn start<'a>(
-        self: &'a Arc<Self>,
-        admitted: Admitted,
-        on_paired: &'a (impl Fn(&str) + Send + Sync),
-    ) -> Running<'a> {
+    /// Starts the session of `admitted` on a task of its own.
+    fn start(self: &Arc<Self>, admitted: Admitted, on_paired: &OnPaired) -> Running {
         let conn = admitted.conn.clone();
         let fingerprint = conn.peer_fingerprint();
         let name = admitted.hello.device_name.clone();
@@ -882,18 +895,16 @@ impl Host {
             .map(|l| l.tablet)
             .collect();
         let kind = transport_of(conn.remote_addr().ip(), conn.is_tcp(), &tablets);
-        let session = self
-            .run_session(
-                admitted,
-                kind,
-                pen,
-                Arc::clone(&last_pen),
-                on_paired,
-                commands_rx,
-            )
-            .instrument(tracing::info_span!("session", tablet = %name));
+        let host = Arc::clone(self);
+        let on_paired = Arc::clone(on_paired);
+        let session_pen = Arc::clone(&last_pen);
+        let session = async move {
+            host.run_session(admitted, kind, pen, session_pen, &on_paired, commands_rx)
+                .await;
+        }
+        .instrument(tracing::info_span!("session", tablet = %name));
         Running {
-            future: Box::pin(session),
+            task: tokio::spawn(session),
             fingerprint,
             started,
             last_pen,
@@ -977,7 +988,7 @@ impl Host {
         transport: TransportKind,
         pen: SessionId,
         last_pen: Arc<PenUse>,
-        on_paired: &(impl Fn(&str) + Send + Sync),
+        on_paired: &OnPaired,
         mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
     ) {
         let conn = admitted.conn.clone();
@@ -1182,7 +1193,8 @@ impl Host {
         datagrams.abort();
         // Its last batch reaches the pen thread before the session's end.
         let _ = datagrams.await;
-        drop(session); // stops capture and encoding
+        Self::stop_video(&mut session);
+        drop(session);
         if let Some(t) = video_task {
             t.abort();
         }
@@ -1220,7 +1232,7 @@ impl Host {
     /// if it has video. A problem is raised when the screen can't be
     /// captured.
     fn restart_video(&self, session: &mut SessionState, region: Region) {
-        session.video = None;
+        Self::stop_video(session);
         let Some((out, client_max)) = &session.video_out else {
             return;
         };
@@ -1230,7 +1242,9 @@ impl Host {
             );
             return;
         }
-        let pipeline = match self.capture.get() {
+        // Opening capture can take a while (macOS asks the system for the
+        // display's stream).
+        let pipeline = blocking(|| match self.capture.get() {
             Some(make) => VideoPipeline::start_with(
                 make(session.capture_on),
                 None,
@@ -1246,13 +1260,21 @@ impl Host {
                 out.clone(),
                 &self.problems,
             ),
-        };
+        });
         match pipeline {
             Ok(p) => session.video = Some(p),
             Err(e) => {
                 tracing::warn!("screen streaming unavailable: {e:#}");
                 self.problems.capture_failed(&e);
             }
+        }
+    }
+
+    /// Stops the session's picture, if it has one: waits for its capture
+    /// and encoder to stop.
+    fn stop_video(session: &mut SessionState) {
+        if let Some(video) = session.video.take() {
+            blocking(|| drop(video));
         }
     }
 
@@ -1498,12 +1520,10 @@ impl Host {
         sharp: bool,
     ) -> anyhow::Result<ib_capture::Display> {
         let displays = Displays::get();
-        displays
-            .extend(
-                owner,
-                Self::extra_screen(owner, viewport, client_max, sharp),
-            )
-            .and_then(|index| displays.switch(owner, index))
+        let wanted = Self::extra_screen(owner, viewport, client_max, sharp);
+        // The OS takes a moment to add the display; GNOME asks the user
+        // the first time.
+        blocking(|| displays.extend(owner, wanted)).and_then(|index| displays.switch(owner, index))
     }
 
     /// What the tablet's menu offers besides the displays: the kinds of
@@ -1588,7 +1608,7 @@ impl Host {
         let switched = match picked {
             Some(Listed::Offer(offer)) => {
                 // Capture stops first: it may be on a display that goes away.
-                session.video = None;
+                Self::stop_video(session);
                 let sharp = match offer {
                     Offer::Kind(sharp) => {
                         displays.set_sharp_wanted(owner, sharp);
@@ -1628,8 +1648,8 @@ impl Host {
         displays.set_extend_wanted(owner, extend);
         if !extend {
             // Capture stops first: it may be running on the extra display.
-            session.video = None;
-            displays.stop_extending(owner);
+            Self::stop_video(session);
+            blocking(|| displays.stop_extending(owner));
         }
         self.show(session, &chosen);
         self.remap(ctl, session).await?;
@@ -1659,7 +1679,7 @@ impl Host {
         }
         tracing::info!("this tablet's display was taken or is gone, showing the main display");
         // Capture stops first: its display may be another tablet's now.
-        session.video = None;
+        Self::stop_video(session);
         let main = displays.switch(owner, 0)?;
         self.show(session, &main);
         self.remap(ctl, session).await
@@ -1676,7 +1696,7 @@ impl Host {
         self.send_displays(ctl, session).await?;
         // Capture is bound to a display: stop it before mapping the new
         // region, then start again there.
-        session.video = None;
+        Self::stop_video(session);
         let (width, height) = session.viewport;
         let region = self
             .apply_viewport(ctl, session.pen, session.display, width, height)
@@ -1855,6 +1875,19 @@ impl Host {
                 other => tracing::debug!(?other, "ignored control message"),
             }
         }
+    }
+}
+
+/// Runs `work`, which blocks its thread for a while (an extra screen
+/// appearing, capture starting or stopping), without holding up other
+/// tasks: on a multi-threaded runtime the worker's other tasks move to
+/// another thread meanwhile.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }
 
@@ -2787,6 +2820,20 @@ mod tests {
     /// streaming from a fake screen and the real pen thread (its arbiter)
     /// injecting into a [`Recording`].
     fn several_host(max: usize) -> (Arc<Host>, Identity, SocketAddr, Recording) {
+        several_host_capturing(
+            max,
+            Arc::new(|_| {
+                Box::new(ib_capture::FakeScreenSource::still_after(3))
+                    as Box<dyn ib_capture::ScreenSource>
+            }),
+        )
+    }
+
+    /// [`several_host`] capturing through `capture`.
+    fn several_host_capturing(
+        max: usize,
+        capture: CaptureFactory,
+    ) -> (Arc<Host>, Identity, SocketAddr, Recording) {
         let identity = Identity::generate().unwrap();
         let region = Region {
             x: 0,
@@ -2814,10 +2861,7 @@ mod tests {
         )
         .unwrap();
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
-        host.use_capture(Arc::new(|_| {
-            Box::new(ib_capture::FakeScreenSource::still_after(3))
-                as Box<dyn ib_capture::ScreenSource>
-        }));
+        host.use_capture(capture);
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));
         (host, identity, addr, sink)
@@ -2924,6 +2968,54 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A session that waits for something slow (here its capture, which
+    /// takes long to open) holds up neither the accept loop nor the other
+    /// sessions: another tablet connects meanwhile and its control stream
+    /// answers at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_that_waits_holds_up_no_other() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(Some(wait));
+        let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = Arc::clone(&waiting);
+        // The first capture opened waits until released.
+        let (host, identity, addr, _) = several_host_capturing(
+            2,
+            Arc::new(move |_| {
+                let first = wait.lock().unwrap().take();
+                if let Some(wait) = first {
+                    entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = wait.recv_timeout(TEST_TIMEOUT);
+                }
+                Box::new(ib_capture::FakeScreenSource::still_after(3))
+                    as Box<dyn ib_capture::ScreenSource>
+            }),
+        );
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, _ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        until(|| waiting.load(std::sync::atomic::Ordering::SeqCst)).await;
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        ctl_b
+            .send(&ControlMessage::Ping { t0_us: 7 })
+            .await
+            .unwrap();
+        let t0 = wait_for(&mut ctl_b, |m| match m {
+            ControlMessage::Pong { t0_us, .. } => Some(t0_us),
+            _ => None,
+        })
+        .await;
+        assert_eq!(t0, 7);
+        assert_eq!(names(&host), ["Pad A", "Pad B"]);
+
+        // A goes on once its capture is open.
+        release.send(()).unwrap();
+        let mut video = within(conn_a.accept_video()).await.unwrap();
+        let first = within(video.recv()).await.unwrap();
+        assert_eq!(first.kind, ib_protocol::FrameKind::Key);
     }
 
     /// When the host is full, a tablet whose user asks for the computer
