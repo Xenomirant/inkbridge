@@ -47,7 +47,7 @@ USB tethering):**
   - ~~The pen button doesn't reach the computer~~: fixed 2026-11-21 (`BUTTON_STYLUS_SECONDARY`),
     checked with the Tab Pen Plus on the Windows host.
   - ~~A session that starts over Wi-Fi stays there when USB tethering comes up~~ (2026-11-21): during
-    a Wi-Fi session the host dials that tablet over a tethering link every 5 s and hands the
+    a Wi-Fi session the host dials that tablet over a tethering link every 3 s and hands the
     connection to the accept loop, which ends the Wi-Fi session; the pad keeps a USB listener open
     meanwhile (`PadActivity.watchUsb`) and carries on over the cable. Listeners take turns on the
     port (`UsbLink.listening`), and a reconnect started by the closing Wi-Fi session stands down.

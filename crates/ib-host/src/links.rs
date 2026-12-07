@@ -43,8 +43,8 @@ pub enum Want {
         /// takes it over, the others answer busy. Dialled at most every
         /// [`BUSY_REDIAL`].
         others: Vec<Fingerprint>,
-        /// The tablet in session, now and then while its session runs
-        /// over the network, to move it onto the cable.
+        /// The tablet in session while its session runs over the network,
+        /// to move it onto the cable. Paced like the others.
         upgrade: Option<Fingerprint>,
         /// Where the session in progress comes from: the cable it runs
         /// on is not dialled.
@@ -171,6 +171,12 @@ impl CableLink for TetherLink {
                 }
                 let addr = SocketAddr::new(IpAddr::V4(link.tablet), ib_protocol::DEFAULT_PORT);
                 match host.dial(addr, tablets.clone()).await {
+                    // While a session runs, most tablets reached decline
+                    // (busy): look at the other links too, and keep the
+                    // log quiet.
+                    Ok(true) if want.busy() => {
+                        tracing::debug!(%addr, "tablet reached over USB");
+                    }
                     Ok(true) => {
                         tracing::info!(%addr, "tablet reached over USB");
                         return;

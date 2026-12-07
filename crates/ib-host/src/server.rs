@@ -16,9 +16,10 @@ use crate::pen_thread::PenInput;
 use crate::touch::TouchMapping;
 use crate::video::VideoPipeline;
 
-/// How often a tablet in a Wi-Fi session is dialled over a USB tethering
-/// link, to move the session onto the cable.
-const USB_UPGRADE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the cable links wait after reaching a tablet while no session
+/// runs, so the accept loop starts its session before they look again and
+/// the tablet isn't dialled twice.
+const DIALED_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a connected peer has to open its control stream and
 /// authenticate (pair, or say hello as a paired tablet), and to answer
@@ -600,11 +601,10 @@ impl Host {
     /// Every second, asks each cable link to reach the tablets wanted
     /// there: any paired tablet while no session runs; while one runs, the
     /// other paired tablets (one whose user asks for the computer takes it
-    /// over), and the current tablet every [`USB_UPGRADE_EVERY`] while its
-    /// session runs over the network, so plugging in the cable moves the
-    /// session.
+    /// over), and the current tablet while its session runs over the
+    /// network, so plugging in the cable moves the session. The links pace
+    /// their dialling while a session runs (see [`crate::links::Pace`]).
     async fn links_loop(&self) {
-        let mut last_upgrade_try: Option<std::time::Instant> = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let links: Vec<_> = self
@@ -615,17 +615,14 @@ impl Host {
             if links.is_empty() {
                 continue;
             }
-            let want = self.cable_want(&mut last_upgrade_try).await;
+            let want = self.cable_want().await;
             for link in links {
                 link.reach(&want, self).await;
             }
         }
     }
 
-    async fn cable_want(
-        &self,
-        last_upgrade_try: &mut Option<std::time::Instant>,
-    ) -> crate::links::Want {
+    async fn cable_want(&self) -> crate::links::Want {
         use crate::links::Want;
         let paired: Vec<ib_transport::Fingerprint> = self
             .store
@@ -638,12 +635,11 @@ impl Host {
         let Some(current) = self.current() else {
             return Want::Any(paired);
         };
+        // Always wanted while on the network: the links can't tell which
+        // tablet a cable leads to, so a dial to it must accept it whenever
+        // the pace lets it out.
         let on_usb = self.status.borrow().tablet.as_ref().map(|t| t.usb);
-        let upgrade = on_usb == Some(false)
-            && last_upgrade_try.is_none_or(|t| t.elapsed() >= USB_UPGRADE_EVERY);
-        if upgrade {
-            *last_upgrade_try = Some(std::time::Instant::now());
-        }
+        let upgrade = on_usb == Some(false);
         Want::Busy {
             others: paired
                 .into_iter()
@@ -1360,8 +1356,12 @@ impl crate::links::LinkHost for Host {
                 return Ok(false); // the host is shutting down
             }
             // Let the accept loop start that session before looking again,
-            // so the tablet isn't dialled twice.
-            tokio::time::sleep(USB_UPGRADE_EVERY).await;
+            // so the tablet isn't dialled twice. While a session runs the
+            // links pace their dialling instead: an idle tablet that
+            // declines must not hold up the other links.
+            if self.current().is_none() {
+                tokio::time::sleep(DIALED_SETTLE).await;
+            }
             Ok(true)
         })
     }
@@ -1615,22 +1615,29 @@ mod tests {
         (host, identity, addr, offer)
     }
 
+    /// A cable link that only notes whom the host wants at each look.
+    #[derive(Debug, Default)]
+    struct Recorder(std::sync::Mutex<Vec<crate::links::Want>>);
+
+    impl crate::links::CableLink for Recorder {
+        fn name(&self) -> &'static str {
+            "recorder"
+        }
+        fn reach<'a>(
+            &'a self,
+            want: &'a crate::links::Want,
+            _host: &'a dyn crate::links::LinkHost,
+        ) -> crate::links::LinkFuture<'a> {
+            self.0.lock().unwrap().push(want.clone());
+            Box::pin(async {})
+        }
+    }
+
     /// The cable links are asked for any paired tablet while no session
     /// runs, and for the current tablet while its session is on Wi-Fi.
     #[tokio::test(flavor = "multi_thread")]
     async fn cable_links_are_asked_for_the_tablets_the_host_wants() {
-        use crate::links::{CableLink, LinkFuture, LinkHost, Want};
-        #[derive(Debug, Default)]
-        struct Recorder(std::sync::Mutex<Vec<Want>>);
-        impl CableLink for Recorder {
-            fn name(&self) -> &'static str {
-                "recorder"
-            }
-            fn reach<'a>(&'a self, want: &'a Want, _host: &'a dyn LinkHost) -> LinkFuture<'a> {
-                self.0.lock().unwrap().push(want.clone());
-                Box::pin(async {})
-            }
-        }
+        use crate::links::Want;
         let (host, identity, addr, offer) = running_host().await;
         let recorder = Arc::new(Recorder::default());
         host.add_link(recorder.clone());
@@ -1650,6 +1657,44 @@ mod tests {
             asked.iter().any(|w| matches!(w, Want::Busy { upgrade: u, others, .. } if *u == upgrade && others.is_empty())),
             "{asked:?}"
         );
+    }
+
+    /// With two tablets paired, the one in a Wi-Fi session is wanted on
+    /// the cable at every look, next to the other: a link can't tell
+    /// which tablet a cable leads to, so whenever its pace lets a dial out,
+    /// the dial must accept the current tablet, or plugging it in would
+    /// wait for a look where both happen to line up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tablet_on_wifi_is_wanted_on_the_cable_at_every_look() {
+        use crate::links::Want;
+        let (host, identity, addr, _) = running_host().await;
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn, r, _ctl) = connect_as(
+            &identity,
+            addr,
+            &a,
+            "Pad A",
+            ib_protocol::PROTOCOL_VERSION.minor,
+            false,
+        )
+        .await;
+        r.unwrap();
+        until(|| host.status.borrow().tablet.is_some()).await;
+
+        let recorder = Arc::new(Recorder::default());
+        host.add_link(recorder.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        let asked = recorder.0.lock().unwrap().clone();
+        assert!(asked.len() >= 3, "{asked:?}");
+        for want in &asked {
+            assert!(
+                matches!(want, Want::Busy { others, upgrade, .. }
+                    if *others == [b.fingerprint()] && *upgrade == Some(a.fingerprint())),
+                "{asked:?}"
+            );
+            assert_eq!(want.tablets(), [b.fingerprint(), a.fingerprint()]);
+        }
     }
 
     /// A tablet in a Wi-Fi session plugs in the USB cable: the host dials it
