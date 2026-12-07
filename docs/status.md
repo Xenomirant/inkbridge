@@ -298,6 +298,12 @@ Tested on loopback with fake tablets only. To do: two real tablets. Using both c
 once (each with its own pen and picture) is what the user wants where possible: the next design
 step (see ADR-0013, Consequences).
 
+Several tablets (ADR-0014), step 1 done: the host decides who gets a session in one function,
+`admit` (`ib-host/src/server/admission.rs`), with a limit of one session, so nothing changes yet.
+With a higher limit, a tablet whose user asks takes the place of the session whose pen was used
+longest ago (the oldest session on a tie), and connections an app makes on its own are refused as
+today. Pen use isn't tracked yet: that comes with the pen arbiter (step 2).
+
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
