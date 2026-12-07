@@ -796,7 +796,9 @@ impl Host {
         let protocol = if conn.is_tcp() { "TCP" } else { "QUIC" };
         tracing::info!(peer = %conn.remote_addr(), ?transport, protocol, "tablet connected");
         let owner = conn.peer_fingerprint();
-        let shown = Displays::get().session_started(owner);
+        // Ends the session in the display model also when this task is
+        // aborted (the host stops).
+        let (shown, in_session) = Displays::get().session_started(owner);
         match self.serve(admitted, transport, shown, &mut stop).await {
             Ok(Some(Stop::TakenOver(by))) => {
                 tracing::info!(tablet = %name, %by, "session taken over");
@@ -805,7 +807,7 @@ impl Host {
             Err(e) => tracing::warn!("session ended: {e}"),
         }
         let _ = self.pen.send(PenInput::Session(pen, Input::Disconnected));
-        Displays::get().session_ended(owner);
+        drop(in_session);
         conn.close("session over");
         *self
             .link

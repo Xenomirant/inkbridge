@@ -167,6 +167,9 @@ struct State {
     /// The command line set `default`: it wins over what tablets showed
     /// last.
     default_set: bool,
+    /// Counts the host's stops, so a session of an earlier run that ends
+    /// late changes nothing.
+    run: u64,
     tablets: HashMap<Owner, Tablet>,
     extra: Option<Extra>,
     memory: Memory,
@@ -251,6 +254,7 @@ impl Displays {
             state: Mutex::new(State {
                 default: Choice::default(),
                 default_set: false,
+                run: 0,
                 tablets: HashMap::new(),
                 extra: None,
                 memory: Memory::default(),
@@ -498,7 +502,9 @@ impl Displays {
 
     /// Makes `owner` an extra display as `wanted` describes, or changes
     /// the existing one to that (rotated, another kind or size). Another
-    /// tablet that was the extra screen shows the main display. Returns
+    /// tablet that was the extra screen is moved to the main display here
+    /// only: its running session keeps capturing the extra screen until
+    /// it is restarted (not done yet, one session runs at a time). Returns
     /// its position in [`for_tablet`](Self::for_tablet); the caller
     /// switches to it.
     pub fn extend(&self, owner: Owner, wanted: ExtraScreen) -> anyhow::Result<usize> {
@@ -575,22 +581,41 @@ impl Displays {
     }
 
     /// Removes the extra display, whichever tablet it is (the host stops).
+    /// No session runs from now on: one whose task was stopped before it
+    /// ended counts no longer.
     pub fn stop_all(&self) {
-        self.state().remove_extra();
+        let mut state = self.state();
+        state.remove_extra();
+        state.run += 1;
+        for tablet in state.tablets.values_mut() {
+            tablet.active = 0;
+        }
     }
 
     /// A session of `owner` begins. Returns the display it shows: the one
     /// it showed last, or the main display if that one is gone (unplugged,
     /// or the extra display was removed) or another tablet in session
-    /// shows it. `None` only if the OS lists no display.
-    pub fn session_started(&self, owner: Owner) -> Option<Display> {
-        let chosen = {
+    /// shows it. `None` only if the OS lists no display. The session ends
+    /// when the returned [`InSession`] is dropped, also when its task is
+    /// stopped.
+    pub fn session_started(&'static self, owner: Owner) -> (Option<Display>, InSession) {
+        let (chosen, run) = {
             let mut state = self.state();
+            let run = state.run;
             let tablet = state.tablet(owner);
             tablet.active += 1;
             tablet.sessions += 1;
-            tablet.choice.chosen
+            (tablet.choice.chosen, run)
         };
+        let session = InSession {
+            displays: self,
+            owner,
+            run,
+        };
+        (self.shown_at_start(owner, chosen), session)
+    }
+
+    fn shown_at_start(&self, owner: Owner, chosen: Option<u64>) -> Option<Display> {
         let all = self.for_tablet(owner);
         let main = all.first().cloned();
         let Some(id) = chosen else {
@@ -615,12 +640,17 @@ impl Displays {
         }
     }
 
-    /// A session of `owner` ended: its extra display stays for a short
-    /// while, then goes unless the same tablet started a session in
-    /// between.
-    pub fn session_ended(&'static self, owner: Owner) {
+    /// A session of `owner` in host run `run` ended: its extra display
+    /// stays for a short while, then goes unless the same tablet started a
+    /// session in between.
+    fn session_ended(&'static self, owner: Owner, run: u64) {
         let session = {
             let mut state = self.state();
+            if state.run != run {
+                // The host stopped since: it removed the extra screen and
+                // ended the count.
+                return;
+            }
             let tablet = state.tablet(owner);
             tablet.active = tablet.active.saturating_sub(1);
             let session = tablet.sessions;
@@ -648,6 +678,29 @@ impl Displays {
         if spawned.is_err() {
             self.stop_extending(owner);
         }
+    }
+}
+
+/// A tablet's session as the display model counts it: it ends when this
+/// is dropped, so a session whose task is aborted ends too.
+#[must_use = "the session ends when this is dropped"]
+pub struct InSession {
+    displays: &'static Displays,
+    owner: Owner,
+    run: u64,
+}
+
+impl std::fmt::Debug for InSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InSession")
+            .field("run", &self.run)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for InSession {
+    fn drop(&mut self) {
+        self.displays.session_ended(self.owner, self.run);
     }
 }
 
@@ -1021,11 +1074,11 @@ mod tests {
     #[test]
     fn each_tablet_shows_its_own_display() {
         let (d, _) = displays(Duration::from_secs(60));
-        d.session_started(A);
+        let (_, _a) = d.session_started(A);
         let second = d.switch(A, 1).unwrap();
         assert_eq!(second.id, SECOND);
-        let b = d.session_started(B).unwrap();
-        assert!(b.primary, "B never chose: the main display");
+        let (b, _b) = d.session_started(B);
+        assert!(b.unwrap().primary, "B never chose: the main display");
         assert_eq!((d.current(A), d.current(B)), (1, 0));
         d.switch(B, 0).unwrap();
         assert_eq!(d.chosen(A), Some(SECOND), "B's choice leaves A's alone");
@@ -1034,8 +1087,8 @@ mod tests {
     #[test]
     fn another_tablets_extra_screen_is_not_in_the_list() {
         let (d, _) = displays(Duration::from_secs(60));
-        d.session_started(A);
-        d.session_started(B);
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
         let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
         d.switch(A, index).unwrap();
         assert_eq!(d.for_tablet(A).len(), 3);
@@ -1051,8 +1104,8 @@ mod tests {
     #[test]
     fn the_newer_request_takes_the_extra_screen() {
         let (d, made) = displays(Duration::from_secs(60));
-        d.session_started(A);
-        d.session_started(B);
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
         let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
         d.switch(A, index).unwrap();
         d.set_extend_wanted(A, true);
@@ -1077,43 +1130,115 @@ mod tests {
     #[test]
     fn a_display_another_tablet_in_session_shows_is_taken() {
         let (d, _) = displays(Duration::from_secs(60));
-        d.session_started(B);
+        let (_, b) = d.session_started(B);
         d.switch(B, 1).unwrap();
-        d.session_ended(B);
-        d.session_started(A);
+        drop(b);
+        let (_, _a) = d.session_started(A);
         d.switch(A, 1).unwrap();
         // B comes back while A shows its display: B mirrors the main one.
-        let b = d.session_started(B).unwrap();
-        assert!(b.primary);
+        let (b, _b) = d.session_started(B);
+        assert!(b.unwrap().primary);
         assert_eq!(d.chosen(B), None);
         assert_eq!(d.chosen(A), Some(SECOND));
+    }
+
+    /// Waits up to a few seconds for `done`, as the grace runs on a
+    /// thread of its own.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     #[test]
     fn a_session_starting_within_the_grace_keeps_the_extra_screen() {
         let (d, _) = displays(Duration::from_millis(100));
-        d.session_started(A);
+        let (_, a) = d.session_started(A);
         d.extend(A, wanted((1920, 1200), false)).unwrap();
-        d.session_ended(A);
-        d.session_started(A); // the tablet came back
+        drop(a);
+        let (_, a) = d.session_started(A); // the tablet came back
         std::thread::sleep(Duration::from_millis(250));
         assert!(d.extra_screen(A).is_some());
-        d.session_ended(A);
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(d.extra_screen(A).is_none(), "nobody came back");
+        drop(a);
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "nobody came back"
+        );
     }
 
     #[test]
     fn another_tablet_coming_does_not_keep_the_extra_screen() {
         let (d, _) = displays(Duration::from_millis(100));
-        d.session_started(A);
+        let (_, a) = d.session_started(A);
         d.extend(A, wanted((1920, 1200), false)).unwrap();
-        d.session_ended(A);
-        let b = d.session_started(B).unwrap();
-        assert!(b.primary, "B shows the main display");
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(d.extra_screen(A).is_none(), "A didn't come back");
+        drop(a);
+        let (b, _b) = d.session_started(B);
+        assert!(b.unwrap().primary, "B shows the main display");
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "A didn't come back"
+        );
         assert_eq!(d.all().len(), 2);
+    }
+
+    /// The host stops while A is in session and its task is aborted
+    /// before the session ends: the next run doesn't count A as in
+    /// session, also when A's session ends late.
+    #[test]
+    fn a_session_cut_off_by_a_host_stop_counts_no_longer() {
+        let (d, _) = displays(Duration::from_millis(100));
+        let (_, cut_off) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        d.stop_all();
+
+        // Next run: B may show the second display A showed.
+        let (_, b) = d.session_started(B);
+        d.switch(B, 1).unwrap();
+        drop(b);
+        let (b, _b) = d.session_started(B);
+        assert_eq!(b.map(|s| s.id), Some(SECOND), "A is not in session");
+        // A comes back and is the extra screen. The old session ending
+        // late changes nothing.
+        let (_, a) = d.session_started(A);
+        d.extend(A, wanted((1920, 1200), false)).unwrap();
+        drop(cut_off);
+        assert!(d.extra_taken(B));
+        drop(a);
+        assert!(!d.extra_taken(B), "A left: B could take it");
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "A left: its extra screen goes"
+        );
+    }
+
+    #[test]
+    fn a_session_ends_when_its_task_is_aborted() {
+        let (d, _) = displays(Duration::from_millis(100));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let task = tokio::spawn(async move {
+                let (_, _in_session) = d.session_started(A);
+                d.extend(A, wanted((1920, 1200), false)).unwrap();
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            assert!(d.extra_screen(A).is_some());
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        assert!(!d.extra_taken(B));
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "A's session ended"
+        );
     }
 
     #[test]
@@ -1125,14 +1250,14 @@ mod tests {
             Box::new(fake),
             Duration::from_secs(60),
         )));
-        d.session_started(A);
+        let (_, a) = d.session_started(A);
         d.switch(A, 1).unwrap();
-        d.session_ended(A);
+        drop(a);
         assert!(d.connected(SECOND));
         plugged.lock().unwrap().clear();
         assert!(!d.connected(SECOND));
-        let shown = d.session_started(A).unwrap();
-        assert!(shown.primary);
+        let (shown, _a) = d.session_started(A);
+        assert!(shown.unwrap().primary);
         assert_eq!(d.chosen(A), None);
     }
 
@@ -1155,22 +1280,26 @@ mod tests {
         let file = dir.join("displays.txt");
         let (d, _) = displays(Duration::from_secs(60));
         d.remember_in(&file).unwrap();
-        d.session_started(A);
+        let (_, a) = d.session_started(A);
         d.switch(A, 1).unwrap();
-        d.session_ended(A);
-        d.session_started(B);
+        drop(a);
+        let (_, b) = d.session_started(B);
         d.set_sharp_wanted(B, true);
         d.set_step_wanted(B, Some(3));
         let index = d.extend(B, wanted((1920, 1088), true)).unwrap();
         d.switch(B, index).unwrap();
         d.set_extend_wanted(B, true);
-        d.session_ended(B);
+        drop(b);
 
         let (again, _) = displays(Duration::from_secs(60));
         again.remember_in(&file).unwrap();
-        assert_eq!(again.session_started(A).map(|s| s.id), Some(SECOND));
-        let b = again.session_started(B).unwrap();
-        assert!(b.primary, "the extra screen is made again by the host");
+        let (a, _a) = again.session_started(A);
+        assert_eq!(a.map(|s| s.id), Some(SECOND));
+        let (b, _b) = again.session_started(B);
+        assert!(
+            b.unwrap().primary,
+            "the extra screen is made again by the host"
+        );
         assert!(again.extend_wanted(B) && again.sharp_wanted(B));
         assert_eq!(again.step_wanted(B, true), 3);
         assert!(!again.extend_wanted(A));
@@ -1185,16 +1314,17 @@ mod tests {
         let file = dir.join("displays.txt");
         let (d, _) = displays(Duration::from_secs(60));
         d.remember_in(&file).unwrap();
-        d.session_started(A);
+        let (_, a) = d.session_started(A);
         d.switch(A, 1).unwrap();
-        d.session_ended(A);
+        drop(a);
 
         let (again, _) = displays(Duration::from_secs(60));
         again.remember_in(&file).unwrap();
         again.set_default_display(0).unwrap();
         again.set_default_extend(true);
         assert!(again.extend_by_default());
-        assert!(again.session_started(A).unwrap().primary);
+        let (a, _a) = again.session_started(A);
+        assert!(a.unwrap().primary);
         assert!(again.extend_wanted(A));
         assert!(again.set_default_display(9).is_err());
         let _ = std::fs::remove_dir_all(dir);
