@@ -46,6 +46,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709,
@@ -71,7 +72,11 @@ pub struct MfEncoder {
     events: IMFMediaEventGenerator,
     codec_api: Option<ICodecAPI>,
     _manager: IMFDXGIDeviceManager,
+    /// The activation object the transform came from: shut down on drop.
+    activate: IMFActivate,
     name: String,
+    /// Encoders tried before this one that failed to set up, with why.
+    skipped: Vec<String>,
     // GPU conversion.
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
@@ -100,6 +105,25 @@ impl std::fmt::Debug for MfEncoder {
 // SAFETY: the encoder is created and used on one thread (the video
 // thread); the D3D11 device is multithread-protected by the capture backend.
 unsafe impl Send for MfEncoder {}
+
+impl Drop for MfEncoder {
+    /// Ends the stream and shuts the encoder down, so the hardware session
+    /// (NVENC and Quick Sync allow only a few at once) is freed now rather
+    /// than whenever Media Foundation gets to it.
+    fn drop(&mut self) {
+        // SAFETY: COM calls on live interfaces owned by `self`; errors are
+        // ignored because nothing more can be done while dropping.
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
 
 impl MfEncoder {
     /// Creates a hardware encoder on `device` for `source` (capture size) →
@@ -131,7 +155,7 @@ impl MfEncoder {
             for (activate, name) in hardware_encoders(device)? {
                 match open_encoder(&activate, device, &config) {
                     Ok(o) => {
-                        opened = Some((o, name));
+                        opened = Some((o, activate, name));
                         break;
                     }
                     Err(e) => {
@@ -149,6 +173,7 @@ impl MfEncoder {
                     sequence_header,
                     events,
                 },
+                activate,
                 name,
             ) = opened.ok_or_else(|| {
                 EncodeError::Unavailable(if failures.is_empty() {
@@ -171,7 +196,9 @@ impl MfEncoder {
                 events,
                 codec_api,
                 _manager: manager,
+                activate,
                 name,
+                skipped: failures,
                 video_device,
                 video_context,
                 vp_enum,
@@ -190,6 +217,12 @@ impl MfEncoder {
 
     pub fn encoder_name(&self) -> &str {
         &self.name
+    }
+
+    /// Hardware encoders that were tried first and failed to set up, as
+    /// `"<name>: <error>"`, so the caller can log why they were passed over.
+    pub fn skipped_encoders(&self) -> &[String] {
+        &self.skipped
     }
 
     /// Converts the captured BGRA texture into our NV12 texture on the GPU.
@@ -512,8 +545,9 @@ unsafe fn open_encoder(
 unsafe fn hardware_encoders(
     device: &ID3D11Device,
 ) -> Result<Vec<(IMFActivate, String)>, EncodeError> {
-    // SAFETY (whole fn): COM calls with valid arguments; the activation array
-    // is released and freed exactly once below.
+    // SAFETY (whole fn): COM calls with valid arguments; each activation is
+    // moved out of the array (which then holds only `None`s) and the array
+    // itself is freed exactly once below.
     unsafe {
         let dxgi = device.cast::<IDXGIDevice>().map_err(err("DXGI device"))?;
         let desc = dxgi
@@ -597,14 +631,16 @@ fn hardware_vendor(activate: &IMFActivate) -> Option<u32> {
         )
     }
     .ok()?;
-    parse_vendor_id(&String::from_utf16_lossy(&buf[..len as usize]))
+    parse_vendor_id(&String::from_utf16_lossy(buf.get(..len as usize)?))
 }
 
+/// `VEN_10DE` → `0x10DE`; the prefix is matched in any case.
 fn parse_vendor_id(s: &str) -> Option<u32> {
-    let hex = s
-        .trim()
-        .strip_prefix("VEN_")
-        .or_else(|| s.trim().strip_prefix("ven_"))?;
+    let s = s.trim();
+    let (prefix, hex) = (s.get(..4)?, s.get(4..)?);
+    if !prefix.eq_ignore_ascii_case("VEN_") {
+        return None;
+    }
     u32::from_str_radix(hex, 16).ok()
 }
 
@@ -614,7 +650,7 @@ fn friendly_name(activate: &IMFActivate) -> Option<String> {
     let mut len = 0u32;
     // SAFETY: buffer and length pointers are valid for the call.
     unsafe { activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, Some(&mut len)) }.ok()?;
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    Some(String::from_utf16_lossy(buf.get(..len as usize)?))
 }
 
 unsafe fn set_output_type(t: &IMFTransform, c: &EncoderConfig) -> Result<(), EncodeError> {
@@ -896,6 +932,9 @@ mod tests {
         assert_eq!(parse_vendor_id("VEN_10DE"), Some(0x10DE));
         assert_eq!(parse_vendor_id("VEN_8086"), Some(0x8086));
         assert_eq!(parse_vendor_id("ven_1002"), Some(0x1002));
+        assert_eq!(parse_vendor_id(" Ven_1002 "), Some(0x1002));
+        assert_eq!(parse_vendor_id("VEN_"), None);
+        assert_eq!(parse_vendor_id("VEN"), None);
         assert_eq!(parse_vendor_id(""), None);
         assert_eq!(parse_vendor_id("NVIDIA"), None);
     }
