@@ -295,6 +295,25 @@ impl Client {
         Ok(session)
     }
 
+    /// Connects to a paired computer on the app's own account (say, to
+    /// bring back a pad that was open when the system stopped the app), by
+    /// whatever link answers first. Like [`Client::connect`], but never
+    /// takes the computer from another tablet: then it fails at once with
+    /// [`InkbridgeError::Busy`] ("In use by iPad."). Blocks for up to about
+    /// 10 s; call from a background thread.
+    pub fn reconnect(
+        &self,
+        code: String,
+        screen: ClientScreen,
+    ) -> Result<Arc<Session>, InkbridgeError> {
+        let session = {
+            let _cable = self.cable_turn.take();
+            self.race(&code, false, screen, Duration::from_secs(8), false)?
+        };
+        self.connected(&code, &session);
+        Ok(session)
+    }
+
     /// Waits up to `timeout_ms` for a paired computer to connect over the
     /// USB cable (it dials the tablet), taking turns between them. `None`
     /// after about `timeout_ms` if none did, there is no cable link (say,
@@ -804,6 +823,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(session.end_reason().as_deref(), Some("Taken over by iPad."));
+        assert_eq!(session.taken_over_by().as_deref(), Some("iPad"));
+        assert_eq!(
+            session.taken_over_notice().as_deref(),
+            Some("iPad is using Test host now.")
+        );
         assert!(!session.is_connected());
         assert!(client.better_session(session, screen(), 300).is_none());
         assert_eq!(*answers.lock().unwrap(), [true], "no automatic reconnect");
@@ -823,7 +847,25 @@ mod tests {
         }
         assert!(!session.is_connected());
         assert_eq!(session.end_reason(), None, "it just dropped");
+        assert_eq!(session.taken_over_by(), None);
+        assert_eq!(session.taken_over_notice(), None);
         assert!(client.better_session(session, screen(), 1500).is_none());
+        assert_eq!(*answers.lock().unwrap(), [true, false]);
+    }
+
+    /// Bringing a pad back after the app restarted is the app's own
+    /// doing: it doesn't take the computer from the tablet using it.
+    #[test]
+    fn a_restored_pad_does_not_take_over() {
+        let (code, _host, answers) = busy_host(false);
+        let client = Client::open(temp_dir("restore"), "Tablet".into(), UsbLink::None).unwrap();
+        // Paired by a tap (which takes over); then the app restarts.
+        drop(client.connect(code.clone(), true, screen()).unwrap());
+        let restored = client.reconnect(code, screen());
+        assert!(
+            matches!(&restored, Err(InkbridgeError::Busy(by)) if by == "Pad"),
+            "{restored:?}"
+        );
         assert_eq!(*answers.lock().unwrap(), [true, false]);
     }
 
