@@ -844,6 +844,70 @@ mod tests {
         assert_eq!(problems.status().borrow().problems, []);
     }
 
+    /// Takes every sample and does nothing with it, so timing measures the
+    /// pen thread, not a sink.
+    struct Discarding;
+
+    impl PenSink for Discarding {
+        fn name(&self) -> &'static str {
+            "discarding-fake"
+        }
+
+        fn features(&self) -> ib_protocol::PenFeatures {
+            ib_protocol::PenFeatures::default()
+        }
+
+        fn emit(&mut self, s: &PenSample, at: DesktopPoint) -> Result<(), InjectError> {
+            std::hint::black_box((s, at));
+            Ok(())
+        }
+
+        fn release(&mut self) -> Result<(), InjectError> {
+            Ok(())
+        }
+    }
+
+    /// The pen thread's own time per pen batch (one sample, as a tablet
+    /// sends at its pen rate), without the channel and the sink. Timing,
+    /// so not run by default:
+    /// `cargo test -p ib-host --release --lib pen_thread::tests::time_per_pen_batch -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing: run in release and read the output"]
+    fn time_per_pen_batch() {
+        const BATCHES: u32 = 1_000_000;
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+        };
+        let mut t = PenThread::new(Box::new(Discarding), region, Problems::default());
+        let inputs: Vec<PenInput> = (1..=BATCHES)
+            .map(|i| {
+                let t_us = u64::from(i) * 2_000;
+                PenInput::Batch(PenBatch {
+                    seq: i,
+                    samples: vec![PenSample {
+                        t_us,
+                        x: 0.5,
+                        y: 0.5,
+                        pressure: 0.5,
+                        state: PenState::Contact,
+                        ..Default::default()
+                    }],
+                })
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        for input in inputs {
+            t.handle(input, 0);
+            std::hint::black_box(t.next_deadline_us());
+        }
+        let per_batch = started.elapsed() / BATCHES;
+        println!("pen thread: {per_batch:?} per batch");
+        assert!(per_batch < std::time::Duration::from_micros(50));
+    }
+
     #[test]
     fn maps_and_injects_then_releases_on_disconnect() {
         let fake = Arc::new(Mutex::new(FakePenSink::default()));
