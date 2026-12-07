@@ -163,11 +163,18 @@ final class AppModel: ObservableObject {
         return ClientScreen(width: UInt32(bounds.width), height: UInt32(bounds.height), decodeLong: 0, decodeShort: 0)
     }
 
+    /// The core's errors carry a sentence for the user (its own
+    /// description would print the case and its field).
     nonisolated static func describe(_ error: Error) -> String {
-        if let known = error as? InkbridgeError {
-            return "\(known)"
+        guard let known = error as? InkbridgeError else {
+            return "Connection failed: \(error.localizedDescription)"
         }
-        return "Connection failed: \(error.localizedDescription)"
+        switch known {
+        case .InvalidCode(let message), .Unreachable(let message), .Rejected(let message),
+             .Busy(let message), .Incompatible(let message), .Transport(let message),
+             .Storage(let message):
+            return message
+        }
     }
 
     /// Versions before the core kept the data hold the identity and paired

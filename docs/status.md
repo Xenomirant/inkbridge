@@ -273,8 +273,6 @@ fake tablets only. To do: the apps' side (show `Session.endReason()`, keep the p
 the iPad's error text, see below), then two real tablets. Both tablets at once is left open.
 
 ## Open issues
-- iPad app: `AppModel.describe` prints `"\(known)"`, which for UniFFI's flat error reads
-  `Busy(message: "In use by Pad.")`. It should show the message alone.
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
   ("Ethernet 3") is taken for the local network.
