@@ -17,6 +17,9 @@ final class AppModel: ObservableObject {
     let client: Client?
     private var usbWatch: Task<Void, Never>?
     private var keeper: Task<Void, Never>?
+    /// Whether the app is in the foreground (`setActive(_:)`): only then
+    /// does it wait for the USB cable.
+    private var active = false
 
     init() {
         client = try? Client(dataDir: Self.dataDir.path, deviceName: Self.deviceName)
@@ -97,8 +100,8 @@ final class AppModel: ObservableObject {
         keeper = Task.detached {
             while !Task.isCancelled {
                 guard let current = await MainActor.run(body: { self.session }) else { return }
-                if let reason = current.endReason() {
-                    let notice = takenOverNotice(reason: reason, computer: current.host().name)
+                // The core words the home screen's line ("Pad is using Studio now.").
+                if let notice = current.takenOverNotice() {
                     await MainActor.run {
                         if self.session === current { self.leave(saying: notice) }
                     }
@@ -121,6 +124,9 @@ final class AppModel: ObservableObject {
     }
 
     /// Back to the home screen, which shows `notice`; the session ends.
+    /// Runs on the main actor, also when the keeper calls it while the app
+    /// is in the background: then the USB wait starts only once the app is
+    /// back in the foreground (`setActive(_:)`).
     func leave(saying notice: String = "") {
         keeper?.cancel()
         keeper = nil
@@ -135,10 +141,18 @@ final class AppModel: ObservableObject {
 
     // MARK: USB
 
-    /// While the home screen shows, waits for a paired computer to connect
-    /// over the USB cable (it dials the iPad through usbmuxd).
+    /// The scene came to the foreground (`true`) or left it: only a
+    /// foreground app can take a USB session.
+    func setActive(_ now: Bool) {
+        active = now
+        if now { watchUsb() } else { stopWatching() }
+    }
+
+    /// While the home screen shows in the foreground, waits for a paired
+    /// computer to connect over the USB cable (it dials the iPad through
+    /// usbmuxd).
     func watchUsb() {
-        guard let client, usbWatch == nil, session == nil, !hosts.isEmpty else { return }
+        guard let client, active, usbWatch == nil, session == nil, !hosts.isEmpty else { return }
         let screen = Self.screen()
         usbWatch = Task.detached {
             while !Task.isCancelled {
