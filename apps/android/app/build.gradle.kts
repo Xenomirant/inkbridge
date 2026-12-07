@@ -93,10 +93,11 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
-        // Builds for testers are signed with the project's private key, which
-        // only tag builds on GitHub can read (the "release" environment), see
-        // docs/adr/0012-release-signing.md. Without it, release builds fall back
-        // to the shared development key, so they can't update a tester's install.
+        // The project's private key signs builds for testers (on GitHub, in a
+        // separate job, see docs/adr/0012-release-signing.md). With it set here,
+        // a local release build is signed the same way; without it, release
+        // builds use the shared development key and can't update a tester's
+        // install.
         val releaseStore = System.getenv("INKBRIDGE_KEYSTORE")
         if (releaseStore != null) {
             create("release") {
@@ -113,7 +114,12 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // Tag builds on GitHub stay unsigned here; a separate job signs them.
+            signingConfig = if (System.getenv("INKBRIDGE_UNSIGNED") != null) {
+                null
+            } else {
+                signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            }
         }
     }
 
