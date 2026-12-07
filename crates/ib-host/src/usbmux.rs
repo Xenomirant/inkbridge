@@ -209,12 +209,14 @@ pub(crate) async fn dial(
     device: &Device,
     port: u16,
     local: SocketAddr,
-) -> Result<Arc<AtomicUsize>, MuxError> {
+) -> Result<Relays, MuxError> {
     let mut pairs = Vec::with_capacity(CHANNELS);
+    let mut from = Vec::with_capacity(CHANNELS);
     for _ in 0..CHANNELS {
         let to_device = connect(address, device.id, port).await?;
         let to_host = tokio::net::TcpStream::connect(local).await?;
         to_host.set_nodelay(true)?;
+        from.push(to_host.local_addr()?);
         pairs.push((to_device, to_host));
     }
     let live = Arc::new(AtomicUsize::new(pairs.len()));
@@ -225,7 +227,17 @@ pub(crate) async fn dial(
             live.fetch_sub(1, Ordering::AcqRel);
         });
     }
-    Ok(live)
+    Ok(Relays { live, from })
+}
+
+/// The relays of one dial.
+#[derive(Debug)]
+pub(crate) struct Relays {
+    /// How many are still open.
+    pub live: Arc<AtomicUsize>,
+    /// Where each comes from, as the host's listener sees it: the host
+    /// says by this address why a handshake failed.
+    pub from: Vec<SocketAddr>,
 }
 
 #[cfg(test)]

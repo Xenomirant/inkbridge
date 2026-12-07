@@ -19,11 +19,11 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ib_transport::Fingerprint;
+use ib_transport::{Fingerprint, HandshakeFailure};
 
 use crate::usbmux::{MuxAddress, MuxError};
 
@@ -104,10 +104,128 @@ impl<K: std::hash::Hash + Eq + Copy> Pace<K> {
     }
 }
 
+/// How a dial on a cable went, for [`CableNotes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The tablet refused this host's certificate: it waits for another
+    /// computer.
+    Refused,
+    /// The TLS handshake failed otherwise.
+    Failed(String),
+    /// The handshake went through (a session ran, or the tablet declined
+    /// as busy).
+    Through,
+}
+
+impl Outcome {
+    /// Sums up the handshakes of one dial (several connections): a
+    /// refusal says the most, then any other failure.
+    pub fn of(failures: impl IntoIterator<Item = Option<HandshakeFailure>>) -> Self {
+        let mut outcome = Self::Through;
+        for failure in failures.into_iter().flatten() {
+            match failure {
+                HandshakeFailure::CertificateRefused => return Self::Refused,
+                HandshakeFailure::Other(why) if outcome == Self::Through => {
+                    outcome = Self::Failed(why);
+                }
+                HandshakeFailure::Other(_) => {}
+            }
+        }
+        outcome
+    }
+}
+
+/// A tablet refusing this host is one episode while the refusals keep
+/// coming at least this often: said once.
+pub const REFUSALS_APART: Duration = Duration::from_secs(30);
+
+/// Other handshake failures of one tablet are said at most this often.
+pub const FAILURES_APART: Duration = Duration::from_secs(60);
+
+/// Says at info level why tablets on a cable don't connect, without
+/// saying it at every look (about once a second): that a tablet waits for
+/// another computer once per episode, other handshake failures at most
+/// every [`FAILURES_APART`].
+#[derive(Debug)]
+pub struct CableNotes<K> {
+    notes: Mutex<HashMap<K, Note>>,
+}
+
+#[derive(Debug, Default)]
+struct Note {
+    /// The last refusal of this episode.
+    refused: Option<Instant>,
+    /// When another failure was said last.
+    failed: Option<Instant>,
+}
+
+impl<K> Default for CableNotes<K> {
+    fn default() -> Self {
+        Self {
+            notes: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy> CableNotes<K> {
+    /// Logs what `outcome` of a dial to `device` (called `name` in the
+    /// line) says, if it is news.
+    pub fn note(&self, device: K, name: &str, outcome: &Outcome) {
+        if let Some(line) = self.line(device, name, outcome, Instant::now()) {
+            tracing::info!("{line}");
+        }
+    }
+
+    /// Whether `device` is in an episode of refusing this host.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, device: K) -> bool {
+        self.notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&device)
+            .is_some_and(|n| n.refused.is_some())
+    }
+
+    fn line(&self, device: K, name: &str, outcome: &Outcome, now: Instant) -> Option<String> {
+        let mut notes = self
+            .notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let note = notes.entry(device).or_default();
+        match outcome {
+            Outcome::Refused => {
+                let news = note
+                    .refused
+                    .is_none_or(|t| now.saturating_duration_since(t) >= REFUSALS_APART);
+                note.refused = Some(now);
+                news.then(|| format!("{name} on USB is waiting for another computer"))
+            }
+            Outcome::Failed(why) => {
+                note.refused = None;
+                let due = note
+                    .failed
+                    .is_none_or(|t| now.saturating_duration_since(t) >= FAILURES_APART);
+                due.then(|| {
+                    note.failed = Some(now);
+                    format!("{name} on USB: the connection failed ({why})")
+                })
+            }
+            Outcome::Through => {
+                notes.remove(&device);
+                None
+            }
+        }
+    }
+}
+
 /// What a link may use of the host.
 pub trait LinkHost: Send + Sync {
     /// The host's TLS-over-TCP listener, for links that relay into it.
     fn tcp_addr(&self) -> Option<SocketAddr>;
+
+    /// Why a connection relayed into [`tcp_addr`](Self::tcp_addr) from
+    /// `from` failed its handshake, if it did (asked once).
+    fn tcp_handshake_failure(&self, from: SocketAddr) -> Option<HandshakeFailure>;
 
     /// Dials a tablet listening at `addr` (QUIC), accepting only `tablets`,
     /// and starts its session. `Ok(true)` once a session is handed over.
@@ -144,6 +262,7 @@ pub fn defaults() -> Vec<Arc<dyn CableLink>> {
 pub struct TetherLink {
     tip_shown: AtomicBool,
     pace: Pace<std::net::Ipv4Addr>,
+    notes: CableNotes<std::net::Ipv4Addr>,
 }
 
 impl CableLink for TetherLink {
@@ -170,7 +289,20 @@ impl CableLink for TetherLink {
                     );
                 }
                 let addr = SocketAddr::new(IpAddr::V4(link.tablet), ib_protocol::DEFAULT_PORT);
-                match host.dial(addr, tablets.clone()).await {
+                let name = format!("The tablet at {}", link.tablet);
+                let dialled = host.dial(addr, tablets.clone()).await;
+                match &dialled {
+                    Ok(_) => self.notes.note(link.tablet, &name, &Outcome::Through),
+                    Err(e) => {
+                        let failure = e
+                            .downcast_ref::<ib_transport::TransportError>()
+                            .and_then(ib_transport::TransportError::handshake_failure);
+                        if failure.is_some() {
+                            self.notes.note(link.tablet, &name, &Outcome::of([failure]));
+                        }
+                    }
+                }
+                match dialled {
                     // While a session runs, most tablets reached decline
                     // (busy): look at the other links too, and keep the
                     // log quiet.
@@ -199,9 +331,17 @@ pub struct UsbmuxLink {
     /// Live relays per device: dialled again once a session's are closed.
     /// The session in progress keeps its device's relays live, so that
     /// device isn't dialled.
-    live: Mutex<HashMap<u64, Arc<AtomicUsize>>>,
+    live: Mutex<HashMap<u64, Dialled>>,
     pace: Pace<u64>,
     said_unavailable: AtomicBool,
+    notes: CableNotes<u64>,
+}
+
+/// The relays of a dial to an iPad.
+#[derive(Debug)]
+struct Dialled {
+    relays: crate::usbmux::Relays,
+    serial: String,
 }
 
 impl std::fmt::Debug for UsbmuxLink {
@@ -216,6 +356,12 @@ impl UsbmuxLink {
     /// The port the iPad app listens on for USB sessions.
     pub const IPAD_PORT: u16 = crate::usbmux::IPAD_PORT;
 
+    /// Whether the iPad with usbmuxd's id `device` refuses this host.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, device: u64) -> bool {
+        self.notes.waiting(device)
+    }
+
     pub fn new(address: MuxAddress, port: u16) -> Self {
         Self {
             address,
@@ -223,6 +369,7 @@ impl UsbmuxLink {
             live: Mutex::new(HashMap::new()),
             pace: Pace::default(),
             said_unavailable: AtomicBool::new(false),
+            notes: CableNotes::default(),
         }
     }
 }
@@ -247,16 +394,33 @@ impl CableLink for UsbmuxLink {
                     return;
                 }
             };
-            let busy: HashSet<u64> = {
+            let (busy, ended): (HashSet<u64>, Vec<(u64, Dialled)>) = {
                 let mut live = self
                     .live
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                live.retain(|id, n| {
-                    devices.iter().any(|d| d.id == *id) && n.load(Ordering::Acquire) > 0
-                });
-                live.keys().copied().collect()
+                let ids: Vec<u64> = live.keys().copied().collect();
+                let mut ended = Vec::new();
+                for id in ids {
+                    let open = devices.iter().any(|d| d.id == id)
+                        && live[&id].relays.live.load(Ordering::Acquire) > 0;
+                    if !open && let Some(dialled) = live.remove(&id) {
+                        ended.push((id, dialled));
+                    }
+                }
+                (live.keys().copied().collect(), ended)
             };
+            // Relays that closed: the host says whether the iPad refused it.
+            for (id, dialled) in ended {
+                let failures = dialled
+                    .relays
+                    .from
+                    .iter()
+                    .map(|&from| host.tcp_handshake_failure(from));
+                let outcome = Outcome::of(failures.collect::<Vec<_>>());
+                self.notes
+                    .note(id, &format!("The iPad {}", dialled.serial), &outcome);
+            }
             let due = devices
                 .into_iter()
                 .filter(|d| !busy.contains(&d.id) && self.pace.due(d.id, want.busy()));
@@ -273,7 +437,13 @@ impl CableLink for UsbmuxLink {
                         self.live
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(device.id, relays);
+                            .insert(
+                                device.id,
+                                Dialled {
+                                    relays,
+                                    serial: device.serial.clone(),
+                                },
+                            );
                     }
                     // The app isn't waiting for a USB session.
                     Err(MuxError::Refused) => {}
@@ -350,6 +520,50 @@ mod tests {
         assert_eq!(want.tablets(), [a, b]);
         assert!(want.busy());
         assert!(!Want::Any(vec![a]).busy());
+    }
+
+    /// A tablet that waits for another computer is said once per episode,
+    /// not at every look; other failures at most once a minute.
+    #[test]
+    fn cable_failures_are_said_once_not_every_second() {
+        let notes = CableNotes::<u64>::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let said = |device, outcome: &Outcome, now| notes.line(device, "The iPad X", outcome, now);
+        assert_eq!(
+            said(1, &Outcome::Refused, at(0)).as_deref(),
+            Some("The iPad X on USB is waiting for another computer")
+        );
+        for s in 1..=40 {
+            assert_eq!(said(1, &Outcome::Refused, at(s)), None, "second {s}");
+        }
+        assert!(
+            said(2, &Outcome::Refused, at(40)).is_some(),
+            "another device"
+        );
+        // A gap in the refusals ends the episode; so does a session.
+        assert!(said(1, &Outcome::Refused, at(40) + REFUSALS_APART).is_some());
+        assert_eq!(said(1, &Outcome::Through, at(80)), None);
+        assert!(said(1, &Outcome::Refused, at(81)).is_some());
+
+        let failed = Outcome::Failed("bad record MAC".into());
+        assert_eq!(
+            said(3, &failed, at(0)).as_deref(),
+            Some("The iPad X on USB: the connection failed (bad record MAC)")
+        );
+        assert_eq!(said(3, &failed, at(30)), None);
+        assert!(said(3, &failed, at(0) + FAILURES_APART).is_some());
+    }
+
+    #[test]
+    fn a_refusal_says_the_most_about_a_dial() {
+        let other = || Some(HandshakeFailure::Other("eof".into()));
+        assert_eq!(
+            Outcome::of([other(), Some(HandshakeFailure::CertificateRefused), None]),
+            Outcome::Refused
+        );
+        assert_eq!(Outcome::of([None, other()]), Outcome::Failed("eof".into()));
+        assert_eq!(Outcome::of([None, None]), Outcome::Through);
     }
 
     /// While a session runs, a tablet on the cable answers busy unless its

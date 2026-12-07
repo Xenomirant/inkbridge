@@ -153,6 +153,14 @@ impl HostEndpoint {
         self.tcp.as_ref().map(TcpAcceptor::local_addr)
     }
 
+    /// Why a TCP connection from `remote` failed its TLS handshake or
+    /// preamble, if it did in the last half minute. Asked once: the answer
+    /// is forgotten. For relays into the TCP listener (an iPad's USB
+    /// cable), which see only that the connection closed.
+    pub fn tcp_handshake_failure(&self, remote: SocketAddr) -> Option<crate::HandshakeFailure> {
+        self.tcp.as_ref()?.handshake_failure(remote)
+    }
+
     /// Dials a tablet that listens (USB: the tablet is our gateway, so we
     /// know its address, and outgoing connections need no firewall rule).
     /// Only tablets whose fingerprint is in `paired` are accepted.
@@ -917,6 +925,43 @@ mod tests {
         conn.pen().send(&sample_batch()).unwrap();
         let (batch, _host_conn) = within(server).await.unwrap();
         assert_eq!(batch, sample_batch());
+    }
+
+    /// An iPad on the cable that waits for another computer refuses this
+    /// host's certificate. The relay only sees its connection close; the
+    /// host remembers why, for the relay's address, and tells it once.
+    #[tokio::test]
+    async fn the_host_says_why_a_relayed_tablet_refused_it() {
+        let (host, _host_id, _client, client_id) = pair();
+        let host_addr = host.tcp_addr().expect("TCP listening");
+        let other_computer = Identity::generate().unwrap();
+        let tablet = UsbmuxListener::bind(
+            &client_id,
+            "127.0.0.1:0".parse().unwrap(),
+            other_computer.fingerprint(),
+        )
+        .unwrap();
+        let tablet_addr = tablet.local_addr().unwrap();
+        let refused = tokio::spawn(async move { tablet.accept().await.is_err() });
+        let mut to_tablet = within(tokio::net::TcpStream::connect(tablet_addr))
+            .await
+            .unwrap();
+        let mut to_host = within(tokio::net::TcpStream::connect(host_addr))
+            .await
+            .unwrap();
+        let relay_addr = to_host.local_addr().unwrap();
+        let _ = within(tokio::io::copy_bidirectional(&mut to_tablet, &mut to_host)).await;
+        assert!(
+            within(refused).await.unwrap(),
+            "the tablet refuses this host"
+        );
+        // The host records the failure before it closes the connection,
+        // which is what ended the relay.
+        assert_eq!(
+            host.tcp_handshake_failure(relay_addr),
+            Some(crate::HandshakeFailure::CertificateRefused)
+        );
+        assert_eq!(host.tcp_handshake_failure(relay_addr), None, "told once");
     }
 
     /// Where UDP is blocked QUIC never answers: after its head start the

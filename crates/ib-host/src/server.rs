@@ -1398,6 +1398,10 @@ impl crate::links::LinkHost for Host {
         self.endpoint.tcp_addr()
     }
 
+    fn tcp_handshake_failure(&self, from: SocketAddr) -> Option<ib_transport::HandshakeFailure> {
+        self.endpoint.tcp_handshake_failure(from)
+    }
+
     fn dial<'a>(
         &'a self,
         addr: SocketAddr,
@@ -1652,6 +1656,32 @@ mod tests {
         let conn = within(tablet.accept()).await.unwrap();
         let hello = within(join(&conn, Some(offer.secret))).await.unwrap();
         assert_eq!(hello.transport, ib_protocol::TransportKind::Usb);
+    }
+
+    /// An iPad on the cable that waits for another computer refuses this
+    /// host: the link learns it from the host's TLS listener (and says so
+    /// once in the log).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ipad_waiting_for_another_computer_is_noticed() {
+        let (host, _identity, _addr, _offer) = running_host().await;
+        let dir = std::env::temp_dir().join(format!("ib-ipad-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mux = crate::usbmux::tests::fake_usbmuxd(&dir.join("mux.sock"));
+        let other_computer = Identity::generate().unwrap();
+        let tablet = ib_transport::UsbmuxListener::bind(
+            &Identity::generate().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            other_computer.fingerprint(),
+        )
+        .unwrap();
+        let port = tablet.local_addr().unwrap().port();
+        tokio::spawn(async move { while tablet.accept().await.is_err() {} });
+        let link = Arc::new(crate::links::UsbmuxLink::new(mux, port));
+        host.add_link(link.clone());
+        within(until(|| link.waiting(7))).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A host on a loopback port with pairing open.

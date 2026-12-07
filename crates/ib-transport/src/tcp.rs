@@ -30,7 +30,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::framing::Control;
 use crate::stream::{Closed, RecvHalf, SendHalf, Tls};
-use crate::{Fingerprint, TransportError};
+use crate::{Fingerprint, HandshakeFailure, TransportError};
 
 const TOKEN_LEN: usize = 16;
 type Token = [u8; TOKEN_LEN];
@@ -384,12 +384,46 @@ struct Partial {
 
 type PendingMap = HashMap<(Fingerprint, Token), Partial>;
 
+/// How long the host remembers why a connection's handshake failed, for
+/// whoever brought it there (a relay from the USB cable) to ask.
+const FAILURE_KEPT: Duration = Duration::from_secs(30);
+/// Failures remembered at most: a flood of bad connections can't grow it.
+const FAILURES_KEPT: usize = 64;
+
+/// Why recent connections failed their handshake, by where they came from.
+#[derive(Debug, Default)]
+struct Failures(Mutex<HashMap<SocketAddr, (HandshakeFailure, Instant)>>);
+
+impl Failures {
+    fn record(&self, remote: SocketAddr, failure: HandshakeFailure) {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, (_, at)| at.elapsed() < FAILURE_KEPT);
+        if map.len() < FAILURES_KEPT {
+            map.insert(remote, (failure, Instant::now()));
+        }
+    }
+
+    fn take(&self, remote: SocketAddr) -> Option<HandshakeFailure> {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&remote)
+            .filter(|(_, at)| at.elapsed() < FAILURE_KEPT)
+            .map(|(failure, _)| failure)
+    }
+}
+
 /// Host side: accepts tablets' TCP sessions.
 #[derive(Debug)]
 pub(crate) struct TcpAcceptor {
     sessions: tokio::sync::Mutex<mpsc::Receiver<(Arc<TcpSession>, Fingerprint)>>,
     local: SocketAddr,
     task: tokio::task::JoinHandle<()>,
+    failures: Arc<Failures>,
 }
 
 impl Drop for TcpAcceptor {
@@ -416,12 +450,25 @@ impl TcpAcceptor {
         let listener = TcpListener::from_std(socket.into())?;
         let local = listener.local_addr()?;
         let (tx, rx) = mpsc::channel(4);
-        let task = tokio::spawn(accept_loop(listener, TlsAcceptor::from(config), tx));
+        let failures = Arc::new(Failures::default());
+        let task = tokio::spawn(accept_loop(
+            listener,
+            TlsAcceptor::from(config),
+            tx,
+            failures.clone(),
+        ));
         Ok(Self {
             sessions: tokio::sync::Mutex::new(rx),
             local,
             task,
+            failures,
         })
+    }
+
+    /// Why the connection from `remote` failed its handshake, if it did
+    /// lately (asked once: the answer is forgotten).
+    pub(crate) fn handshake_failure(&self, remote: SocketAddr) -> Option<HandshakeFailure> {
+        self.failures.take(remote)
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -438,6 +485,7 @@ async fn accept_loop(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     sessions: mpsc::Sender<(Arc<TcpSession>, Fingerprint)>,
+    failures: Arc<Failures>,
 ) {
     let pending: Arc<Mutex<PendingMap>> = Arc::default();
     let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING));
@@ -456,17 +504,29 @@ async fn accept_loop(
             continue;
         };
         let (acceptor, pending, sessions) = (acceptor.clone(), pending.clone(), sessions.clone());
+        let failures = failures.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let arrived = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&acceptor, tcp)).await;
+            // Recorded as the handshake fails, so a relay that saw the
+            // connection close can ask why at its next look (see
+            // `HostEndpoint::tcp_handshake_failure`).
             let (tls, peer, channel, token) = match arrived {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
                     tracing::debug!(%remote, "TCP connection refused: {e}");
+                    let failure = e
+                        .handshake_failure()
+                        .unwrap_or_else(|| HandshakeFailure::Other(e.to_string()));
+                    failures.record(remote, failure);
                     return;
                 }
                 Err(_) => {
                     tracing::debug!(%remote, "TCP handshake timed out");
+                    failures.record(
+                        remote,
+                        HandshakeFailure::Other("handshake timed out".into()),
+                    );
                     return;
                 }
             };
