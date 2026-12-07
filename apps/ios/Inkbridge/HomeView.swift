@@ -13,8 +13,16 @@ struct HomeView: View {
                 Text("Inkbridge").font(.largeTitle.bold())
                 Text("Draw on your computer with this iPad and Apple Pencil.")
                     .foregroundStyle(.secondary)
-                if !model.status.isEmpty {
-                    Text(model.status).foregroundStyle(.tint)
+                if !model.status.isEmpty || model.busy {
+                    HStack(spacing: 12) {
+                        if model.busy { ProgressView() }
+                        Text(model.status).foregroundStyle(.tint)
+                        if model.busy {
+                            Spacer()
+                            Button("Cancel", role: .cancel) { model.cancelConnecting() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 }
                 ForEach(model.hosts, id: \.fingerprint) { host in
                     Button { model.connect(to: host) } label: {

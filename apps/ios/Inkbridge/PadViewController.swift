@@ -34,6 +34,10 @@ final class PadViewController: UIViewController {
     /// The stroke drawn on the iPad at once, until the computer's arrives.
     private lazy var ink = InkView(trail: InkTrail(session: session, enabled: model?.client?.inkPreview() ?? true))
     private let inkButton = UIButton(type: .system)
+    /// Over the pad while the connection is lost: which computer the app
+    /// tries again, and Cancel.
+    private let reconnectPanel = UIStackView()
+    private let reconnectLabel = UILabel()
 
     /// Pen and fingers, handled by the core like on every client.
     private lazy var input = PenInput(session: session)
@@ -72,6 +76,7 @@ final class PadViewController: UIViewController {
             view.addSubview(ink)
         }
         setUpToolbar()
+        setUpReconnectPanel()
         view.addSubview(keyInput)
 
         view.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
@@ -251,9 +256,13 @@ extension PadViewController {
         guard session.isConnected() else {
             // The app's keeper reconnects and brings a new pad, unless
             // another tablet took the computer over.
-            statusLabel.text = session.endReason() ?? "Connection lost, reconnecting…"
+            let reason = session.endReason()
+            statusLabel.text = reason ?? "Connection lost"
+            reconnectLabel.text = "Connection lost. Reconnecting to \(session.host().name)…"
+            reconnectPanel.isHidden = reason != nil
             return
         }
+        reconnectPanel.isHidden = true
         let host = session.host()
         layoutArea() // follows the computer's region
         screenButton.isHidden = session.displays().count < 2
@@ -312,6 +321,37 @@ extension PadViewController {
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
             toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8)
+        ])
+    }
+
+    private func setUpReconnectPanel() {
+        reconnectLabel.font = .preferredFont(forTextStyle: .headline)
+        reconnectLabel.textColor = .label
+        reconnectLabel.numberOfLines = 0
+        reconnectLabel.textAlignment = .center
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.startAnimating()
+        var config = UIButton.Configuration.bordered()
+        config.title = "Cancel"
+        // Stops reconnecting and goes back to the computers.
+        let cancel = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in self?.model?.leave() })
+        for item in [spinner, reconnectLabel, cancel] as [UIView] {
+            reconnectPanel.addArrangedSubview(item)
+        }
+        reconnectPanel.axis = .vertical
+        reconnectPanel.alignment = .center
+        reconnectPanel.spacing = 14
+        reconnectPanel.layoutMargins = UIEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+        reconnectPanel.isLayoutMarginsRelativeArrangement = true
+        reconnectPanel.backgroundColor = UIColor(white: 0.08, alpha: 0.85)
+        reconnectPanel.layer.cornerRadius = 16
+        reconnectPanel.isHidden = true
+        reconnectPanel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(reconnectPanel)
+        NSLayoutConstraint.activate([
+            reconnectPanel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            reconnectPanel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            reconnectPanel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8)
         ])
     }
 
