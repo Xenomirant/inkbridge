@@ -340,11 +340,13 @@ Step 4 done: several sessions, behind the host setting "Several tablets at once"
 `settings.json`, `inkbridge-host --several-tablets` / `--max-tablets N`). It is off by default until
 step 5 has measured two tablets (decision 7): then the host keeps one session and the take-over of
 ADR-0013, as before. On, the limit is 2 unless set.
-- The server keeps a session map keyed by fingerprint (`ib-host/src/server.rs`). Each session has
-  its own connection, control loop, video pipeline, display choice, pen session id, status entry
-  and round trip. The pen thread with its arbiter, the display model, the pairing store and the
+- The server keeps a session map keyed by fingerprint (`ib-host/src/server.rs`). Each session runs
+  on a task of its own, with its own connection, control loop, video pipeline, display choice, pen
+  session id, status entry and round trip. What a session waits for (an extra screen appearing,
+  capture opening or stopping) runs through `block_in_place`, so it holds up no other session. The pen thread with its arbiter, the display model, the pairing store and the
   cable links are shared. `admit` gets the limit, and each session's last pen contact (one atomic
-  store per touching batch, on the network task, not the pen thread).
+  store per touching batch, on the network task after the batch went to the pen thread). A tablet
+  that answers `InUse` with `TakeOver` replaces the tablet it was told about, if that one still runs.
 - `HostStatus::tablets` lists the tablets in session (`tablet()` gives the first). The window lists
   each with its link and round trip, the tray's menu line names each, and each one that connects
   gets a notification.
@@ -357,8 +359,10 @@ ADR-0013, as before. On, the limit is 2 unless set.
   main display's one stream may be free now) and sets up touch for the picture. Nothing watches for
   displays plugged in or out: an unplugged display is noticed at the next change by another session,
   or when the tablet chooses again.
-- Without a hardware encoder, a software encoder made while another runs gets a 1280×720 pixel
-  budget and 30 fps (decision 6). Hardware encoders are not limited.
+- Without a hardware encoder, while two software encoders run, the one that started later gets a
+  1280×720 pixel budget and 30 fps (decision 6). A pipeline keeps its place when it rebuilds its
+  encoder for a new region, and a reduced one goes back to the full size and 60 fps within a second
+  once it runs alone. Hardware encoders are not limited.
 - Linux on Wayland: one session at a time captures the main portal stream. A second session on the
   main display has no picture until it chooses another display (the extra screen) or the first
   leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
@@ -368,7 +372,11 @@ Tested on loopback with fake tablets: two tablets in session at once, both with 
 fake screen and both pens injected through the real pen thread in turn; one more tablet whose user
 asks takes over the session whose pen touched longest ago, and an automatic connection is told
 that tablet's name; the cable wants with room; a menu index outside the list sent; the setting's
-defaults. Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
+defaults; a session whose capture takes long to open while another tablet connects and answers a
+Ping; on a fake display model, a choice resolved by id after a display was unplugged, a taken extra
+screen moving the other tablet to the main display, and on a main display of one stream, touch and
+the picture following when the first tablet leaves; a reduced software encoder full again once
+alone. Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
 
