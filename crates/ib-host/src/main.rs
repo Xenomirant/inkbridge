@@ -1,12 +1,15 @@
 //! `inkbridge-host`: the host on the command line (the tray app runs the
 //! same [`ib_host::service::Service`]).
 //!
-//! Usage: `inkbridge-host [--port N] [--pair] [--display N] [--extend] [--fake-sink]`,
+//! Usage: `inkbridge-host [--port N] [--pair] [--display N] [--extend] [--several-tablets] [--fake-sink]`,
 //! `--list-paired`, `--forget N|all`, `--adb` (USB through adb reverse)
 //! - `--pair`: open pairing even if tablets are already paired;
 //! - `--display N`: show and draw on display N of `--list-displays`;
 //! - `--extend`: macOS: the tablet is an extra screen, not a copy of one;
 //!   with `--sharp` it is shaped so the tablet shows it pixel for pixel;
+//! - `--several-tablets`: up to two tablets in session at once, each with its
+//!   own picture, one pen drawing at a time (`--max-tablets N` for another
+//!   limit); otherwise a tablet takes the computer over from the other;
 //! - `--fake-sink`: log pen events instead of injecting them (testing).
 
 use ib_host::service::{Service, ServiceOptions};
@@ -27,17 +30,25 @@ struct Args {
     /// Advanced: keep `adb reverse` set up so a tablet on a USB cable
     /// connects through it.
     adb: bool,
+    /// Several tablets at once, up to this many.
+    several_tablets: Option<usize>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
+    parse(std::env::args().skip(1))
+}
+
+/// The arguments in `it`; the ones that are a command of their own run it
+/// and exit.
+fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Args> {
     let mut args = Args {
         port: DEFAULT_PORT,
         force_pairing: false,
         fake_sink: false,
         display: None,
         adb: false,
+        several_tablets: None,
     };
-    let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--port" => {
@@ -47,6 +58,20 @@ fn parse_args() -> anyhow::Result<Args> {
                     .parse()?;
             }
             "--pair" => args.force_pairing = true,
+            "--several-tablets" => {
+                args.several_tablets = Some(
+                    args.several_tablets
+                        .unwrap_or(ib_host::service::DEFAULT_MAX_TABLETS),
+                );
+            }
+            "--max-tablets" => {
+                let n: usize = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--max-tablets needs a number"))?
+                    .parse()?;
+                anyhow::ensure!(n >= 1, "--max-tablets needs at least 1");
+                args.several_tablets = Some(n);
+            }
             "--adb" => args.adb = true,
             "--display" => {
                 args.display = Some(
@@ -101,29 +126,35 @@ fn parse_args() -> anyhow::Result<Args> {
             "--setup-uinput" => std::process::exit(run_uinput(true)),
             "--remove-uinput-setup" => std::process::exit(run_uinput(false)),
             "-h" | "--help" => {
-                println!(
-                    "inkbridge-host [--port N] [--pair] [--display N] [--extend] [--fake-sink]\n\
-                     inkbridge-host --extend [--sharp]   macOS: use the tablet as an extra screen (also in its Screen menu);\n\
-                     \x20                                  --sharp: pixel for pixel on the tablet, with thin bars\n\
-                     inkbridge-host --list-displays      number the connected displays for --display\n\
-                     inkbridge-host --adb                USB without tethering (macOS, or tethering off): needs adb and USB debugging\n\
-                     inkbridge-host --list-paired        list the paired tablets (forgotten after 90 days unused)\n\
-                     inkbridge-host --forget N|all       unpair tablet N of --list-paired, or every tablet\n\
-                     inkbridge-host --install-virtual-display  Windows: let the tablet be an extra screen (third-party driver, asks for admin once)\n\
-                     inkbridge-host --remove-virtual-display   Windows: undo --install-virtual-display\n\
-                     inkbridge-host --detach-virtual-display   Windows: take the virtual monitor off the desktop (if it was left on)\n\
-                     inkbridge-host --fix-usb-routing    keep internet traffic off USB-tethered tablets (asks for admin once)\n\
-                     inkbridge-host --undo-usb-routing   restore Windows' automatic routing for them\n\
-                     inkbridge-host --setup-uinput       Linux: allow pen pressure via a virtual tablet (asks for admin once)\n\
-                     inkbridge-host --remove-uinput-setup  Linux: undo --setup-uinput\n\
-                     inkbridge-host --self-test [REPORT]  Linux: check encoder, screen sharing and pointer; write a report"
-                );
+                print_help();
                 std::process::exit(0);
             }
             other => anyhow::bail!("unknown argument: {other}"),
         }
     }
     Ok(args)
+}
+
+fn print_help() {
+    println!(
+        "inkbridge-host [--port N] [--pair] [--display N] [--extend] [--several-tablets] [--fake-sink]\n\
+         inkbridge-host --extend [--sharp]   macOS: use the tablet as an extra screen (also in its Screen menu);\n\
+         \x20                                  --sharp: pixel for pixel on the tablet, with thin bars\n\
+         inkbridge-host --several-tablets    up to two tablets at once, each with its own picture, one pen drawing at a time\n\
+         inkbridge-host --max-tablets N      up to N tablets at once (implies --several-tablets)\n\
+         inkbridge-host --list-displays      number the connected displays for --display\n\
+         inkbridge-host --adb                USB without tethering (macOS, or tethering off): needs adb and USB debugging\n\
+         inkbridge-host --list-paired        list the paired tablets (forgotten after 90 days unused)\n\
+         inkbridge-host --forget N|all       unpair tablet N of --list-paired, or every tablet\n\
+         inkbridge-host --install-virtual-display  Windows: let the tablet be an extra screen (third-party driver, asks for admin once)\n\
+         inkbridge-host --remove-virtual-display   Windows: undo --install-virtual-display\n\
+         inkbridge-host --detach-virtual-display   Windows: take the virtual monitor off the desktop (if it was left on)\n\
+         inkbridge-host --fix-usb-routing    keep internet traffic off USB-tethered tablets (asks for admin once)\n\
+         inkbridge-host --undo-usb-routing   restore Windows' automatic routing for them\n\
+         inkbridge-host --setup-uinput       Linux: allow pen pressure via a virtual tablet (asks for admin once)\n\
+         inkbridge-host --remove-uinput-setup  Linux: undo --setup-uinput\n\
+         inkbridge-host --self-test [REPORT]  Linux: check encoder, screen sharing and pointer; write a report"
+    );
 }
 
 /// Prints an error, if any; the exit code for it.
@@ -302,6 +333,10 @@ async fn main() -> anyhow::Result<()> {
         fake_sink: args.fake_sink,
         config_dir: None,
         runner: ib_host::Runner::Cli,
+        several_tablets: args.several_tablets.is_some(),
+        max_tablets: args
+            .several_tablets
+            .unwrap_or(ib_host::service::DEFAULT_MAX_TABLETS),
     })?;
     if args.force_pairing || service.host().paired_count().await == 0 {
         show_offer(
@@ -318,7 +353,7 @@ async fn main() -> anyhow::Result<()> {
     let mut last = HostStatus::default();
     loop {
         let now = status.borrow_and_update().clone();
-        if last.pairing_open && !now.pairing_open && now.tablet.is_some() {
+        if last.pairing_open && !now.pairing_open && now.tablet().is_some() {
             println!("Paired. Pairing is now closed.");
         }
         print_problems(&last, &now);
@@ -343,6 +378,26 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ib_host::{HostProblem, Runner};
+
+    /// "Several tablets at once" is off unless asked for; on, it allows two
+    /// tablets, or the number given.
+    #[test]
+    fn several_tablets_are_asked_for_on_the_command_line() {
+        let parsed = |a: &[&str]| parse(a.iter().map(|s| (*s).to_owned()));
+        assert_eq!(parsed(&[]).unwrap().several_tablets, None);
+        assert_eq!(
+            parsed(&["--several-tablets"]).unwrap().several_tablets,
+            Some(2)
+        );
+        assert_eq!(
+            parsed(&["--max-tablets", "3", "--several-tablets"])
+                .unwrap()
+                .several_tablets,
+            Some(3)
+        );
+        assert!(parsed(&["--max-tablets", "0"]).is_err());
+        assert!(parsed(&["--max-tablets"]).is_err());
+    }
 
     /// Each problem is printed once, when it appears, with its fix.
     #[test]

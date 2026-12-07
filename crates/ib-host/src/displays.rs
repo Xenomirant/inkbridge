@@ -365,6 +365,28 @@ impl Displays {
         Ok(display)
     }
 
+    /// Makes display `id` the one `owner` shows, if it is still among
+    /// those it can choose from (it was listed to the tablet before, and
+    /// may have gone since). The caller restarts its capture and tells the
+    /// pen thread.
+    pub fn switch_to(&self, owner: Owner, id: u64) -> anyhow::Result<Display> {
+        let index = self
+            .for_tablet(owner)
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or_else(|| anyhow::anyhow!("that display is no longer there"))?;
+        self.switch(owner, index)
+    }
+
+    /// Whether `owner` may go on showing `shown` (its id, `None`: the main
+    /// display): it is still the display its choice says and still listed
+    /// for it. Another tablet taking its extra screen, or the display going
+    /// away, ends that.
+    pub fn still_shows(&self, owner: Owner, shown: Option<u64>) -> bool {
+        let chosen = self.chosen(owner);
+        chosen == shown && chosen.is_none_or(|id| self.for_tablet(owner).iter().any(|d| d.id == id))
+    }
+
     /// `--display`: tablets start on the display at `index` of
     /// [`all`](Self::all), whatever they showed last.
     pub fn set_default_display(&self, index: usize) -> anyhow::Result<Display> {
@@ -511,11 +533,12 @@ impl Displays {
 
     /// Makes `owner` an extra display as `wanted` describes, or changes
     /// the existing one to that (rotated, another kind or size). Another
-    /// tablet that was the extra screen is moved to the main display here
-    /// only: its running session keeps capturing the extra screen until
-    /// it is restarted (not done yet, one session runs at a time). Returns
-    /// its position in [`for_tablet`](Self::for_tablet); the caller
-    /// switches to it.
+    /// tablet that was the extra screen is moved to the main display in
+    /// this model; its running session learns it from
+    /// [`still_shows`](Self::still_shows) once the server tells it the
+    /// displays changed, and restarts its capture there. Returns its
+    /// position in [`for_tablet`](Self::for_tablet); the caller switches
+    /// to it.
     pub fn extend(&self, owner: Owner, wanted: ExtraScreen) -> anyhow::Result<usize> {
         let (width, height) = wanted.area;
         anyhow::ensure!(width > 0 && height > 0, "the tablet's size isn't known yet");
@@ -1116,12 +1139,13 @@ mod tests {
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
         let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
-        d.switch(A, index).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
         d.set_extend_wanted(A, true);
         assert!(
             d.extra_taken(B),
             "A is in session: B doesn't take it on its own"
         );
+        assert!(d.still_shows(A, Some(extra)));
 
         let index = d.extend(B, wanted((2560, 1600), false)).unwrap();
         d.switch(B, index).unwrap();
@@ -1131,9 +1155,36 @@ mod tests {
         assert_eq!(d.chosen(A), None, "A moves to the main display");
         assert!(!d.extend_wanted(A));
         assert_eq!(d.current(A), 0);
+        // A's running session, still on the extra screen, must move.
+        assert!(!d.still_shows(A, Some(extra)));
+        assert!(d.still_shows(A, None));
+        assert!(d.still_shows(B, Some(extra)));
         // A leaving doesn't remove B's extra screen.
         d.stop_extending(A);
         assert!(d.extra_screen(B).is_some());
+    }
+
+    /// A tablet's menu entry is resolved by the display's id, not its
+    /// place in today's list: a display unplugged since the list was sent
+    /// is refused, and the tablet showing it must move.
+    #[test]
+    fn a_display_chosen_from_an_old_list_is_found_by_its_id() {
+        let fake = Fake::default();
+        fake.plugged.lock().unwrap().push((SECOND, (1920, 1080)));
+        fake.plugged.lock().unwrap().push((3, (1280, 1024)));
+        let plugged = fake.plugged.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        assert_eq!(d.switch_to(A, 3).unwrap().id, 3);
+        assert!(d.still_shows(A, Some(3)));
+        // The second display goes: the third is still found by its id.
+        plugged.lock().unwrap().retain(|p| p.0 != SECOND);
+        assert_eq!(d.switch_to(B, 3).unwrap().id, 3);
+        plugged.lock().unwrap().retain(|p| p.0 != 3);
+        assert!(!d.still_shows(A, Some(3)), "unplugged");
+        assert!(d.switch_to(A, 3).is_err());
     }
 
     #[test]

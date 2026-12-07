@@ -1,9 +1,10 @@
 //! Cable links: what brings a tablet on a USB cable to this host. One
 //! loop in the server decides whom to reach (any paired tablet while no
-//! session runs; while one runs, the other tablets, in case their user asks
-//! for the computer, and the current tablet when its Wi-Fi session could
-//! move onto the cable) and asks each link; how a link reaches a tablet is
-//! its own:
+//! session runs; while sessions run, the tablets not in session, which
+//! start a session beside them while the host has room and take one over
+//! when their user asks, and the tablets in session whose Wi-Fi session
+//! could move onto the cable) and asks each link; how a link reaches a
+//! tablet is its own:
 //!
 //! - [`TetherLink`]: Android USB tethering; the host dials the tablet's
 //!   address on the tethering network (QUIC).
@@ -37,18 +38,20 @@ pub const BUSY_REDIAL: Duration = Duration::from_secs(3);
 pub enum Want {
     /// No session runs: any of these paired tablets.
     Any(Vec<Fingerprint>),
-    /// A tablet's session runs.
+    /// Sessions run.
     Busy {
-        /// The other paired tablets: one whose user asks for the computer
-        /// takes it over, the others answer busy. Dialled at most every
-        /// [`BUSY_REDIAL`].
+        /// The paired tablets not in session. While the host has room
+        /// (several tablets at once), they start a session beside the
+        /// others; when it is full, one whose user asks for the computer
+        /// takes a session over and the others answer busy. Dialled at
+        /// most every [`BUSY_REDIAL`].
         others: Vec<Fingerprint>,
-        /// The tablet in session while its session runs over the network,
-        /// to move it onto the cable. Paced like the others.
-        upgrade: Option<Fingerprint>,
-        /// Where the session in progress comes from: the cable it runs
-        /// on is not dialled.
-        current: IpAddr,
+        /// The tablets in session over the network, to move them onto the
+        /// cable. Paced like the others.
+        upgrade: Vec<Fingerprint>,
+        /// Where the sessions in progress come from: the cables they run
+        /// on are not dialled.
+        sessions: Vec<IpAddr>,
     },
 }
 
@@ -294,7 +297,7 @@ impl CableLink for TetherLink {
                 return;
             }
             for link in crate::usb::tether_links() {
-                let session_here = matches!(want, Want::Busy { current, .. } if *current == IpAddr::V4(link.tablet));
+                let session_here = matches!(want, Want::Busy { sessions, .. } if sessions.contains(&IpAddr::V4(link.tablet)));
                 if session_here || !self.pace.due(link.tablet, want.busy()) {
                     continue;
                 }
@@ -529,14 +532,17 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_host_wants_the_other_tablets_and_the_current_one_to_upgrade() {
-        let (a, b) = (fingerprint(), fingerprint());
+    fn a_busy_host_wants_the_other_tablets_and_those_in_session_to_upgrade() {
+        let (a, b, c) = (fingerprint(), fingerprint(), fingerprint());
         let want = Want::Busy {
             others: vec![a],
-            upgrade: Some(b),
-            current: IpAddr::from([192, 168, 1, 20]),
+            upgrade: vec![b, c],
+            sessions: vec![
+                IpAddr::from([192, 168, 1, 20]),
+                IpAddr::from([192, 168, 1, 21]),
+            ],
         };
-        assert_eq!(want.tablets(), [a, b]);
+        assert_eq!(want.tablets(), [a, b, c]);
         assert!(want.busy());
         assert!(!Want::Any(vec![a]).busy());
     }

@@ -36,6 +36,29 @@ pub struct ServiceOptions {
     pub config_dir: Option<PathBuf>,
     /// Who runs the host, for the fixes of [`HostStatus::problems`].
     pub runner: Runner,
+    /// "Several tablets at once" (ADR-0014): up to [`max_tablets`] tablets
+    /// in session, each with its own picture, one pen drawing at a time.
+    /// Off: one tablet, which another takes the computer over from.
+    ///
+    /// [`max_tablets`]: Self::max_tablets
+    pub several_tablets: bool,
+    /// How many tablets at once while `several_tablets` is on.
+    pub max_tablets: usize,
+}
+
+/// Tablets at once while "Several tablets at once" is on, unless set.
+pub const DEFAULT_MAX_TABLETS: usize = 2;
+
+impl ServiceOptions {
+    /// Tablets in session at once: one while "Several tablets at once" is
+    /// off.
+    pub fn max_sessions(&self) -> usize {
+        if self.several_tablets {
+            self.max_tablets.max(1)
+        } else {
+            1
+        }
+    }
 }
 
 impl Default for ServiceOptions {
@@ -47,6 +70,8 @@ impl Default for ServiceOptions {
             fake_sink: false,
             config_dir: None,
             runner: Runner::default(),
+            several_tablets: false,
+            max_tablets: DEFAULT_MAX_TABLETS,
         }
     }
 }
@@ -148,9 +173,16 @@ impl Service {
             keyboard,
             touch,
             video: platform::video_supported(),
+            max_sessions: options.max_sessions(),
         };
         let host = Host::with_problems(identity, config, store, pen_tx.clone(), problems.clone())?;
-        tracing::info!(addr = %host.local_addr()?, ?region, config = %dir.display(), "host listening");
+        tracing::info!(
+            addr = %host.local_addr()?,
+            ?region,
+            config = %dir.display(),
+            tablets_at_once = options.max_sessions(),
+            "host listening"
+        );
         // Cable links: tethering and iPads (usbmuxd) need no setup.
         for link in crate::links::defaults() {
             host.add_link(link);
@@ -338,7 +370,7 @@ mod tests {
         .unwrap();
         assert_eq!(service.config_dir(), dir);
         let mut status = service.status();
-        assert_eq!(status.borrow().tablet, None);
+        assert_eq!(status.borrow().tablets, []);
         assert_eq!(status.borrow().problems, [], "the fake pen works");
         let offer = service.open_pairing().await.unwrap();
         assert!(offer.to_uri().starts_with("inkbridge:pair?"));
@@ -352,6 +384,31 @@ mod tests {
             "identity kept in the test's folder"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Several tablets at once" is off by default: one tablet, which
+    /// another takes the computer over from (ADR-0013). On, the limit is
+    /// two unless set.
+    #[test]
+    fn several_tablets_are_off_by_default_and_two_when_on() {
+        let off = ServiceOptions::default();
+        assert!(!off.several_tablets);
+        assert_eq!(off.max_sessions(), 1);
+        let on = ServiceOptions {
+            several_tablets: true,
+            ..ServiceOptions::default()
+        };
+        assert_eq!(on.max_sessions(), 2);
+        let three = ServiceOptions {
+            max_tablets: 3,
+            ..on.clone()
+        };
+        assert_eq!(three.max_sessions(), 3);
+        let off_with_a_limit = ServiceOptions {
+            several_tablets: false,
+            ..three
+        };
+        assert_eq!(off_with_a_limit.max_sessions(), 1);
     }
 
     /// adb wanted but missing: the host starts without the adb link.

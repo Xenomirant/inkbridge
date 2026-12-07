@@ -139,9 +139,8 @@ async fn status_view(state: &AppState) -> Result<StatusView, String> {
     Ok(StatusView {
         computer,
         tablet: status
-            .tablet
-            .as_ref()
-            .map(|t| tablet_view(t, host.tablet_rtt())),
+            .tablet()
+            .map(|t| tablet_view(t, host.tablet_rtt(t.fingerprint))),
         pairing_open: status.pairing_open,
         paired,
         problems: status.problems.iter().map(problem_view).collect(),
@@ -409,7 +408,7 @@ fn toggle_window(app: &AppHandle) {
 
 /// One line for the tray's menu.
 fn summary(status: &HostStatus) -> String {
-    let line = match &status.tablet {
+    let line = match status.tablet() {
         Some(t) => format!(
             "Connected: {} ({})",
             t.name,
@@ -531,7 +530,7 @@ fn follow_status(app: AppHandle) {
             };
             let _ = tray.set_tooltip(Some(tooltip(&now, limit)));
             let _ = status_item.set_text(summary(&now));
-            let connected = now.tablet.is_some();
+            let connected = now.tablet().is_some();
             if last_connected != Some(connected) {
                 let _ = tray.set_icon(tray_icon(connected));
                 last_connected = Some(connected);
@@ -551,9 +550,9 @@ fn follow_status(app: AppHandle) {
 /// A short system notification when a tablet connects or pairs.
 fn notify_change(app: &AppHandle, before: &HostStatus, now: &HostStatus) {
     use tauri_plugin_notification::NotificationExt;
-    let Some(tablet) = &now.tablet else { return };
+    let Some(tablet) = now.tablet() else { return };
     let paired = before.pairing_open && !now.pairing_open;
-    let connected = before.tablet.as_ref().map(|t| &t.name) != Some(&tablet.name);
+    let connected = before.tablet().map(|t| &t.name) != Some(&tablet.name);
     let body = if paired {
         format!("{} is paired with this computer.", tablet.name)
     } else if connected {
