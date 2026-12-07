@@ -124,6 +124,9 @@ struct Admitted {
     take_over: bool,
     /// It was asked whether it takes over (protocol 0.6).
     asked: bool,
+    /// The tablet named to it in that question, which it takes over if
+    /// its user agrees.
+    named: Option<ib_transport::Fingerprint>,
     /// When its time to authenticate and answer runs out.
     deadline: tokio::time::Instant,
 }
@@ -135,6 +138,7 @@ impl Admitted {
             fingerprint: self.conn.peer_fingerprint(),
             explicit: self.take_over,
             can_ask: !self.asked && self.hello.version.minor >= ib_protocol::TAKE_OVER_MINOR,
+            named: self.named,
         }
     }
 }
@@ -1048,6 +1052,7 @@ impl Host {
                 take_over: newly_paired,
                 newly_paired,
                 asked: false,
+                named: None,
                 deadline,
             })
             .await
@@ -1058,8 +1063,8 @@ impl Host {
     }
 
     /// If the host is full, asks a tablet of protocol 0.6 or later whether
-    /// it takes over from the session whose pen was used longest ago.
-    /// `None` if it declined; older apps can't be asked and are placed as
+    /// it takes over from the session whose pen was used longest ago; if
+    /// it does, that session is the one it replaces. `None` if it declined; older apps can't be asked and are placed as
     /// they are.
     async fn ask(&self, mut admitted: Admitted) -> anyhow::Result<Option<Admitted>> {
         let in_session = self.in_session();
@@ -1072,6 +1077,7 @@ impl Host {
             return Ok(Some(admitted));
         };
         admitted.asked = true;
+        admitted.named = Some(by);
         if ib_session::host_ask_take_over(&mut admitted.ctl, &other).await? {
             admitted.take_over = true;
             return Ok(Some(admitted));

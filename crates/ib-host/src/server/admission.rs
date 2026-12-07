@@ -32,6 +32,10 @@ pub(super) struct Newcomer {
     /// It can still be asked whether it takes over: its app speaks
     /// protocol 0.6 or later and wasn't asked in this connection.
     pub can_ask: bool,
+    /// The tablet it was told it would take over (`InUse`), if it was:
+    /// that one goes if it still runs, even if another pen was used longer
+    /// ago since.
+    pub named: Option<Fingerprint>,
 }
 
 /// What the host does with a [`Newcomer`].
@@ -51,7 +55,7 @@ pub(super) enum Admission {
 pub(super) enum Refusal {
     /// Told who is using the computer (`InUse`): the tablet whose session
     /// it would take over. If it answers `TakeOver`, it is admitted again
-    /// as explicit.
+    /// as explicit, naming that tablet.
     InUse(Fingerprint),
     /// Turned away as `Busy`: its app can't be asked (before protocol
     /// 0.6), or it was asked already.
@@ -80,7 +84,10 @@ pub(super) fn admit(
         return Admission::Start;
     };
     if newcomer.explicit {
-        Admission::Replace(lru.fingerprint)
+        let named = newcomer
+            .named
+            .filter(|n| sessions.iter().any(|s| s.fingerprint == *n));
+        Admission::Replace(named.unwrap_or(lru.fingerprint))
     } else if newcomer.can_ask {
         Admission::Refuse(Refusal::InUse(lru.fingerprint))
     } else {
@@ -116,6 +123,7 @@ mod tests {
             fingerprint: tablet(n),
             explicit: true,
             can_ask: false,
+            named: None,
         }
     }
 
@@ -125,6 +133,7 @@ mod tests {
             fingerprint: tablet(n),
             explicit: false,
             can_ask: true,
+            named: None,
         }
     }
 
@@ -134,6 +143,7 @@ mod tests {
             fingerprint: tablet(n),
             explicit: false,
             can_ask: false,
+            named: None,
         }
     }
 
@@ -304,6 +314,25 @@ mod tests {
             admit(&running, &explicit(4), 3),
             Admission::Replace(tablet(2))
         );
+    }
+
+    /// The user agreed to take over the tablet named in `InUse`: that one
+    /// goes, even if another pen was used longer ago since; if it left
+    /// meanwhile, the pen used longest ago goes.
+    #[test]
+    fn the_tablet_named_to_the_user_goes() {
+        // Tablet 1 was named; tablet 2's pen has been idle longer since.
+        let running = sessions(&[(1, 0, Some(30)), (2, 10, Some(20))]);
+        let agreed = Newcomer {
+            named: Some(tablet(1)),
+            ..explicit(3)
+        };
+        assert_eq!(admit(&running, &agreed, 2), Admission::Replace(tablet(1)));
+        let gone = Newcomer {
+            named: Some(tablet(9)),
+            ..explicit(3)
+        };
+        assert_eq!(admit(&running, &gone, 2), Admission::Replace(tablet(2)));
     }
 
     #[test]
