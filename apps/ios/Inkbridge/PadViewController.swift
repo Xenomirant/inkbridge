@@ -18,8 +18,10 @@ struct PadView: UIViewControllerRepresentable {
 /// - Pencil: every coalesced touch becomes a sample (240 Hz on Pencil 2
 ///   and Pro), with pressure, tilt from altitude/azimuth, and barrel roll on
 ///   Pencil Pro. Hover (iPads that support it) moves the pointer.
-/// - Two fingers scroll; pinching sends the fingers, which the computer
-///   turns into its own zoom where it can.
+/// - Where the computer takes real touch and no pen was near for a second,
+///   fingers touch it as its own screen ("Touch" button, on by default).
+///   Otherwise two fingers scroll; pinching sends the fingers, which the
+///   computer turns into its own zoom where it can.
 /// - The picture keeps the computer's aspect; pen positions are relative to
 ///   it, as on Android.
 final class PadViewController: UIViewController {
@@ -38,6 +40,7 @@ final class PadViewController: UIViewController {
     /// tries again, and Cancel.
     private let reconnectPanel = UIStackView()
     private let reconnectLabel = UILabel()
+    private var touchButton = UIButton(type: .system)
 
     /// Pen and fingers, handled by the core like on every client.
     private lazy var input = PenInput(session: session)
@@ -78,6 +81,7 @@ final class PadViewController: UIViewController {
         setUpToolbar()
         setUpReconnectPanel()
         view.addSubview(keyInput)
+        input.setFingerTouch(on: model?.client?.fingerTouch() ?? true)
 
         view.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
 
@@ -264,6 +268,7 @@ extension PadViewController {
         layoutArea() // follows the computer's region
         screenButton.isHidden = session.displays().count < 2
         keysButton.isHidden = !session.keyboardAvailable()
+        touchButton.isHidden = !session.nativeTouch()
         let line = session.hasVideo()
             ? PadLine.status(host: host.name, usb: host.usb, latency: session.latency(), detailed: detailed)
             : PadLine.status(host: host.name, rttUs: session.rttUs())
@@ -291,13 +296,17 @@ extension PadViewController {
         inkButton.isHidden = !session.hasVideo()
         showInkChoice()
         inkButton.addAction(UIAction { [weak self] _ in self?.toggleInk() }, for: .touchUpInside)
+        // One-finger touch while no pen is near: shown where the computer takes real touch.
+        touchButton = chip("Touch") { [weak self] in self?.showTouchChoice(toggle: true) }
+        touchButton.isHidden = !session.nativeTouch()
+        showTouchChoice()
         keysButton.setTitle("Keys", for: .normal)
         keysButton.addAction(UIAction { [weak self] _ in self?.toggleKeyboard() }, for: .touchUpInside)
         statusLabel.font = .preferredFont(forTextStyle: .footnote)
         statusLabel.textColor = .secondaryLabel
         statusLabel.isUserInteractionEnabled = true
         statusLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleDetail)))
-        for item in [back, inkButton, screenButton, keysButton, statusLabel] as [UIView] {
+        for item in [back, inkButton, touchButton, screenButton, keysButton, statusLabel] as [UIView] {
             toolbar.addArrangedSubview(item)
         }
         toolbar.axis = .horizontal
@@ -359,6 +368,17 @@ extension PadViewController {
     private func showInkChoice() {
         let enabled = model?.client?.inkPreview() ?? true
         inkButton.tintColor = enabled ? view.tintColor : .secondaryLabel
+    }
+
+    /// Turns one-finger touch over if `toggle`; the Touch button is tinted while it is on.
+    private func showTouchChoice(toggle: Bool = false) {
+        guard let client = model?.client else { return }
+        let enabled = client.fingerTouch() != toggle
+        if toggle {
+            try? client.setFingerTouch(on: enabled)
+            input.setFingerTouch(on: enabled)
+        }
+        touchButton.tintColor = enabled ? view.tintColor : .secondaryLabel
     }
 
     private func displayMenu() -> [UIMenuElement] {
