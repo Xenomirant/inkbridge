@@ -152,7 +152,8 @@ async fn main() -> anyhow::Result<()> {
         screen_height: 1600,
     };
     let pair = (!paired_marker.exists()).then(|| (offer.secret.0, "fake-tablet".to_owned()));
-    let host = client_handshake(&mut ctl, hello, pair).await?;
+    // Started by hand: like a tap on the computer, it takes over.
+    let host = client_handshake(&mut ctl, hello, pair, true).await?;
     std::fs::write(&paired_marker, b"")?;
     println!(
         "session with {} (region {:?}, pen {:?})",

@@ -1,7 +1,9 @@
 //! Cable links: what brings a tablet on a USB cable to this host. One
 //! loop in the server decides whom to reach (any paired tablet while no
-//! session runs, the current tablet when its Wi-Fi session could move onto
-//! the cable) and asks each link; how a link reaches a tablet is its own:
+//! session runs; while one runs, the other tablets, in case their user asks
+//! for the computer, and the current tablet when its Wi-Fi session could
+//! move onto the cable) and asks each link; how a link reaches a tablet is
+//! its own:
 //!
 //! - [`TetherLink`]: Android USB tethering; the host dials the tablet's
 //!   address on the tethering network (QUIC).
@@ -19,20 +21,35 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ib_transport::Fingerprint;
 
 use crate::usbmux::{MuxAddress, MuxError};
+
+/// How often a tablet is dialled while another tablet's session runs. It
+/// answers busy unless its user just asked for the computer, so an idle
+/// tablet on the cable isn't kept busy with handshakes.
+pub const BUSY_REDIAL: Duration = Duration::from_secs(3);
 
 /// Whose session the host wants over a cable right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Want {
     /// No session runs: any of these paired tablets.
     Any(Vec<Fingerprint>),
-    /// A session runs over the network: this tablet, to move it.
-    Upgrade(Fingerprint),
-    /// A session runs over a cable already.
-    Nothing,
+    /// A tablet's session runs.
+    Busy {
+        /// The other paired tablets: one whose user asks for the computer
+        /// takes it over, the others answer busy. Dialled at most every
+        /// [`BUSY_REDIAL`].
+        others: Vec<Fingerprint>,
+        /// The tablet in session, now and then while its session runs
+        /// over the network, to move it onto the cable.
+        upgrade: Option<Fingerprint>,
+        /// Where the session in progress comes from: the cable it runs
+        /// on is not dialled.
+        current: IpAddr,
+    },
 }
 
 impl Want {
@@ -40,9 +57,50 @@ impl Want {
     pub fn tablets(&self) -> Vec<Fingerprint> {
         match self {
             Self::Any(all) => all.clone(),
-            Self::Upgrade(one) => vec![*one],
-            Self::Nothing => Vec::new(),
+            Self::Busy {
+                others, upgrade, ..
+            } => others.iter().chain(upgrade).copied().collect(),
         }
+    }
+
+    /// Whether a session runs (dialling is then paced, see [`Pace`]).
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Busy { .. })
+    }
+}
+
+/// Paces dialling while a session runs: each device at most every
+/// [`BUSY_REDIAL`]. While none runs, every look dials.
+#[derive(Debug)]
+pub struct Pace<K> {
+    last: Mutex<HashMap<K, Instant>>,
+}
+
+impl<K> Default for Pace<K> {
+    fn default() -> Self {
+        Self {
+            last: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy> Pace<K> {
+    /// Whether to dial `device` now; if so, remembers when.
+    pub fn due(&self, device: K, busy: bool) -> bool {
+        self.due_at(device, busy, Instant::now())
+    }
+
+    fn due_at(&self, device: K, busy: bool, now: Instant) -> bool {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.retain(|_, at| now.saturating_duration_since(*at) < BUSY_REDIAL);
+        if busy && last.contains_key(&device) {
+            return false;
+        }
+        last.insert(device, now);
+        true
     }
 }
 
@@ -85,6 +143,7 @@ pub fn defaults() -> Vec<Arc<dyn CableLink>> {
 #[derive(Debug, Default)]
 pub struct TetherLink {
     tip_shown: AtomicBool,
+    pace: Pace<std::net::Ipv4Addr>,
 }
 
 impl CableLink for TetherLink {
@@ -99,6 +158,10 @@ impl CableLink for TetherLink {
                 return;
             }
             for link in crate::usb::tether_links() {
+                let session_here = matches!(want, Want::Busy { current, .. } if *current == IpAddr::V4(link.tablet));
+                if session_here || !self.pace.due(link.tablet, want.busy()) {
+                    continue;
+                }
                 if !self.tip_shown.swap(true, Ordering::Relaxed) {
                     tracing::info!(
                         tablet = %link.tablet,
@@ -128,7 +191,10 @@ pub struct UsbmuxLink {
     address: MuxAddress,
     port: u16,
     /// Live relays per device: dialled again once a session's are closed.
+    /// The session in progress keeps its device's relays live, so that
+    /// device isn't dialled.
     live: Mutex<HashMap<u64, Arc<AtomicUsize>>>,
+    pace: Pace<u64>,
     said_unavailable: AtomicBool,
 }
 
@@ -149,6 +215,7 @@ impl UsbmuxLink {
             address,
             port,
             live: Mutex::new(HashMap::new()),
+            pace: Pace::default(),
             said_unavailable: AtomicBool::new(false),
         }
     }
@@ -161,11 +228,8 @@ impl CableLink for UsbmuxLink {
 
     fn reach<'a>(&'a self, want: &'a Want, host: &'a dyn LinkHost) -> LinkFuture<'a> {
         Box::pin(async move {
-            // The app listens only while it wants a session; a cable
-            // session already running is enough.
-            if *want == Want::Nothing {
-                return;
-            }
+            // The app listens only while it wants a session (waiting on
+            // its home screen, or the user asked for this computer).
             let Some(tcp) = host.tcp_addr() else { return };
             let local = SocketAddr::from(([127, 0, 0, 1], tcp.port()));
             let devices = match crate::usbmux::list_devices(&self.address).await {
@@ -187,7 +251,10 @@ impl CableLink for UsbmuxLink {
                 });
                 live.keys().copied().collect()
             };
-            for device in devices.into_iter().filter(|d| !busy.contains(&d.id)) {
+            let due = devices
+                .into_iter()
+                .filter(|d| !busy.contains(&d.id) && self.pace.due(d.id, want.busy()));
+            for device in due {
                 match crate::usbmux::dial(&self.address, &device, self.port, local).await {
                     Ok(relays) => {
                         tracing::info!(serial = %device.serial, "iPad on USB: connecting over the cable");
@@ -249,5 +316,46 @@ impl CableLink for AdbLink {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fingerprint() -> Fingerprint {
+        ib_transport::Identity::generate().unwrap().fingerprint()
+    }
+
+    #[test]
+    fn a_busy_host_wants_the_other_tablets_and_the_current_one_to_upgrade() {
+        let (a, b) = (fingerprint(), fingerprint());
+        let want = Want::Busy {
+            others: vec![a],
+            upgrade: Some(b),
+            current: IpAddr::from([192, 168, 1, 20]),
+        };
+        assert_eq!(want.tablets(), [a, b]);
+        assert!(want.busy());
+        assert!(!Want::Any(vec![a]).busy());
+    }
+
+    /// While a session runs, a tablet on the cable answers busy unless its
+    /// user asked: it is dialled at most every few seconds, each device on
+    /// its own clock. While none runs, every look dials.
+    #[test]
+    fn dialling_is_paced_only_while_a_session_runs() {
+        let pace = Pace::<u64>::default();
+        let t0 = Instant::now();
+        assert!(pace.due_at(1, false, t0));
+        assert!(pace.due_at(1, false, t0), "idle: dial at every look");
+        assert!(!pace.due_at(1, true, t0 + Duration::from_secs(1)));
+        assert!(
+            pace.due_at(2, true, t0 + Duration::from_secs(1)),
+            "another device"
+        );
+        assert!(!pace.due_at(1, true, t0 + BUSY_REDIAL * 99 / 100));
+        assert!(pace.due_at(1, true, t0 + BUSY_REDIAL));
+        assert!(!pace.due_at(2, true, t0 + Duration::from_secs(2)));
     }
 }

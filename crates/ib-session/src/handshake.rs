@@ -2,7 +2,7 @@
 
 use ib_protocol::{
     Capabilities, ClientHello, ControlMessage, HostHello, PAIRING_SECRET_LEN, PROTOCOL_VERSION,
-    Region, Reject, RejectReason, TransportKind,
+    ProtocolVersion, Region, Reject, RejectReason, TransportKind,
 };
 use ib_transport::{Control, Fingerprint, PairingSecret, TransportError};
 use tokio::sync::Mutex;
@@ -15,6 +15,13 @@ pub enum SessionError {
     Transport(#[from] TransportError),
     #[error("peer rejected the session: {0:?}")]
     Rejected(RejectReason),
+    /// The computer's protocol major version differs from this client's.
+    #[error("the computer speaks protocol {host}, this tablet {PROTOCOL_VERSION}")]
+    Incompatible { host: ProtocolVersion },
+    /// Another tablet, `by`, is in session, and this connection wasn't
+    /// asked for by the user, so it doesn't take over.
+    #[error("the computer is in use by {by}")]
+    InUse { by: String },
     #[error("unexpected message during handshake: {0}")]
     Unexpected(&'static str),
     #[error("could not save paired device: {0}")]
@@ -136,6 +143,28 @@ pub async fn host_handshake(
     Ok((hello, used_secret))
 }
 
+/// Host side, for a client of protocol 0.6 or later that authenticated
+/// while the tablet `by` is in session: asks whether it takes over.
+/// `Ok(true)` if it answered `TakeOver`, `Ok(false)` if it declined
+/// (`Goodbye`, or it closed). Nothing here times out: the caller bounds it.
+pub async fn host_ask_take_over(ctl: &mut Control, by: &str) -> Result<bool, SessionError> {
+    ctl.send(&ControlMessage::InUse { by: by.to_owned() })
+        .await?;
+    match ctl.recv().await {
+        Ok(ControlMessage::TakeOver) => Ok(true),
+        Ok(ControlMessage::Goodbye) => Ok(false),
+        Err(e) if e.closed_by_peer() => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(SessionError::Unexpected("expected TakeOver or Goodbye")),
+    }
+}
+
+/// Host side: turns an authenticated client away with `reason` (for
+/// clients before protocol 0.6, `Busy` while another tablet is in session).
+pub async fn host_reject(ctl: &mut Control, reason: RejectReason) -> Result<(), SessionError> {
+    Ok(reject(ctl, reason).await?)
+}
+
 async fn reject(ctl: &mut Control, reason: RejectReason) -> Result<(), TransportError> {
     ctl.send(&ControlMessage::Reject(Reject {
         reason,
@@ -148,10 +177,15 @@ async fn reject(ctl: &mut Control, reason: RejectReason) -> Result<(), Transport
 }
 
 /// Client side. Pass `pair_secret` (from the QR code) on first contact.
+/// `take_over`: the user asked for this connection (tapped the computer,
+/// scanned its code), so if another tablet is in session this one takes
+/// the computer over; connections the app makes on its own pass `false`
+/// and get [`SessionError::InUse`] instead.
 pub async fn client_handshake(
     ctl: &mut Control,
     hello: ClientHello,
     pair_secret: Option<([u8; PAIRING_SECRET_LEN], String)>,
+    take_over: bool,
 ) -> Result<HostHello, SessionError> {
     if let Some((secret, device_name)) = pair_secret {
         ctl.send(&ControlMessage::PairRequest {
@@ -161,15 +195,39 @@ pub async fn client_handshake(
         .await?;
         match ctl.recv().await? {
             ControlMessage::PairAccepted { .. } => {}
-            ControlMessage::Reject(r) => return Err(SessionError::Rejected(r.reason)),
+            ControlMessage::Reject(r) => return Err(rejected(&r)),
             _ => return Err(SessionError::Unexpected("expected PairAccepted")),
         }
     }
     ctl.send(&ControlMessage::ClientHello(hello)).await?;
-    match ctl.recv().await? {
-        ControlMessage::HostHello(h) => Ok(h),
-        ControlMessage::Reject(r) => Err(SessionError::Rejected(r.reason)),
-        _ => Err(SessionError::Unexpected("expected HostHello")),
+    let mut asked = false;
+    loop {
+        match ctl.recv().await? {
+            ControlMessage::HostHello(h) => return Ok(h),
+            ControlMessage::Reject(r) => return Err(rejected(&r)),
+            // Hosts of 0.6 or later ask; older ones make the tablet wait.
+            ControlMessage::InUse { by } if take_over && !asked => {
+                tracing::info!(tablet = %by, "taking the computer over");
+                ctl.send(&ControlMessage::TakeOver).await?;
+                asked = true;
+            }
+            ControlMessage::InUse { by } => {
+                let _ = ctl.send(&ControlMessage::Goodbye).await;
+                ctl.close_send().await;
+                return Err(SessionError::InUse { by });
+            }
+            _ => return Err(SessionError::Unexpected("expected HostHello")),
+        }
+    }
+}
+
+/// The error for a host's rejection.
+fn rejected(r: &Reject) -> SessionError {
+    match r.reason {
+        RejectReason::IncompatibleVersion => SessionError::Incompatible {
+            host: r.host_version,
+        },
+        reason => SessionError::Rejected(reason),
     }
 }
 
@@ -263,6 +321,7 @@ mod tests {
             &mut ctl,
             hello(),
             client_secret.map(|s| (s, "Tablet".into())),
+            false,
         )
         .await;
         conn.close("test done");
@@ -376,6 +435,110 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(r, Err(SessionError::Transport(_))), "{r:?}");
+    }
+
+    /// A host that answers the client's hello with `host`, and the
+    /// client's handshake against it (`take_over` as given), over real QUIC.
+    async fn against<T>(
+        take_over: bool,
+        version: ProtocolVersion,
+        host: impl AsyncFnOnce(&mut Control, ClientHello) -> T,
+    ) -> (T, Result<HostHello, SessionError>) {
+        let host_id = Identity::generate().unwrap();
+        let endpoint = HostEndpoint::bind(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server = async {
+            let conn = endpoint.accept().await.unwrap().unwrap();
+            let mut ctl = conn.accept_control().await.unwrap();
+            let ControlMessage::ClientHello(hello) = ctl.recv().await.unwrap() else {
+                panic!("expected the client's hello");
+            };
+            let out = host(&mut ctl, hello).await;
+            conn.closed().await;
+            out
+        };
+        let tablet = async {
+            let client = ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+            let conn = client.connect(addr, host_id.fingerprint()).await.unwrap();
+            let mut ctl = conn.open_control().await.unwrap();
+            let mut ours = hello();
+            ours.version = version;
+            let c = client_handshake(&mut ctl, ours, None, take_over).await;
+            conn.close("test done");
+            c
+        };
+        tokio::time::timeout(TIMEOUT, async { tokio::join!(server, tablet) })
+            .await
+            .unwrap()
+    }
+
+    /// The user asked for this connection: told that another tablet is in
+    /// session, the client takes over and the handshake goes on.
+    #[tokio::test]
+    async fn a_client_the_user_asked_for_takes_over() {
+        let (asked, c) = against(true, PROTOCOL_VERSION, async |ctl, hello| {
+            let yes = host_ask_take_over(ctl, "Other tablet").await.unwrap();
+            if yes {
+                host_hello(ctl, &hello, &settings()).await.unwrap();
+            }
+            yes
+        })
+        .await;
+        assert!(asked);
+        assert_eq!(c.unwrap().host_name, "PC");
+    }
+
+    /// A connection the app made on its own declines and reports who is
+    /// in session.
+    #[tokio::test]
+    async fn an_automatic_connection_reports_who_is_in_session() {
+        let (asked, c) = against(false, PROTOCOL_VERSION, async |ctl, _| {
+            host_ask_take_over(ctl, "Other tablet").await.unwrap()
+        })
+        .await;
+        assert!(!asked);
+        assert!(
+            matches!(&c, Err(SessionError::InUse { by }) if by == "Other tablet"),
+            "{c:?}"
+        );
+    }
+
+    /// A 0.5 host never asks: a 0.6 client that would take over sends it
+    /// nothing it doesn't know, and the session starts as before.
+    #[tokio::test]
+    async fn a_client_that_would_take_over_sends_an_older_host_nothing_new() {
+        let (next, c) = against(true, PROTOCOL_VERSION, async |ctl, hello| {
+            host_hello(ctl, &hello, &settings()).await.unwrap();
+            ctl.recv().await
+        })
+        .await;
+        c.unwrap();
+        // The client closed after its handshake: no TakeOver came first.
+        assert!(next.is_err(), "{next:?}");
+    }
+
+    /// A host of another major version: the client learns which.
+    #[tokio::test]
+    async fn an_incompatible_host_names_its_version() {
+        let old = ProtocolVersion {
+            major: PROTOCOL_VERSION.major + 1,
+            minor: 0,
+        };
+        let ((), c) = against(false, old, async |ctl, hello| {
+            assert!(!hello.version.is_compatible_with(PROTOCOL_VERSION));
+            ctl.send(&ControlMessage::Reject(Reject {
+                reason: RejectReason::IncompatibleVersion,
+                host_version: PROTOCOL_VERSION,
+            }))
+            .await
+            .unwrap();
+            ctl.close_send().await;
+        })
+        .await;
+        assert!(
+            matches!(c, Err(SessionError::Incompatible { host }) if host == PROTOCOL_VERSION),
+            "{c:?}"
+        );
     }
 
     #[tokio::test]

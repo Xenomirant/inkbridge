@@ -10,7 +10,8 @@ pub mod pairing_store;
 pub mod pen_stream;
 
 pub use handshake::{
-    HostSettings, SessionError, client_handshake, host_authenticate, host_handshake, host_hello,
+    HostSettings, SessionError, client_handshake, host_ask_take_over, host_authenticate,
+    host_handshake, host_hello, host_reject,
 };
 pub use pairing_store::{PairedDevice, PairingStore};
 pub use pen_stream::PenStream;

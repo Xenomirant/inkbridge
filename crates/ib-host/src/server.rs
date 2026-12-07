@@ -21,10 +21,19 @@ use crate::video::VideoPipeline;
 const USB_UPGRADE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a connected peer has to open its control stream and
-/// authenticate (pair, or say hello as a paired tablet). There is one
-/// session slot, so a peer that stays silent must not keep it; the tablet
-/// app does all of this right after connecting.
+/// authenticate (pair, or say hello as a paired tablet), and to answer
+/// whether it takes over from another tablet in session. The tablet app
+/// does all of this right after connecting; a peer that stays silent is
+/// dropped.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Connections authenticating at once. Peers authenticate while a session
+/// runs; this bounds what connecting peers can hold.
+const MAX_AUTHENTICATING: usize = 16;
+
+/// Unpaired peers authenticating at once: one more is closed as busy, so
+/// strangers can't take up the room paired tablets need.
+const MAX_UNPAIRED_AUTHENTICATING: usize = 1;
 
 /// Encoded frames waiting for the network. Small on purpose: a deep queue is
 /// latency; when it's full the pipeline skips to a keyframe instead.
@@ -37,6 +46,64 @@ enum Offer {
     Kind(bool),
     /// Show the extra screen at this size step.
     Size(usize),
+}
+
+/// A tablet that has authenticated, before its session starts.
+#[derive(Debug)]
+struct Admitted {
+    conn: Connection,
+    ctl: ib_transport::Control,
+    hello: ib_protocol::ClientHello,
+    /// It paired with the code on screen in this connection.
+    newly_paired: bool,
+    /// Its user asked for this connection, so it takes the computer over
+    /// from another tablet in session.
+    take_over: bool,
+    /// It was asked whether it takes over (protocol 0.6).
+    asked: bool,
+    /// When its time to authenticate and answer runs out.
+    deadline: tokio::time::Instant,
+}
+
+/// Why the host ends a running session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stop {
+    /// Another tablet, with this name, took the computer over.
+    TakenOver(String),
+    /// The same tablet connected again.
+    Replaced,
+}
+
+/// The tablet in session, for the authentication of other connections
+/// and the cable links.
+#[derive(Debug, Clone)]
+struct Current {
+    fingerprint: ib_transport::Fingerprint,
+    name: String,
+    /// Where its connection comes from.
+    remote: IpAddr,
+}
+
+/// The session the accept loop runs.
+struct Running<'a> {
+    future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+    fingerprint: ib_transport::Fingerprint,
+    conn: Connection,
+    /// Tells the session to end; kept until it has.
+    stop: tokio::sync::oneshot::Sender<Stop>,
+}
+
+/// What the accept loop waits for.
+enum Event {
+    /// The running session ended.
+    Ended,
+    /// A tablet connected, or was dialled on a cable.
+    Connected(Connection),
+    /// An authentication (or the answer to `InUse`, or a rejection)
+    /// finished: whether it counted as unpaired, and the tablet to place.
+    Done(bool, anyhow::Result<Option<Admitted>>),
+    /// The endpoint closed.
+    Closed,
 }
 
 /// Per-session resources, released when the session ends.
@@ -164,8 +231,8 @@ pub struct Host {
     /// pairing closed.
     pairing: Mutex<Option<(PairingSecret, std::time::Instant)>>,
     pen: Sender<PenInput>,
-    /// One tablet at a time (there is one pen): held for a session's life.
-    session: Mutex<()>,
+    /// The tablet in session: one at a time, as there is one pen.
+    current: std::sync::Mutex<Option<Current>>,
     /// Bounds of the display being shown; the tablet can change it.
     display: std::sync::Mutex<Region>,
     /// What brings tablets on a cable here (tethering, usbmuxd, adb).
@@ -208,7 +275,7 @@ impl Host {
             config,
             store: Mutex::new(store),
             pairing: Mutex::new(None),
-            session: Mutex::new(()),
+            current: std::sync::Mutex::new(None),
             display,
             links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
@@ -313,105 +380,211 @@ impl Host {
         self.store.lock().await.devices().len()
     }
 
-    /// Serves tablets one at a time (there's one pen) until the endpoint closes.
-    /// `on_paired` runs after a successful pairing, e.g. to show a new QR code.
-    /// Serves tablets until the endpoint closes: tablets connecting over
-    /// Wi-Fi, and tablets on USB tethering, which this host dials.
+    /// Serves tablets one at a time (there's one pen) until the endpoint
+    /// closes: tablets connecting over Wi-Fi, and tablets on a cable,
+    /// which this host dials. `on_paired` runs when a tablet has paired,
+    /// e.g. to show a new QR code.
     pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync) {
         tokio::join!(self.accept_loop(&on_paired), self.links_loop());
     }
 
-    async fn accept_loop(&self, on_paired: &(impl Fn(&str) + Send + Sync)) {
+    /// The tablet in session, if any.
+    fn current(&self) -> Option<Current> {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Takes in connections and runs one session at a time. Each new
+    /// connection authenticates on a task of its own, while the session
+    /// runs, and is then placed: it starts a session if none runs,
+    /// replaces its own tablet's session, takes the computer over if its
+    /// user asked for it, and is turned away as busy otherwise.
+    async fn accept_loop<'a>(self: &'a Arc<Self>, on_paired: &'a (impl Fn(&str) + Send + Sync)) {
         // One accept is kept across sessions: dropping it part-way would
         // drop the tablet whose handshake it is carrying.
         let mut accept = Box::pin(self.endpoint.accept());
-        // A tablet that connected while another session was running, and
-        // whether it is paired.
-        let mut waiting: Option<(Connection, bool)> = None;
         let mut dialed = self.dialed_rx.lock().await;
+        let mut session: Option<Running<'a>> = None;
+        let mut authenticating = tokio::task::JoinSet::new();
+        let mut unpaired = 0usize;
         loop {
-            let conn = if let Some((conn, _)) = waiting.take() {
-                conn
-            } else {
-                tokio::select! {
-                    incoming = accept.as_mut() => {
-                        let Some(incoming) = incoming else {
-                            return;
-                        };
+            let event = tokio::select! {
+                () = Self::running(&mut session) => Event::Ended,
+                incoming = accept.as_mut() => match incoming {
+                    None => Event::Closed,
+                    Some(incoming) => {
                         accept.set(self.endpoint.accept());
                         match incoming {
-                            Ok(conn) => conn,
+                            Ok(conn) => Event::Connected(conn),
                             Err(e) => {
                                 log_failed_attempt(&e);
                                 continue;
                             }
                         }
                     }
-                    Some(conn) = dialed.recv() => conn,
+                },
+                Some(conn) = dialed.recv() => Event::Connected(conn),
+                Some(done) = authenticating.join_next(), if !authenticating.is_empty() => {
+                    match done {
+                        Ok((stranger, result)) => Event::Done(stranger, result),
+                        Err(e) => {
+                            tracing::warn!("authentication task failed: {e}");
+                            continue;
+                        }
+                    }
                 }
             };
-            let _slot = self.session.lock().await;
-            let tablets: Vec<Ipv4Addr> = crate::usb::tether_links()
-                .iter()
-                .map(|l| l.tablet)
-                .collect();
-            let kind = transport_of(conn.remote_addr().ip(), conn.is_tcp(), &tablets);
-            let session = self.run_session(&conn, kind, on_paired);
-            tokio::pin!(session);
-            loop {
-                let new = tokio::select! {
-                    () = &mut session => break,
-                    incoming = accept.as_mut() => {
-                        let Some(incoming) = incoming else {
-                            session.await;
-                            return;
-                        };
-                        accept.set(self.endpoint.accept());
-                        match incoming {
-                            Ok(new) => new,
-                            Err(e) => {
-                                log_failed_attempt(&e);
-                                continue;
-                            }
+            match event {
+                Event::Ended => {
+                    session = None;
+                    self.set_current(None);
+                }
+                Event::Closed => {
+                    if let Some(running) = session.take() {
+                        running.future.await;
+                    }
+                    return;
+                }
+                Event::Connected(conn) => {
+                    let peer = conn.peer_fingerprint();
+                    // The same tablet again: its old session is dead (app
+                    // restarted, network changed) even if the idle timeout
+                    // hasn't noticed yet, or it's now on the cable. Don't
+                    // make it wait.
+                    if let Some(running) = &session
+                        && running.fingerprint == peer
+                    {
+                        tracing::info!("the tablet reconnected, ending its previous session");
+                        running.conn.close("replaced by a new connection");
+                    }
+                    // Nothing polled by this loop locks the store (sessions
+                    // don't, authentication runs on its own tasks), so
+                    // waiting for it here can't block the lock's holder.
+                    let paired = self.store.lock().await.is_paired(peer);
+                    let full = authenticating.len() >= MAX_AUTHENTICATING
+                        || (!paired && unpaired >= MAX_UNPAIRED_AUTHENTICATING);
+                    if full {
+                        tracing::debug!(peer = %conn.remote_addr(), paired, "busy: too many connections authenticating");
+                        conn.close("busy");
+                        continue;
+                    }
+                    if !paired {
+                        unpaired += 1;
+                    }
+                    let host = Arc::clone(self);
+                    authenticating.spawn(async move { (!paired, host.authenticate(conn).await) });
+                }
+                Event::Done(stranger, result) => {
+                    if stranger {
+                        unpaired -= 1;
+                    }
+                    match result {
+                        Ok(Some(admitted)) => {
+                            self.place(admitted, &mut session, &mut authenticating, on_paired)
+                                .await;
                         }
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("connection not admitted: {e:#}"),
                     }
-                    Some(new) = dialed.recv() => {
-                        tracing::info!("the tablet is on the USB cable now; moving its session there");
-                        new
-                    }
-                };
-                // The same tablet again: its old session is dead (app
-                // restarted, network changed) even if the idle timeout
-                // hasn't noticed yet, or it's now on the cable. Don't make
-                // it wait.
-                if new.peer_fingerprint() == conn.peer_fingerprint() {
-                    tracing::info!("the tablet reconnected, ending its previous session");
-                    conn.close("replaced by a new connection");
-                }
-                // A stranger must not push a paired tablet out of the
-                // queue: one reconnecting every few seconds would keep it
-                // out for good.
-                let paired = self.surely_paired(new.peer_fingerprint());
-                if let Some((old, true)) = &waiting
-                    && !paired
-                    && old.peer_fingerprint() != new.peer_fingerprint()
-                {
-                    tracing::debug!(peer = %new.remote_addr(), "busy: a paired tablet is waiting");
-                    new.close("busy");
-                    continue;
-                }
-                if let Some((old, _)) = waiting.replace((new, paired)) {
-                    old.close("another tablet is waiting");
                 }
             }
         }
     }
 
-    /// Whether `peer` is a paired tablet, without waiting for the store:
-    /// the accept loop must not wait for a lock that the session it
-    /// stopped polling may be queued on. A busy store counts as not paired.
-    fn surely_paired(&self, peer: ib_transport::Fingerprint) -> bool {
-        self.store.try_lock().is_ok_and(|s| s.is_paired(peer))
+    /// The running session's end; never, if none runs.
+    async fn running(session: &mut Option<Running<'_>>) {
+        match session {
+            Some(running) => running.future.as_mut().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn set_current(&self, current: Option<Current>) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = current;
+    }
+
+    /// Starts the session of an authenticated tablet, or ends the running
+    /// one first, or turns the tablet away (see [`Host::accept_loop`]).
+    async fn place<'a>(
+        self: &'a Arc<Self>,
+        admitted: Admitted,
+        session: &mut Option<Running<'a>>,
+        authenticating: &mut tokio::task::JoinSet<(bool, anyhow::Result<Option<Admitted>>)>,
+        on_paired: &'a (impl Fn(&str) + Send + Sync),
+    ) {
+        let peer = admitted.conn.peer_fingerprint();
+        let name = admitted.hello.device_name.clone();
+        if let Some(running) = session.as_ref() {
+            let in_session = self.current().map_or_default(|c| c.name);
+            let stop = if running.fingerprint == peer {
+                Stop::Replaced
+            } else if admitted.take_over {
+                tracing::info!(tablet = %name, from = %in_session, "the tablet takes the computer over");
+                Stop::TakenOver(name)
+            } else if !admitted.asked
+                && admitted.hello.version.minor >= ib_protocol::TAKE_OVER_MINOR
+            {
+                // It authenticated before this session started: ask now.
+                let host = Arc::clone(self);
+                let deadline = admitted
+                    .deadline
+                    .max(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                authenticating.spawn(async move {
+                    let asked = tokio::time::timeout_at(deadline, host.ask(admitted))
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")));
+                    (false, asked)
+                });
+                return;
+            } else {
+                tracing::info!(tablet = %name, %in_session, "busy: an older app gets Busy");
+                authenticating.spawn(async move {
+                    let mut ctl = admitted.ctl;
+                    let reject = ib_session::host_reject(&mut ctl, ib_protocol::RejectReason::Busy);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reject).await;
+                    admitted.conn.close("busy");
+                    (false, Ok(None))
+                });
+                return;
+            };
+            if let Some(running) = session.take() {
+                let _ = running.stop.send(stop);
+                running.future.await;
+            }
+            self.set_current(None);
+        }
+        *session = Some(self.start(admitted, on_paired));
+    }
+
+    /// Runs the session of `admitted` on the accept loop.
+    fn start<'a>(
+        self: &'a Arc<Self>,
+        admitted: Admitted,
+        on_paired: &'a (impl Fn(&str) + Send + Sync),
+    ) -> Running<'a> {
+        let conn = admitted.conn.clone();
+        self.set_current(Some(Current {
+            fingerprint: conn.peer_fingerprint(),
+            name: admitted.hello.device_name.clone(),
+            remote: conn.remote_addr().ip().to_canonical(),
+        }));
+        let tablets: Vec<Ipv4Addr> = crate::usb::tether_links()
+            .iter()
+            .map(|l| l.tablet)
+            .collect();
+        let kind = transport_of(conn.remote_addr().ip(), conn.is_tcp(), &tablets);
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        Running {
+            future: Box::pin(self.run_session(admitted, kind, on_paired, stop_rx)),
+            fingerprint: conn.peer_fingerprint(),
+            conn,
+            stop,
+        }
     }
 
     /// Adds a way to reach tablets on a cable (see [`crate::links`]).
@@ -424,9 +597,11 @@ impl Host {
     }
 
     /// Every second, asks each cable link to reach the tablets wanted
-    /// there: any paired tablet while no session runs, or the current
-    /// tablet every [`USB_UPGRADE_EVERY`] while its session runs over the
-    /// network, so plugging in the cable moves the session.
+    /// there: any paired tablet while no session runs; while one runs, the
+    /// other paired tablets (one whose user asks for the computer takes it
+    /// over), and the current tablet every [`USB_UPGRADE_EVERY`] while its
+    /// session runs over the network, so plugging in the cable moves the
+    /// session.
     async fn links_loop(&self) {
         let mut last_upgrade_try: Option<std::time::Instant> = None;
         loop {
@@ -451,107 +626,151 @@ impl Host {
         last_upgrade_try: &mut Option<std::time::Instant>,
     ) -> crate::links::Want {
         use crate::links::Want;
-        if self.session.try_lock().is_ok() {
-            let paired = self
-                .store
-                .lock()
-                .await
-                .devices()
-                .iter()
-                .map(|d| d.fingerprint)
-                .collect();
-            return Want::Any(paired);
-        }
-        let on_usb = self.status.borrow().tablet.as_ref().map(|t| t.usb);
-        let current = self
-            .link
+        let paired: Vec<ib_transport::Fingerprint> = self
+            .store
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(Connection::peer_fingerprint);
-        match (on_usb, current) {
-            (Some(false), Some(fp))
-                if last_upgrade_try.is_none_or(|t| t.elapsed() >= USB_UPGRADE_EVERY) =>
-            {
-                *last_upgrade_try = Some(std::time::Instant::now());
-                Want::Upgrade(fp)
-            }
-            _ => Want::Nothing,
+            .await
+            .devices()
+            .iter()
+            .map(|d| d.fingerprint)
+            .collect();
+        let Some(current) = self.current() else {
+            return Want::Any(paired);
+        };
+        let on_usb = self.status.borrow().tablet.as_ref().map(|t| t.usb);
+        let upgrade = on_usb == Some(false)
+            && last_upgrade_try.is_none_or(|t| t.elapsed() >= USB_UPGRADE_EVERY);
+        if upgrade {
+            *last_upgrade_try = Some(std::time::Instant::now());
+        }
+        Want::Busy {
+            others: paired
+                .into_iter()
+                .filter(|fp| *fp != current.fingerprint)
+                .collect(),
+            upgrade: upgrade.then_some(current.fingerprint),
+            current: current.remote,
         }
     }
 
+    /// Runs one session and releases what it held: the pen, the extra
+    /// display (after a grace period, unless another session starts), the
+    /// connection and the status.
     async fn run_session(
         &self,
-        conn: &Connection,
+        admitted: Admitted,
         transport: TransportKind,
         on_paired: &(impl Fn(&str) + Send + Sync),
+        mut stop: tokio::sync::oneshot::Receiver<Stop>,
     ) {
-        let mut started = false;
-        match self.serve(conn, transport, &mut started).await {
-            Ok(Some(name)) => on_paired(&name),
-            Ok(None) => {}
-            Err(e) if started => tracing::warn!("session ended: {e}"),
-            Err(e) => tracing::warn!(peer = %conn.remote_addr(), "connection not admitted: {e}"),
+        let conn = admitted.conn.clone();
+        let name = admitted.hello.device_name.clone();
+        if admitted.newly_paired {
+            on_paired(&name);
+        }
+        let protocol = if conn.is_tcp() { "TCP" } else { "QUIC" };
+        tracing::info!(peer = %conn.remote_addr(), ?transport, protocol, "tablet connected");
+        if let Some(main) = crate::platform::session_started() {
+            tracing::info!("the display shown last is gone, showing the main one");
+            self.show(&main);
+        }
+        match self.serve(admitted, transport, &mut stop).await {
+            Ok(Some(Stop::TakenOver(by))) => {
+                tracing::info!(tablet = %name, %by, "session taken over");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("session ended: {e}"),
         }
         let _ = self.pen.send(PenInput::Disconnected);
-        if started {
-            crate::platform::session_ended();
-        }
+        crate::platform::session_ended();
         conn.close("session over");
         *self
             .link
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.status.send_modify(|s| s.tablet = None);
-        if started {
-            tracing::info!("tablet disconnected");
-        }
+        tracing::info!("tablet disconnected");
     }
 
-    /// Waits for the peer's control stream and authenticates it, within
-    /// [`HANDSHAKE_TIMEOUT`]: until then the peer holds the only session
-    /// slot. Returns the control stream, the client's hello and whether it
-    /// paired now (the pairing code is then closed).
-    async fn authenticate(
-        &self,
-        conn: &Connection,
-    ) -> anyhow::Result<(ib_transport::Control, ib_protocol::ClientHello, bool)> {
-        let (ctl, hello, newly_paired) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    /// Authenticates a new connection within [`HANDSHAKE_TIMEOUT`]: waits
+    /// for its control stream, pairs it or checks that it is paired, and
+    /// asks whether it takes over if another tablet is in session.
+    /// `None` if it declined.
+    async fn authenticate(self: Arc<Self>, conn: Connection) -> anyhow::Result<Option<Admitted>> {
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        tokio::time::timeout_at(deadline, async {
             let mut ctl = conn.accept_control().await?;
             let pending = self.pairing_secret().await;
             let peer = conn.peer_fingerprint();
             let host_name = &self.config.host_name;
             let (hello, newly_paired) =
                 host_authenticate(&mut ctl, peer, host_name, &self.store, pending).await?;
-            anyhow::Ok((ctl, hello, newly_paired))
+            if newly_paired {
+                // One-time secret: never accept it twice, not even from a
+                // tablet that was paired before.
+                self.close_pairing().await;
+            }
+            self.ask(Admitted {
+                conn: conn.clone(),
+                ctl,
+                hello,
+                // Pairing with the code on screen: its user asked.
+                take_over: newly_paired,
+                newly_paired,
+                asked: false,
+                deadline,
+            })
+            .await
         })
         .await
-        .map_err(|_| anyhow::anyhow!("no handshake within {} s", HANDSHAKE_TIMEOUT.as_secs()))??;
-        if newly_paired {
-            // One-time secret: never accept it twice, not even from a
-            // tablet that was paired before.
-            self.close_pairing().await;
-        }
-        Ok((ctl, hello, newly_paired))
+        .map_err(|_| anyhow::anyhow!("no handshake within {} s", HANDSHAKE_TIMEOUT.as_secs()))?
+        .inspect_err(|_| conn.close("not admitted"))
     }
 
-    /// One session. Returns the device name if it paired during this session.
-    /// Sets `started` once the peer has authenticated and the session has
-    /// taken over the displays; nothing else happens before.
+    /// If another tablet is in session, asks a tablet of protocol 0.6 or
+    /// later whether it takes over. `None` if it declined; older apps
+    /// can't be asked and are placed as they are.
+    async fn ask(&self, mut admitted: Admitted) -> anyhow::Result<Option<Admitted>> {
+        let peer = admitted.conn.peer_fingerprint();
+        let other = self.current().filter(|c| c.fingerprint != peer);
+        let Some(other) = other else {
+            return Ok(Some(admitted));
+        };
+        if admitted.take_over
+            || admitted.asked
+            || admitted.hello.version.minor < ib_protocol::TAKE_OVER_MINOR
+        {
+            return Ok(Some(admitted));
+        }
+        admitted.asked = true;
+        if ib_session::host_ask_take_over(&mut admitted.ctl, &other.name).await? {
+            admitted.take_over = true;
+            return Ok(Some(admitted));
+        }
+        tracing::info!(
+            tablet = %admitted.hello.device_name,
+            in_session = %other.name,
+            "busy: the tablet didn't ask to take over"
+        );
+        admitted.conn.close("busy");
+        Ok(None)
+    }
+
+    /// One session of an authenticated tablet, until it ends or `stop`
+    /// says so. Returns why the host stopped it, if it did.
     async fn serve(
         &self,
-        conn: &Connection,
+        admitted: Admitted,
         transport: TransportKind,
-        started: &mut bool,
-    ) -> anyhow::Result<Option<String>> {
-        let (mut ctl, hello, newly_paired) = self.authenticate(conn).await?;
-        let protocol = if conn.is_tcp() { "TCP" } else { "QUIC" };
-        tracing::info!(peer = %conn.remote_addr(), ?transport, protocol, "tablet connected");
-        *started = true;
-        if let Some(main) = crate::platform::session_started() {
-            tracing::info!("the display shown last is gone, showing the main one");
-            self.show(&main);
-        }
+        stop: &mut tokio::sync::oneshot::Receiver<Stop>,
+    ) -> anyhow::Result<Option<Stop>> {
+        let Admitted {
+            conn,
+            mut ctl,
+            hello,
+            ..
+        } = admitted;
+        let conn = &conn;
         let settings = HostSettings {
             host_name: self.config.host_name.clone(),
             caps: Capabilities {
@@ -629,14 +848,38 @@ impl Host {
             }
         });
 
-        let result = self.control_loop(&mut ctl, &mut session).await;
+        let result = self.control_loop(&mut ctl, &mut session, stop).await;
+        if let Ok(Some(why)) = &result {
+            Self::tell_why(&mut ctl, why, hello.version.minor).await;
+        }
         datagrams.abort();
         drop(session); // stops capture and encoding
         if let Some(t) = video_task {
             t.abort();
         }
-        result?;
-        Ok(newly_paired.then_some(hello.device_name))
+        result
+    }
+
+    /// Tells a tablet of protocol 0.6 or later that another tablet took
+    /// the computer over, before its connection closes. Older apps just
+    /// see the session end. Bounded: a tablet that doesn't read must not
+    /// hold up the one taking over.
+    async fn tell_why(ctl: &mut ib_transport::Control, why: &Stop, minor: u16) {
+        let Stop::TakenOver(by) = why else { return };
+        if minor < ib_protocol::TAKE_OVER_MINOR {
+            return;
+        }
+        let told = async {
+            ctl.send(&ControlMessage::TakenOver { by: by.clone() })
+                .await?;
+            ctl.close_send().await;
+            Ok::<_, ib_transport::TransportError>(())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(1), told).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("could not tell the tablet it was taken over: {e}"),
+            Err(_) => tracing::debug!("the tablet didn't take the news of the take-over in time"),
+        }
     }
 
     fn display(&self) -> Region {
@@ -999,13 +1242,23 @@ impl Host {
         Ok(())
     }
 
+    /// Handles the tablet's messages until it leaves or `stop` ends the
+    /// session; then returns why it was stopped.
     async fn control_loop(
         &self,
         ctl: &mut ib_transport::Control,
         session: &mut SessionState,
-    ) -> anyhow::Result<()> {
+        stop: &mut tokio::sync::oneshot::Receiver<Stop>,
+    ) -> anyhow::Result<Option<Stop>> {
         loop {
-            match ctl.recv().await? {
+            // Waiting for a message is the only place the loop stops: a
+            // half-read message doesn't matter once the session ends, a
+            // half-sent one would.
+            let msg = tokio::select! {
+                msg = ctl.recv() => msg?,
+                why = &mut *stop => return Ok(Some(why.unwrap_or(Stop::Replaced))),
+            };
+            match msg {
                 ControlMessage::PenTransition(s) => {
                     let _ = self.pen.send(PenInput::Transition(s));
                 }
@@ -1077,7 +1330,7 @@ impl Host {
                     self.select_display(ctl, session, usize::from(index))
                         .await?;
                 }
-                ControlMessage::Goodbye => return Ok(()),
+                ControlMessage::Goodbye => return Ok(None),
                 other => tracing::debug!(?other, "ignored control message"),
             }
         }
@@ -1205,15 +1458,45 @@ mod tests {
         );
     }
 
-    /// A tablet's handshake with the host, as the app does it.
+    /// A tablet's handshake with the host, as the app does it on its own
+    /// (it doesn't take over).
     async fn join(
         conn: &Connection,
         secret: Option<PairingSecret>,
     ) -> Result<ib_protocol::HostHello, ib_session::SessionError> {
+        let (r, ctl) = join_as(
+            conn,
+            secret,
+            "Tablet",
+            ib_protocol::PROTOCOL_VERSION.minor,
+            false,
+        )
+        .await;
+        // The control stream must outlive the handshake.
+        std::mem::forget(ctl);
+        r
+    }
+
+    /// The handshake of the tablet `name` with an app of protocol 0.`minor`
+    /// (whose user asked for the connection, with `take_over`). Returns its
+    /// control stream too.
+    async fn join_as(
+        conn: &Connection,
+        secret: Option<PairingSecret>,
+        name: &str,
+        minor: u16,
+        take_over: bool,
+    ) -> (
+        Result<ib_protocol::HostHello, ib_session::SessionError>,
+        ib_transport::Control,
+    ) {
         let mut ctl = conn.open_control().await.unwrap();
         let hello = ib_protocol::ClientHello {
-            version: ib_protocol::PROTOCOL_VERSION,
-            device_name: "Tablet".into(),
+            version: ib_protocol::ProtocolVersion {
+                major: ib_protocol::PROTOCOL_VERSION.major,
+                minor,
+            },
+            device_name: name.into(),
             caps: Capabilities {
                 video_codecs: vec![],
                 max_width: 1920,
@@ -1224,12 +1507,9 @@ mod tests {
             screen_width: 1920,
             screen_height: 1200,
         };
-        let r =
-            ib_session::client_handshake(&mut ctl, hello, secret.map(|s| (s.0, "Tablet".into())))
-                .await;
-        // The control stream must outlive the handshake.
-        std::mem::forget(ctl);
-        r
+        let pair = secret.map(|s| (s.0, name.to_owned()));
+        let r = ib_session::client_handshake(&mut ctl, hello, pair, take_over).await;
+        (r, ctl)
     }
 
     /// An iPad on the USB cable: the host dials it through usbmuxd (a
@@ -1318,8 +1598,9 @@ mod tests {
         within(join(&conn, Some(offer.secret))).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
         let asked = recorder.0.lock().unwrap().clone();
+        let upgrade = Some(tablet.fingerprint());
         assert!(
-            asked.contains(&Want::Upgrade(tablet.fingerprint())),
+            asked.iter().any(|w| matches!(w, Want::Busy { upgrade: u, others, .. } if *u == upgrade && others.is_empty())),
             "{asked:?}"
         );
     }
@@ -1389,17 +1670,17 @@ mod tests {
             .unwrap();
         within(join(&conn, Some(offer.secret))).await.unwrap();
         conn.close("done");
-        until(|| host.session.try_lock().is_ok()).await;
+        until(|| host.current().is_none()).await;
         tablet
     }
 
-    /// Checks that the paired `tablet` gets in while a silent peer holds
-    /// the session slot, and that the paired tablets aren't locked away
-    /// meanwhile. Without the handshake deadline the tablet would wait for
-    /// as long as the silent peer stays: [`within`] catches that, as
+    /// Checks that the paired `tablet` gets in while a silent peer is
+    /// connected, and that the paired tablets aren't locked away
+    /// meanwhile. Were the silent peer to hold the session, the tablet
+    /// would wait for as long as it stays: [`within`] catches that, as
     /// [`TEST_TIMEOUT`] is twice [`HANDSHAKE_TIMEOUT`].
     async fn gets_in_past(host: &Host, identity: &Identity, addr: SocketAddr, tablet: Identity) {
-        until(|| host.session.try_lock().is_err()).await;
+        // Let the host take up the silent peer.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
             host.store.try_lock().is_ok(),
@@ -1440,9 +1721,9 @@ mod tests {
         within(silent.closed()).await;
     }
 
-    /// Strangers that keep connecting must not push a waiting paired
-    /// tablet out of the queue: it gets in once the silent peer's handshake
-    /// deadline ends.
+    /// Strangers that keep connecting must not keep a paired tablet out:
+    /// it gets in while one stranger authenticates, and the next stranger
+    /// is closed as busy.
     #[tokio::test(flavor = "multi_thread")]
     async fn strangers_cannot_push_a_waiting_tablet_out() {
         let (host, identity, addr, offer) = running_host().await;
@@ -1451,7 +1732,7 @@ mod tests {
         let silent = within(stranger.connect(addr, identity.fingerprint()))
             .await
             .unwrap();
-        until(|| host.session.try_lock().is_err()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         let endpoint = ib_transport::ClientEndpoint::new(tablet).unwrap();
         let conn = within(endpoint.connect(addr, identity.fingerprint()))
@@ -1468,6 +1749,231 @@ mod tests {
 
         within(joined).await.unwrap().unwrap();
         within(silent.closed()).await;
+    }
+
+    /// A host with pairing open, and a tablet named `name` paired with it
+    /// (its pairing session over).
+    async fn paired_as(host: &Host, identity: &Identity, addr: SocketAddr, name: &str) -> Identity {
+        let offer = host.open_pairing().await.unwrap();
+        let tablet = Identity::generate().unwrap();
+        let endpoint = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        let (r, _ctl) = within(join_as(
+            &conn,
+            Some(offer.secret),
+            name,
+            ib_protocol::PROTOCOL_VERSION.minor,
+            true,
+        ))
+        .await;
+        r.unwrap();
+        conn.close("done");
+        until(|| host.current().is_none()).await;
+        tablet
+    }
+
+    /// `tablet` connects as `name` with an app of protocol 0.`minor`.
+    async fn connect_as(
+        identity: &Identity,
+        addr: SocketAddr,
+        tablet: &Identity,
+        name: &str,
+        minor: u16,
+        take_over: bool,
+    ) -> (
+        Connection,
+        Result<ib_protocol::HostHello, ib_session::SessionError>,
+        ib_transport::Control,
+    ) {
+        let endpoint = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        // The endpoint must outlive the connection.
+        std::mem::forget(endpoint);
+        let (r, ctl) = within(join_as(&conn, None, name, minor, take_over)).await;
+        (conn, r, ctl)
+    }
+
+    /// The name of the tablet in session, once it is `name`.
+    async fn in_session(host: &Host, name: &str) {
+        until(|| {
+            host.status
+                .borrow()
+                .tablet
+                .as_ref()
+                .is_some_and(|t| t.name == name)
+        })
+        .await;
+    }
+
+    /// The user of a second tablet taps the computer: the tablet takes it
+    /// over, and the first tablet is told who did before its session ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tablet_whose_user_asks_takes_the_computer_over() {
+        let (host, identity, addr, _) = running_host().await;
+        let first = paired_as(&host, &identity, addr, "Pad").await;
+        let second = paired_as(&host, &identity, addr, "iPad").await;
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        let (old, r, mut old_ctl) = connect_as(&identity, addr, &first, "Pad", minor, false).await;
+        r.unwrap();
+        in_session(&host, "Pad").await;
+
+        let (_new, r, _ctl) = connect_as(&identity, addr, &second, "iPad", minor, true).await;
+        r.unwrap();
+        let by = wait_for(&mut old_ctl, |m| match m {
+            ControlMessage::TakenOver { by } => Some(by),
+            _ => None,
+        })
+        .await;
+        assert_eq!(by, "iPad");
+        within(old.closed()).await;
+        in_session(&host, "iPad").await;
+    }
+
+    /// A connection the app makes on its own (waiting for the cable,
+    /// reconnecting) is told at once who is in session, and the session
+    /// goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_connection_is_told_who_is_in_session() {
+        let (host, identity, addr, _) = running_host().await;
+        let first = paired_as(&host, &identity, addr, "Pad").await;
+        let second = paired_as(&host, &identity, addr, "iPad").await;
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        let (old, r, _old_ctl) = connect_as(&identity, addr, &first, "Pad", minor, false).await;
+        r.unwrap();
+        in_session(&host, "Pad").await;
+
+        let started = std::time::Instant::now();
+        let (_new, r, _ctl) = connect_as(&identity, addr, &second, "iPad", minor, false).await;
+        assert!(
+            matches!(&r, Err(ib_session::SessionError::InUse { by }) if by == "Pad"),
+            "{r:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        // The first tablet's session goes on.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(host.current().map(|c| c.name).as_deref(), Some("Pad"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), old.closed())
+                .await
+                .is_err()
+        );
+    }
+
+    /// Apps from before protocol 0.6 can't say whether their user asked:
+    /// they are told Busy at once (so their reconnects never take the
+    /// computer back), unless they pair with the code on screen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_app_gets_busy_unless_it_pairs() {
+        let (host, identity, addr, _) = running_host().await;
+        let first = paired_as(&host, &identity, addr, "Pad").await;
+        let second = paired_as(&host, &identity, addr, "Old pad").await;
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        let old_minor = ib_protocol::TAKE_OVER_MINOR - 1;
+        let (_conn, r, mut ctl) = connect_as(&identity, addr, &first, "Pad", minor, false).await;
+        r.unwrap();
+        in_session(&host, "Pad").await;
+
+        let (_old, r, _) = connect_as(&identity, addr, &second, "Old pad", old_minor, true).await;
+        assert!(
+            matches!(
+                r,
+                Err(ib_session::SessionError::Rejected(
+                    ib_protocol::RejectReason::Busy
+                ))
+            ),
+            "{r:?}"
+        );
+        assert_eq!(host.current().map(|c| c.name).as_deref(), Some("Pad"));
+
+        // Scanning the code on screen is asking.
+        let offer = host.open_pairing().await.unwrap();
+        let endpoint = ib_transport::ClientEndpoint::new(second).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        let (r, _ctl) = within(join_as(
+            &conn,
+            Some(offer.secret),
+            "Old pad",
+            old_minor,
+            false,
+        ))
+        .await;
+        r.unwrap();
+        let by = wait_for(&mut ctl, |m| match m {
+            ControlMessage::TakenOver { by } => Some(by),
+            _ => None,
+        })
+        .await;
+        assert_eq!(by, "Old pad");
+        in_session(&host, "Old pad").await;
+    }
+
+    /// An app from before protocol 0.6 that is taken over just sees its
+    /// session end: it would stop reading at `TakenOver`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_app_is_not_told_who_took_over() {
+        let (host, identity, addr, _) = running_host().await;
+        let first = paired_as(&host, &identity, addr, "Old pad").await;
+        let second = paired_as(&host, &identity, addr, "iPad").await;
+        let old_minor = ib_protocol::TAKE_OVER_MINOR - 1;
+        let (old, r, mut old_ctl) =
+            connect_as(&identity, addr, &first, "Old pad", old_minor, false).await;
+        r.unwrap();
+        in_session(&host, "Old pad").await;
+
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        let (_new, r, _ctl) = connect_as(&identity, addr, &second, "iPad", minor, true).await;
+        r.unwrap();
+        within(async {
+            while let Ok(msg) = old_ctl.recv().await {
+                assert!(
+                    !matches!(msg, ControlMessage::TakenOver { .. }),
+                    "an older app got TakenOver"
+                );
+            }
+        })
+        .await;
+        within(old.closed()).await;
+        in_session(&host, "iPad").await;
+    }
+
+    /// A peer that isn't paired can't take the computer over, however much
+    /// it asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stranger_cannot_take_over() {
+        let (host, identity, addr, _) = running_host().await;
+        let first = paired_as(&host, &identity, addr, "Pad").await;
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        let (old, r, _old_ctl) = connect_as(&identity, addr, &first, "Pad", minor, false).await;
+        r.unwrap();
+        in_session(&host, "Pad").await;
+
+        let stranger = Identity::generate().unwrap();
+        let (_conn, r, _) = connect_as(&identity, addr, &stranger, "Stranger", minor, true).await;
+        assert!(
+            matches!(
+                r,
+                Err(ib_session::SessionError::Rejected(
+                    ib_protocol::RejectReason::NotPaired
+                ))
+            ),
+            "{r:?}"
+        );
+        assert_eq!(host.current().map(|c| c.name).as_deref(), Some("Pad"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), old.closed())
+                .await
+                .is_err()
+        );
     }
 
     /// Apps from before the display menu stop reading the control stream at
@@ -1500,6 +2006,7 @@ mod tests {
             &mut ctl,
             hello,
             Some((offer.secret.0, "Old tablet".into())),
+            false,
         ))
         .await
         .unwrap();
@@ -1581,9 +2088,14 @@ mod tests {
             screen_width: 1920,
             screen_height: 1200,
         };
-        ib_session::client_handshake(&mut ctl, hello, Some((offer.secret.0, "Tablet".into())))
-            .await
-            .unwrap();
+        ib_session::client_handshake(
+            &mut ctl,
+            hello,
+            Some((offer.secret.0, "Tablet".into())),
+            false,
+        )
+        .await
+        .unwrap();
         let displays = |m| match m {
             ControlMessage::Displays { displays, current } => Some((displays, current)),
             _ => None,
@@ -1745,9 +2257,14 @@ mod tests {
             screen_width: 1920,
             screen_height: 1200,
         };
-        ib_session::client_handshake(&mut ctl, hello, Some((offer.secret.0, "Tablet".into())))
-            .await
-            .unwrap();
+        ib_session::client_handshake(
+            &mut ctl,
+            hello,
+            Some((offer.secret.0, "Tablet".into())),
+            false,
+        )
+        .await
+        .unwrap();
         let listed = wait_for(&mut ctl, |m| match m {
             ControlMessage::Displays { displays, current } => Some((displays, current)),
             _ => None,
@@ -1915,9 +2432,14 @@ mod tests {
             screen_width: 1920,
             screen_height: 1200,
         };
-        ib_session::client_handshake(&mut ctl, hello, Some((offer.secret.0, "Tablet".into())))
-            .await
-            .unwrap();
+        ib_session::client_handshake(
+            &mut ctl,
+            hello,
+            Some((offer.secret.0, "Tablet".into())),
+            false,
+        )
+        .await
+        .unwrap();
         let available = wait_for(&mut ctl, |m| match m {
             ControlMessage::Keyboard { available } => Some(available),
             _ => None,

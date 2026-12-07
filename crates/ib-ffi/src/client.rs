@@ -226,13 +226,16 @@ impl Client {
     /// Connects (and pairs, with `pair`) by whatever link answers first:
     /// the network, or the USB cable. Blocks for up to about 10 s; call
     /// from a background thread. Remembers the computer on success.
+    ///
+    /// For the user's own request (a tap on the computer, a scanned code):
+    /// if another tablet is using the computer, this one takes it over.
     pub fn connect(
         &self,
         code: String,
         pair: bool,
         screen: ClientScreen,
     ) -> Result<Arc<Session>, InkbridgeError> {
-        let session = self.race(&code, pair, screen, Duration::from_secs(8))?;
+        let session = self.race(&code, pair, screen, Duration::from_secs(8), true)?;
         self.connected(&code, &session);
         Ok(session)
     }
@@ -240,14 +243,15 @@ impl Client {
     /// Waits up to `timeout_ms` for a paired computer to connect over the
     /// USB cable (it dials the tablet), taking turns between them. `None`
     /// after about `timeout_ms` if none did, there is no cable link (say,
-    /// on Wi-Fi), or this platform has no USB link. Blocks.
+    /// on Wi-Fi), or this platform has no USB link. Blocks. Never takes
+    /// the computer from another tablet.
     pub fn wait_usb(&self, screen: ClientScreen, timeout_ms: u32) -> Option<Arc<Session>> {
         let wait = Duration::from_millis(u64::from(timeout_ms));
         let started = std::time::Instant::now();
         let hosts = self.paired_hosts();
         if !hosts.is_empty() {
             let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
-            if let Ok(session) = self.cable(&host.code, false, screen, wait) {
+            if let Ok(session) = self.cable(&host.code, false, screen, wait, false) {
                 self.connected(&host.code, &session);
                 return Some(session);
             }
@@ -262,7 +266,8 @@ impl Client {
     /// `current` dropped, reconnects by any link; if it runs over the
     /// network, moves it onto the USB cable when the computer answers
     /// there. Returns the new session to use, or `None` after about
-    /// `timeout_ms` if there is nothing better. Blocks.
+    /// `timeout_ms` if there is nothing better. Blocks. Never takes the
+    /// computer from another tablet.
     pub fn better_session(
         &self,
         current: Arc<Session>,
@@ -279,11 +284,11 @@ impl Client {
             .map(|h| h.code);
         let better = match code {
             Some(code) if !current.is_connected() => self
-                .race(&code, false, screen, wait)
+                .race(&code, false, screen, wait, false)
                 .ok()
                 .map(|s| (code, s)),
             Some(code) if !current.host().usb && self.link != UsbLink::None => self
-                .cable(&code, false, screen, wait)
+                .cable(&code, false, screen, wait, false)
                 .ok()
                 .map(|s| (code, s)),
             _ => None,
@@ -377,12 +382,14 @@ impl Client {
 
     /// The network and the USB cable at once; the first to connect is
     /// used (the handshake, and pairing, happen only on that one).
+    /// `take_over`: see [`Session::establish`].
     fn race(
         &self,
         code: &str,
         pair: bool,
         screen: ClientScreen,
         wait: Duration,
+        take_over: bool,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer =
             PairingOffer::parse(code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
@@ -402,6 +409,7 @@ impl Client {
             self.device_name.clone(),
             pairing,
             screen,
+            take_over,
         )
     }
 
@@ -413,6 +421,7 @@ impl Client {
         pair: bool,
         screen: ClientScreen,
         wait: Duration,
+        take_over: bool,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer =
             PairingOffer::parse(code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
@@ -435,6 +444,7 @@ impl Client {
             self.device_name.clone(),
             pairing,
             screen,
+            take_over,
         )
     }
 }
