@@ -98,6 +98,10 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Alpha builds on GitHub use the shared development key too, so
+            // they update an install made from any machine. A store release
+            // would need its own key.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

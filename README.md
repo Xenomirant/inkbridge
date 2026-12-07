@@ -42,7 +42,8 @@ account, no subscription.
 How latency is measured: [docs/latency.md](docs/latency.md). iPad support is planned.
 
 ## Getting started
-Prebuilt downloads come with the first release; until then, [build from source](#building).
+Alpha builds for testing are on the [Releases page](https://github.com/Xenomirant/inkbridge/releases);
+[docs/install.md](docs/install.md) explains how to install them. Or [build from source](#building).
 
 1. Start **Inkbridge** on the computer. It lives in the tray (menu bar on macOS).
 2. Click **Pair a tablet** and scan the QR code with the Inkbridge app on the tablet.

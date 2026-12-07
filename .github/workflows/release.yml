@@ -1,0 +1,142 @@
+name: Release
+
+# Alpha builds for testers: a tag like v0.1.0-alpha.1 builds the desktop app
+# for each OS and the Android app, and attaches them to a draft pre-release
+# (published by hand after a look). Run by hand to get the builds as
+# workflow artifacts only.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: Desktop app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Per-user installer: no administrator rights needed.
+          - os: windows-latest
+            bundles: nsis
+          - os: macos-latest
+            bundles: app,dmg
+          # The oldest supported runner, so the AppImage runs on older
+          # distributions too (glibc).
+          - os: ubuntu-22.04
+            bundles: appimage,deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop
+      - name: Linux build packages (web view, tray, PipeWire, VA-API, AppImage)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libva-dev libclang-dev patchelf
+      - name: Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build and bundle
+        working-directory: apps/desktop
+        run: cargo tauri build --bundles ${{ matrix.bundles }} --ci
+      - name: Collect the installers
+        shell: bash
+        run: |
+          out="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$out"
+          cd apps/desktop/target/release/bundle
+          case "$RUNNER_OS" in
+            Windows) cp nsis/*.exe "$out/" ;;
+            macOS)
+              cp dmg/*.dmg "$out/"
+              # The app on its own, for testers who skip the disk image.
+              (cd macos && zip -qry "$out/Inkbridge_macos_aarch64.app.zip" Inkbridge.app) ;;
+            Linux) cp appimage/*.AppImage deb/*.deb "$out/" ;;
+          esac
+          ls -la "$out"
+      # The command-line host: diagnostics, and one-time setups the app
+      # has no button for yet (Linux pen pressure: --setup-uinput).
+      - uses: Swatinem/rust-cache@v2
+      - name: Command-line host
+        shell: bash
+        run: |
+          cargo build --release -p ib-host --bin inkbridge-host
+          os=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$GITHUB_WORKSPACE/dist/inkbridge-host_${os}.zip" ./target/release/inkbridge-host.exe
+          else
+            tar -czf "$GITHUB_WORKSPACE/dist/inkbridge-host_${os}.tar.gz" -C target/release inkbridge-host
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Rust targets for the tablet ABIs
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Build the release APK
+        working-directory: apps/android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./gradlew assembleRelease
+          mkdir -p ../../dist
+          cp app/build/outputs/apk/release/app-release.apk "../../dist/Inkbridge_android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft pre-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Alpha build for testing. How to install, and what to do when something doesn't work:"
+            echo "https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/install.md"
+            echo
+            echo "The builds are not signed by Apple or Microsoft yet, so macOS and Windows warn before the"
+            echo "first start (the guide shows how to open them). SHA256SUMS.txt lists each file's checksum."
+          } > notes.md
+          gh release create "$TAG" dist/* --draft --prerelease --title "Inkbridge $TAG" --notes-file notes.md
