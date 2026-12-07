@@ -392,8 +392,8 @@ pub struct Session {
     /// Whether the computer types what the tablet sends (protocol 0.3).
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
-    /// Whether two-finger gestures go to the computer as plain touch
-    /// (protocol 0.5 `TouchGestures`).
+    /// Whether fingers go to the computer as plain touch (protocol 0.5
+    /// `TouchGestures`).
     native_touch: Arc<AtomicBool>,
     /// Whether the computer's pen is on another tablet (protocol 0.7
     /// `PenElsewhere`).
@@ -468,6 +468,14 @@ impl Session {
     /// Whether the computer can type for the tablet (show a keyboard).
     pub fn keyboard_available(&self) -> bool {
         self.keyboard.load(Ordering::Acquire)
+    }
+
+    /// Whether the computer injects real touch and the tablet shows its
+    /// picture (protocol 0.5 `TouchGestures`): fingers can touch it as its
+    /// own screen, so the app shows the finger-touch switch. May change
+    /// during the session.
+    pub fn native_touch(&self) -> bool {
+        self.native_touch.load(Ordering::Acquire)
     }
 
     /// What the computer calls its modifier keys.
@@ -988,11 +996,6 @@ impl Session {
     /// Whether another tablet took the computer over from this session.
     pub(crate) fn taken_over(&self) -> bool {
         self.taken_over.lock().is_ok_and(|g| g.is_some())
-    }
-
-    /// Whether the computer takes two-finger gestures as plain touch.
-    pub(crate) fn native_touch(&self) -> bool {
-        self.native_touch.load(Ordering::Acquire)
     }
 
     /// Runs `task` on the session's runtime (timers of the input code).
