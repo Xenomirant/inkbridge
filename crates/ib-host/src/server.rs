@@ -82,13 +82,22 @@ impl Drop for Slot {
 /// latency; when it's full the pipeline skips to a keyframe instead.
 const VIDEO_QUEUE: usize = 3;
 
-/// Whether only one session at a time may capture the main display. The
-/// Linux portal gives this process one stream of it, which one capture
-/// reads at a time (`ib-capture/src/pipewire.rs`): until the host shares
-/// its frames (ADR-0014 step 6), a second session on the main display gets
-/// no picture there. macOS and Windows capture a display as often as
-/// asked.
-const ONE_MAIN_STREAM: bool = cfg!(not(any(windows, target_os = "macos")));
+/// Whether only one session at a time may capture the main display: when
+/// it comes from the Wayland portal, which gives this process one stream
+/// of it that one capture reads at a time (`ib-capture/src/pipewire.rs`).
+/// Until the host shares its frames (ADR-0014 step 6), a second session on
+/// the main display gets no picture there. macOS, Windows and X11 capture
+/// a display as often as asked.
+fn one_main_stream() -> bool {
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    {
+        crate::wayland::desktop().is_some()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+    {
+        false
+    }
+}
 
 /// Makes a capture source of a display (`None`: the main one), in place of
 /// the OS's (tests).
@@ -429,7 +438,7 @@ pub struct Host {
     /// The tablets in session, by fingerprint.
     sessions: std::sync::Mutex<HashMap<ib_transport::Fingerprint, Entry>>,
     /// The session capturing the main display, where only one may
-    /// ([`ONE_MAIN_STREAM`]).
+    /// ([`one_main_stream`]).
     main_stream: std::sync::Mutex<Option<SessionId>>,
     /// Capture in place of the OS's (tests).
     capture: std::sync::OnceLock<CaptureFactory>,
@@ -1288,14 +1297,16 @@ impl Host {
 
     /// Whether session `pen` may capture `display` (`None`: the main one):
     /// always, except the main display where only one session may
-    /// ([`ONE_MAIN_STREAM`]). Taking another display gives the main one
+    /// ([`one_main_stream`]). Taking another display gives the main one
     /// back.
     fn claim_capture(&self, pen: SessionId, display: Option<u64>) -> bool {
         let mut main = self
             .main_stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        claim_main_stream(&mut main, ONE_MAIN_STREAM, pen, display)
+        // Capture made in place of the OS's (tests) is never the portal's.
+        let one = self.capture.get().is_none() && one_main_stream();
+        claim_main_stream(&mut main, one, pen, display)
     }
 
     /// Session `pen` ended: another may capture the main display.
