@@ -313,11 +313,18 @@ struct Settings {
     /// Local ink: the short trail drawn at once behind the pen tip
     /// ([`crate::InkTrail`]).
     ink_preview: bool,
+    /// One-finger touch: where the computer takes real touch, a finger
+    /// touches it as its own screen while no pen is near
+    /// ([`crate::PenInput::set_finger_touch`]).
+    finger_touch: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { ink_preview: true }
+        Self {
+            ink_preview: true,
+            finger_touch: true,
+        }
     }
 }
 
@@ -378,16 +385,22 @@ impl Client {
 
     /// Turns local ink on or off, for this and later sessions.
     pub fn set_ink_preview(&self, on: bool) -> Result<(), InkbridgeError> {
-        let mut settings = self
-            .settings
+        self.change_settings(|s| s.ink_preview = on)
+    }
+
+    /// Whether a finger touches the computer as its own screen while no
+    /// pen is near, where the computer takes real touch (on unless turned
+    /// off). Hand it to [`crate::PenInput::set_finger_touch`].
+    pub fn finger_touch(&self) -> bool {
+        self.settings
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = settings.clone();
-        changed.ink_preview = on;
-        let json = serde_json::to_vec_pretty(&changed).map_err(io_error)?;
-        write_private(&self.dir.join(SETTINGS), &json)?;
-        *settings = changed;
-        Ok(())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finger_touch
+    }
+
+    /// Turns one-finger touch on or off, for this and later sessions.
+    pub fn set_finger_touch(&self, on: bool) -> Result<(), InkbridgeError> {
+        self.change_settings(|s| s.finger_touch = on)
     }
 
     /// The identity computers know this tablet by.
@@ -614,6 +627,20 @@ impl Client {
 }
 
 impl Client {
+    /// Changes the settings and saves them; unchanged if saving fails.
+    fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<(), InkbridgeError> {
+        let mut settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = settings.clone();
+        change(&mut changed);
+        let json = serde_json::to_vec_pretty(&changed).map_err(io_error)?;
+        write_private(&self.dir.join(SETTINGS), &json)?;
+        *settings = changed;
+        Ok(())
+    }
+
     pub(crate) fn open(
         dir: PathBuf,
         device_name: String,
@@ -1027,6 +1054,28 @@ mod tests {
         drop(client);
         let again = Client::open(dir, "Tablet".into(), UsbLink::None).unwrap();
         assert!(!again.ink_preview());
+    }
+
+    #[test]
+    fn finger_touch_is_on_until_turned_off_and_stays_off() {
+        let dir = temp_dir("finger-touch");
+        let client = Client::open(dir.clone(), "Tablet".into(), UsbLink::None).unwrap();
+        assert!(client.finger_touch());
+        client.set_finger_touch(false).unwrap();
+        drop(client);
+        let again = Client::open(dir, "Tablet".into(), UsbLink::None).unwrap();
+        assert!(!again.finger_touch());
+        assert!(again.ink_preview(), "the other settings are untouched");
+    }
+
+    #[test]
+    fn settings_from_before_finger_touch_turn_it_on() {
+        let dir = temp_dir("old-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SETTINGS), br#"{ "ink_preview": false }"#).unwrap();
+        let client = Client::open(dir, "Tablet".into(), UsbLink::None).unwrap();
+        assert!(client.finger_touch());
+        assert!(!client.ink_preview());
     }
 
     #[test]
