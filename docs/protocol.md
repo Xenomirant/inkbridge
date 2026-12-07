@@ -23,9 +23,9 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
 A peer that hasn't opened its control stream and passed step 2 (pairing included, and its answer to `InUse` below) within 5 s of connecting is dropped. Peers authenticate while a session runs, so a silent connection keeps nobody out. At most one unpaired peer is authenticated at a time: another one arriving meanwhile is closed as `busy`, and paired tablets never wait for unpaired ones. A peer arriving while the host's pairing store is busy for a moment (a tablet being saved) can't be told apart yet: at most two of those authenticate at a time, so strangers don't get around the cap that way and paired tablets aren't turned away for it.
 
 ## Another tablet in session (0.6)
-The host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. When a paired tablet has passed step 2 while another tablet's session runs:
+By default the host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. With the host setting "Several tablets at once" (ADR-0014) it serves up to N tablets (2 unless set), each in a session of its own. A paired tablet that passes step 2 while the host has room gets `HostHello` and its session starts beside the others; nothing changes on the wire. The rules below apply when the host is full (with the setting off: while one tablet is in session), and the session a newcomer would take over is the one whose pen touched its screen longest ago (a pen not used yet first, then the oldest session). When a paired tablet has passed step 2 while the host is full:
 - **The same tablet** (same certificate) replaces its own session without being asked: the app restarted, the network changed, or the session moves onto the USB cable.
-- **A client of 0.6 or later** gets `InUse { by }`, the name of the tablet in session, instead of `HostHello`. If its user asked for this connection (tapped the computer, or scanned its code), it answers `TakeOver`. The host then sends `TakenOver { by }` with the new tablet's name to the old tablet (only if it is 0.6 or later, older apps just see the session end), waits up to a second for that tablet to close the connection (closing it first could drop the message unread), ends the session and continues the handshake with `HostHello`. Connections the app makes on its own (waiting for a computer on the cable, reconnecting, moving onto the cable) answer `Goodbye` and close, and the app tells its user that the computer is in use by `by`. The old tablet's reconnects are of that kind, so it doesn't take the computer back.
+- **A client of 0.6 or later** gets `InUse { by }`, the name of the tablet whose session it would take over, instead of `HostHello`. If its user asked for this connection (tapped the computer, or scanned its code), it answers `TakeOver`. The host then sends `TakenOver { by }` with the new tablet's name to the old tablet (only if it is 0.6 or later, older apps just see the session end), waits up to a second for that tablet to close the connection (closing it first could drop the message unread), ends the session and continues the handshake with `HostHello`. Connections the app makes on its own (waiting for a computer on the cable, reconnecting, moving onto the cable) answer `Goodbye` and close, and the app tells its user that the computer is in use by `by`. The old tablet's reconnects are of that kind, so it doesn't take the computer back.
 - **A client before 0.6** can't say whether its user asked. It gets `Reject { Busy }` at once, unless it paired with the code on screen in this connection, which counts as asking. Treating its reconnects as asking would let two tablets take the computer from each other in a loop.
 - **Pairing** with the valid secret is asking, whatever the version: the host doesn't send `InUse` then.
 
@@ -43,7 +43,12 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
   can make the tablet an extra screen ends the list with its offers (entries without a size);
   choosing one adds a display, which then appears in the list as the current one. The host
   remembers each tablet's choice and starts its next session there. The list holds the displays and
-  the tablet's own extra screen, not another tablet's.
+  the tablet's own extra screen, not another tablet's. With several tablets in session, the host
+  resolves a `SelectDisplay` index against the list it last sent to that tablet, and one tablet's
+  choice can change another's display: a tablet that asks for the extra screen takes it, and the
+  tablet that had it gets `Displays` with the main display as the current one, then `SetRegion`,
+  and its session goes on there (it is never closed for this). The same happens when the display a
+  tablet shows goes away.
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning

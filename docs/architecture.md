@@ -105,7 +105,12 @@ inkbridge/
   showed last (kept in `displays.txt` in the config folder), or on the main display if that one is
   gone or another tablet in session shows it. There is one extra screen, and the tablet that asked
   for it last has it. A session passes its display to capture and to the pen thread. Nothing reads
-  a host-wide choice.
+  a host-wide choice. When one session changes the displays it tells the others, and a session
+  whose display was taken or is gone moves to the main display and goes on.
+- Each session has its own capture and encoder. Without a hardware encoder, a software encoder made
+  while another runs gets a 1280×720 pixel budget and 30 fps ([ADR-0014](adr/0014-several-tablets.md),
+  decision 6). On Linux one session at a time captures the main display, as the portal gives one
+  stream of it.
 
 ### 5.4 Tablet client (`apps/android`)
 - Kotlin + Jetpack Compose UI; **SurfaceView** with `MediaCodec` low-latency decode (`KEY_LOW_LATENCY`), presented as soon as decoded.
@@ -145,6 +150,20 @@ Normalised tablet coordinates → streamed region → desktop global coordinates
 
 ### 5.7 Host app (`apps/desktop`)
 Tauri (Rust backend + small web UI): tray icon, pairing QR, display/region picker, transport status (Wi-Fi/USB, latency), permission checklist with "why" explanations. Runs as a normal user process; optional autostart via per-user mechanisms only.
+
+### 5.8 Sessions (`ib-host/src/server.rs`)
+The host keeps a session map keyed by the tablet's certificate fingerprint and runs up to
+`max_sessions` sessions at once ([ADR-0014](adr/0014-several-tablets.md)). The limit is 1 unless the
+host setting "Several tablets at once" is on (the desktop window's Advanced section, or
+`--several-tablets`), then 2 unless set otherwise. Its default is decided once two-tablet latency is
+measured. Each session has its own connection, control loop, video pipeline, display choice, pen
+session id, status entry and round trip. Shared: the pen thread with its arbiter (§5.5), the display
+model (§5.3), the pairing store and the cable links. One function, `admit`
+(`server/admission.rs`), places an authenticated tablet: it starts beside the others while there is
+room, replaces its own session, takes over the session whose pen touched its screen longest ago if
+its user asked, and is told who is in session (`InUse`) or `Busy` otherwise. The cable links ask for
+the paired tablets not in session and for the tablets in session over Wi-Fi. `HostStatus::tablets`
+lists the tablets in session, which the tray and the window show.
 
 ## 6. Permissions matrix (the "no scary setup" promise)
 

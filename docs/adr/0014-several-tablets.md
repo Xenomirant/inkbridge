@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps)
+- Status: Accepted (option B, built in steps; steps 1–4 done, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context

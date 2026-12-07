@@ -311,8 +311,8 @@ the sink. The host still runs one session, which takes the free pen with its fir
 changes yet. Tested with two simulated tablets (clocks hours apart, contact taking the pen from a
 hovering tablet, strokes never taken over, one tablet leaving during the other's stroke, fingers
 waiting for the stroke). The pen thread's own time per pen batch stays at about 45 ns in release on
-the MacBook (`time_per_pen_batch`, an ignored timing test). To do with several sessions (step 4): tell
-admission when each session last used the pen.
+the MacBook (`time_per_pen_batch`, an ignored timing test). Step 4 tells admission when each
+session's pen last touched.
 
 Step 3 done: display state per tablet (`ib-host/src/displays.rs`, ADR-0014 decision 3). The display
 model keeps, per tablet fingerprint, the display it shows, its extra-screen kind and size step, and
@@ -332,16 +332,49 @@ so nothing slow such as GNOME's tablet mapping runs again). With one session not
 that each tablet starts where it was last. Tested on the fake display backend with two tablets
 (their own displays, a taken display, the extra screen moving to the newer request, the grace per
 tablet, the file in a temporary folder across a restart, a session cut off by a host stop). Not
-checked on real displays yet. To do with several sessions (step 4): the session of the tablet whose
-extra screen was taken restarts its capture on the main display, sends it `SetDisplay` and tells it
-the new list (`DisplaysChanged`).
+checked on real displays yet. Step 4 below makes the session of the tablet whose extra screen was
+taken follow.
+
+Step 4 done: several sessions, behind the host setting "Several tablets at once"
+(`ServiceOptions::several_tablets` and `max_tablets`, the desktop window's Advanced section and
+`settings.json`, `inkbridge-host --several-tablets` / `--max-tablets N`). It is off by default until
+step 5 has measured two tablets (decision 7): then the host keeps one session and the take-over of
+ADR-0013, as before. On, the limit is 2 unless set.
+- The server keeps a session map keyed by fingerprint (`ib-host/src/server.rs`). Each session has
+  its own connection, control loop, video pipeline, display choice, pen session id, status entry
+  and round trip. The pen thread with its arbiter, the display model, the pairing store and the
+  cable links are shared. `admit` gets the limit, and each session's last pen contact (one atomic
+  store per touching batch, on the network task, not the pen thread).
+- `HostStatus::tablets` lists the tablets in session (`tablet()` gives the first). The window lists
+  each with its link and round trip, the tray's menu line names each, and each one that connects
+  gets a notification.
+- While there is room, the cable links dial the paired tablets not in session, and every tablet in
+  session over Wi-Fi to move onto the cable. Cables that carry a session are not dialled.
+- `SelectDisplay` is resolved against the menu last sent to that session, by the display's id. A
+  session that changes the displays tells the others (`DisplaysChanged`). One whose display was
+  taken (its extra screen) or is gone moves to the main display, restarts its capture there and
+  sends the new list. It is never closed for this.
+- Without a hardware encoder, a software encoder made while another runs gets a 1280×720 pixel
+  budget and 30 fps (decision 6). Hardware encoders are not limited.
+- Linux: one session at a time captures the main portal stream. A second session on the main
+  display has no picture until it chooses another display (the extra screen) or reconnects after
+  the first leaves. Step 6 (a fan-out of the latest frame) lifts this.
+- Session problems (screen capture, software encoder) clear when the last session ends, not when
+  any one does.
+Tested on loopback with fake tablets: two tablets in session at once, both with a picture from a
+fake screen and both pens injected through the real pen thread in turn; one more tablet whose user
+asks takes over the session whose pen touched longest ago, and an automatic connection is told
+that tablet's name; the cable wants with room; a menu index outside the list sent; the setting's
+defaults. Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
+`a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
+latency with two pipelines (step 5).
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
   picture, the hardware encoder falling back to the CPU, a pen backend that can't be used, the
   Wayland portal, and the macOS Screen Recording and Accessibility permissions. A session's problems
-  clear when it ends, Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
+  clear when it ends (with several tablets, when the last session ends), Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
   once capture works (its grant applies only to a new process), a pen backend's once a sample gets
   through. The desktop window's status card and the tray tooltip show them; on macOS
   with "Open System Settings" (the pane of the permission) and, for Screen Recording, which needs a

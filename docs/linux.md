@@ -70,6 +70,17 @@ private interface; desktops whose portal lacks virtual sources don't offer the m
   [#2078](https://github.com/flatpak/xdg-desktop-portal/pull/2078)). Taps and keys work there;
   moving the pointer and touch don't, until that fix ships.
 
+## Several tablets at once
+
+With the host setting "Several tablets at once" (ADR-0014), each tablet has its own session. The
+portal gives the host one stream of the main display, which one capture reads at a time, so one
+session at a time shows the main display. A second tablet whose session starts there gets no picture
+(its pen still works) until it chooses "Use this tablet as an extra screen", or reconnects after the
+first tablet has left. There is one extra screen: a tablet that asks for it takes it, and the tablet
+that had it moves to the main display (without a picture there while another tablet shows it). Sharing the main display's frames between sessions comes
+later (ADR-0014 step 6), as do per-tablet uinput devices and a portal token per tablet for two extra
+screens (step 7).
+
 ## Hardware encoding (VA-API)
 
 When the GPU's VA-API driver can encode H.264 (Intel `iHD`/`i965`, AMD `radeonsi`, Mesa `d3d12` on
