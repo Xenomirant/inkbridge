@@ -66,10 +66,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        usbWatching = false
+        usbWatcher.stop()
     }
 
-    @Volatile private var usbWatching = false
+    /** One USB watcher thread at most, also over a quick pause and resume while it waits. */
+    private val usbWatcher = SingleWorker()
 
     /**
      * USB: while this screen is open, wait for a paired computer to dial in
@@ -81,12 +82,11 @@ class MainActivity : ComponentActivity() {
     private fun startUsbWatcher() {
         val client = Core.client(this)
         if (client.pairedHosts().isEmpty()) return
-        if (usbWatching) return
-        usbWatching = true
+        if (!usbWatcher.start()) return
         val metrics = resources.displayMetrics
         val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
         thread(name = "inkbridge-usb") {
-            while (usbWatching) {
+            while (usbWatcher.keepGoing()) {
                 // The core listens on the tethering link while one is up. A
                 // connection started on this screen tries the cable itself.
                 val session = if (busy) {
@@ -98,8 +98,8 @@ class MainActivity : ComponentActivity() {
                 when {
                     session == null -> {}
 
-                    usbWatching && !busy -> {
-                        usbWatching = false
+                    usbWatcher.wanted && !busy -> {
+                        usbWatcher.stop()
                         runOnUiThread { onConnected(session) }
                     }
 
