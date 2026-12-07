@@ -311,11 +311,12 @@ impl Host {
         // One accept is kept across sessions: dropping it part-way would
         // drop the tablet whose handshake it is carrying.
         let mut accept = Box::pin(self.endpoint.accept());
-        // A tablet that connected while another session was running.
-        let mut waiting: Option<Connection> = None;
+        // A tablet that connected while another session was running, and
+        // whether it is paired.
+        let mut waiting: Option<(Connection, bool)> = None;
         let mut dialed = self.dialed_rx.lock().await;
         loop {
-            let conn = if let Some(conn) = waiting.take() {
+            let conn = if let Some((conn, _)) = waiting.take() {
                 conn
             } else {
                 tokio::select! {
@@ -373,11 +374,30 @@ impl Host {
                     tracing::info!("the tablet reconnected, ending its previous session");
                     conn.close("replaced by a new connection");
                 }
-                if let Some(old) = waiting.replace(new) {
+                // A stranger must not push a paired tablet out of the
+                // queue: one reconnecting every few seconds would keep it
+                // out for good.
+                let paired = self.surely_paired(new.peer_fingerprint());
+                if let Some((old, true)) = &waiting
+                    && !paired
+                    && old.peer_fingerprint() != new.peer_fingerprint()
+                {
+                    tracing::debug!(peer = %new.remote_addr(), "busy: a paired tablet is waiting");
+                    new.close("busy");
+                    continue;
+                }
+                if let Some((old, _)) = waiting.replace((new, paired)) {
                     old.close("another tablet is waiting");
                 }
             }
         }
+    }
+
+    /// Whether `peer` is a paired tablet, without waiting for the store:
+    /// the accept loop must not wait for a lock that the session it
+    /// stopped polling may be queued on. A busy store counts as not paired.
+    fn surely_paired(&self, peer: ib_transport::Fingerprint) -> bool {
+        self.store.try_lock().is_ok_and(|s| s.is_paired(peer))
     }
 
     /// Adds a way to reach tablets on a cable (see [`crate::links`]).
@@ -1403,6 +1423,36 @@ mod tests {
             .await
             .unwrap();
         gets_in_past(&host, &identity, addr, tablet).await;
+        within(silent.closed()).await;
+    }
+
+    /// Strangers that keep connecting must not push a waiting paired
+    /// tablet out of the queue: it gets in once the silent peer's handshake
+    /// deadline ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_cannot_push_a_waiting_tablet_out() {
+        let (host, identity, addr, offer) = running_host().await;
+        let tablet = paired_tablet(&host, &identity, addr, &offer).await;
+        let stranger = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        let silent = within(stranger.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        until(|| host.session.try_lock().is_err()).await;
+
+        let endpoint = ib_transport::ClientEndpoint::new(tablet).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        let joined = tokio::spawn(async move { within(join(&conn, None)).await });
+        // Let the host queue the tablet before the next stranger comes.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let next = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        let pushy = within(next.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(pushy.closed()).await;
+
+        within(joined).await.unwrap().unwrap();
         within(silent.closed()).await;
     }
 
