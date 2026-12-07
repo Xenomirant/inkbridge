@@ -351,14 +351,17 @@ ADR-0013, as before. On, the limit is 2 unless set.
 - While there is room, the cable links dial the paired tablets not in session, and every tablet in
   session over Wi-Fi to move onto the cable. Cables that carry a session are not dialled.
 - `SelectDisplay` is resolved against the menu last sent to that session, by the display's id. A
-  session that changes the displays tells the others (`DisplaysChanged`). One whose display was
-  taken (its extra screen) or is gone moves to the main display, restarts its capture there and
-  sends the new list. It is never closed for this.
+  session that changes the displays, or ends, tells the others (`DisplaysChanged`). One whose
+  display was taken (its extra screen) or is gone moves to the main display, restarts its capture
+  there and sends the new list. It is never closed for this. One without a picture tries again (the
+  main display's one stream may be free now) and sets up touch for the picture. Nothing watches for
+  displays plugged in or out: an unplugged display is noticed at the next change by another session,
+  or when the tablet chooses again.
 - Without a hardware encoder, a software encoder made while another runs gets a 1280×720 pixel
   budget and 30 fps (decision 6). Hardware encoders are not limited.
-- Linux: one session at a time captures the main portal stream. A second session on the main
-  display has no picture until it chooses another display (the extra screen) or reconnects after
-  the first leaves. Step 6 (a fan-out of the latest frame) lifts this.
+- Linux on Wayland: one session at a time captures the main portal stream. A second session on the
+  main display has no picture until it chooses another display (the extra screen) or the first
+  leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
 - Session problems (screen capture, software encoder) clear when the last session ends, not when
   any one does.
 Tested on loopback with fake tablets: two tablets in session at once, both with a picture from a

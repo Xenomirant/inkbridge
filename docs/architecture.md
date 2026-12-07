@@ -105,8 +105,10 @@ inkbridge/
   showed last (kept in `displays.txt` in the config folder), or on the main display if that one is
   gone or another tablet in session shows it. There is one extra screen, and the tablet that asked
   for it last has it. A session passes its display to capture and to the pen thread. Nothing reads
-  a host-wide choice. When one session changes the displays it tells the others, and a session
-  whose display was taken or is gone moves to the main display and goes on.
+  a host-wide choice. When one session changes the displays or ends it tells the others, and a
+  session whose display was taken or is gone moves to the main display and goes on; one without a
+  picture tries again. Displays plugged in or out are not watched, so an unplugged display is noticed
+  at the next such change.
 - Each session has its own capture and encoder. Without a hardware encoder, a software encoder made
   while another runs gets a 1280×720 pixel budget and 30 fps ([ADR-0014](adr/0014-several-tablets.md),
   decision 6). On Linux one session at a time captures the main display, as the portal gives one

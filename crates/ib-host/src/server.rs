@@ -167,8 +167,9 @@ enum Command {
     /// End the session, for this reason.
     Stop(Stop),
     /// Another session changed the displays (it took the extra screen, for
-    /// one): move to the main display if this one's display was taken or
-    /// is gone, and send the menu again if it changed.
+    /// one) or ended: move to the main display if this one's display was
+    /// taken or is gone, try the picture again if there is none, and send
+    /// the menu again if it changed.
     DisplaysChanged,
 }
 
@@ -625,8 +626,10 @@ impl Host {
     }
 
     /// Session `pen` of tablet `owner` is over: it leaves the session map
-    /// and the status. Once no session runs, the session problems go too:
-    /// the next session tries capture and the encoder again.
+    /// and the status, and the other sessions look again at what they
+    /// show (one without a picture may get the main display it ended).
+    /// Once no session runs, the session problems go too: the next session
+    /// tries capture and the encoder again.
     fn session_over(&self, owner: Owner, pen: SessionId) {
         let none_left = {
             let mut sessions = self.sessions();
@@ -636,6 +639,7 @@ impl Host {
             sessions.is_empty()
         };
         self.release_main_stream(pen);
+        self.displays_changed(owner);
         self.publish_tablets();
         if none_left {
             self.problems.session_ended();
@@ -1720,10 +1724,12 @@ impl Host {
         Ok(())
     }
 
-    /// Another session changed the displays: if this tablet's display was
-    /// taken (another tablet took its extra screen) or is gone, it moves
-    /// to the main display, and the session goes on there. Otherwise the
-    /// menu is sent again if it changed.
+    /// Another session changed the displays or ended: if this tablet's
+    /// display was taken (another tablet took its extra screen) or is gone,
+    /// it moves to the main display, and the session goes on there.
+    /// Otherwise a session without a picture tries again (the main
+    /// display's one stream may be free now), and the menu is sent again
+    /// if it changed.
     async fn follow_displays(
         &self,
         ctl: &mut ib_transport::Control,
@@ -1732,6 +1738,9 @@ impl Host {
         let displays = self.displays();
         let owner = session.owner;
         if displays.still_shows(owner, session.capture_on) {
+            if session.video.is_none() && session.video_out.is_some() {
+                return self.remap(ctl, session).await;
+            }
             let menu = self.display_menu(session);
             let same = menu.len() == session.sent.len()
                 && menu.iter().zip(&session.sent).all(|(a, b)| a.0 == b.0);
@@ -3367,6 +3376,27 @@ mod tests {
             .await
             .unwrap();
         assert!(wait_for(&mut ctl_b, touch_msg).await, "B has one now");
+    }
+
+    /// On a main display of one stream, a second tablet there gets the
+    /// picture once the first tablet leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_main_display_freed_goes_to_the_tablet_without_a_picture() {
+        let (host, identity, addr, _) = fake_display_host(2, &[]);
+        host.limit_main_stream();
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has the picture");
+        let (conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        assert!(!wait_for(&mut ctl_b, touch_msg).await, "B has none");
+
+        ctl_a.send(&ControlMessage::Goodbye).await.unwrap();
+        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has it now");
+        let mut video = within(conn_b.accept_video()).await.unwrap();
+        let first = within(video.recv()).await.unwrap();
+        assert_eq!(first.kind, ib_protocol::FrameKind::Key);
+        assert_eq!(names(&host), ["Pad B"]);
     }
 
     /// Where the main display is one stream for the process (Linux), one

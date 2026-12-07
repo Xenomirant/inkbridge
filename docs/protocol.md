@@ -47,8 +47,9 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
   resolves a `SelectDisplay` index against the list it last sent to that tablet, and one tablet's
   choice can change another's display: a tablet that asks for the extra screen takes it, and the
   tablet that had it gets `Displays` with the main display as the current one, then `SetRegion`,
-  and its session goes on there (it is never closed for this). The same happens when the display a
-  tablet shows goes away.
+  and its session goes on there (it is never closed for this). A tablet whose display was unplugged
+  moves there too, when another tablet next changes the displays or leaves (the host doesn't watch
+  for displays plugged in or out yet), or when it chooses again.
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning

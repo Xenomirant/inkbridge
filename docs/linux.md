@@ -75,12 +75,13 @@ private interface; desktops whose portal lacks virtual sources don't offer the m
 With the host setting "Several tablets at once" (ADR-0014), each tablet has its own session. On
 Wayland the portal gives the host one stream of the main display, which one capture reads at a time,
 so one session at a time shows the main display. On X11 every session captures the main display on
-its own, as on macOS and Windows, and the rest of this section doesn't apply. A second tablet whose session starts there gets no picture
-(its pen still works) until it chooses "Use this tablet as an extra screen", or reconnects after the
-first tablet has left. There is one extra screen: a tablet that asks for it takes it, and the tablet
-that had it moves to the main display (without a picture there while another tablet shows it). Sharing the main display's frames between sessions comes
-later (ADR-0014 step 6), as do per-tablet uinput devices and a portal token per tablet for two extra
-screens (step 7).
+its own, as on macOS and Windows, and the rest of this section doesn't apply. A second tablet whose
+session starts there gets no picture (its pen still works) until it chooses "Use this tablet as an
+extra screen", or the first tablet leaves. There is one extra screen: a tablet that asks for it
+takes it, and the tablet that had it moves to the main display (without a picture there while
+another tablet shows it). Sharing the main display's frames between sessions comes later (ADR-0014
+step 6), as do per-tablet uinput devices and a portal token per tablet for two extra screens
+(step 7).
 
 ## Hardware encoding (VA-API)
 
