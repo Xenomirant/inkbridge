@@ -537,6 +537,49 @@ impl Pad {
         self.fingers = Fingers::Idle;
     }
 
+    /// The OS took one finger away (a rejected palm): its contact is
+    /// cancelled, without a click, and the other fingers go on. A
+    /// two-finger gesture it was part of is cancelled as a whole.
+    pub(crate) fn finger_cancelled(&mut self, id: u32, t_us: u64, out: &dyn Output) {
+        match self.fingers {
+            Fingers::Direct => self.cancel_contact(id, out),
+            Fingers::Gestures
+                if self.gesture != Gesture::None && (self.ids.0 == id || self.ids.1 == id) =>
+            {
+                self.end_gesture(FingerPhase::Cancel, t_us, out);
+            }
+            Fingers::Gestures | Fingers::Idle => {}
+        }
+    }
+
+    /// Direct touch: one contact cancelled, every other finger down in the
+    /// same frame. The finger stays out until the client stops listing it.
+    fn cancel_contact(&mut self, client_id: u32, out: &dyn Output) {
+        let Some(slot) = self
+            .contacts
+            .iter()
+            .position(|c| c.is_some_and(|(id, _)| id == client_id))
+        else {
+            return;
+        };
+        let frame = (0u8..)
+            .zip(self.contacts)
+            .filter_map(|(id, c)| {
+                c.map(|(cid, at)| {
+                    let phase = if cid == client_id {
+                        FingerPhase::Cancel
+                    } else {
+                        FingerPhase::Move
+                    };
+                    self.finger(id, at, phase)
+                })
+            })
+            .collect();
+        self.contacts[slot] = None;
+        self.ignored.push(client_id);
+        out.touch(frame);
+    }
+
     fn end_gesture(&mut self, phase: FingerPhase, t_us: u64, out: &dyn Output) {
         match self.gesture {
             // A lift lets the computer coast (inertia); the pen stops it.
@@ -668,6 +711,16 @@ impl PenInput {
             return;
         };
         self.with(|p| p.cancel_fingers(t_us, &*session));
+    }
+
+    /// The OS cancelled one finger's touch (a rejected palm: Android's
+    /// `FLAG_CANCELED` on a pointer going up, a cancelled `UITouch`); the
+    /// other fingers go on. Then hand over the fingers still touching.
+    pub fn finger_cancelled(&self, id: u32, t_us: u64) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        self.with(|p| p.finger_cancelled(id, t_us, &*session));
     }
 
     /// The user's switch ([`crate::Client::finger_touch`]): where the
@@ -1059,6 +1112,73 @@ mod tests {
                 [(0, FingerPhase::Down)],
                 [(0, FingerPhase::Cancel)],
                 [(0, FingerPhase::Down)]
+            ]
+        );
+    }
+
+    /// The OS rejecting a palm next to a finger: the palm's contact is
+    /// cancelled (no click), the finger goes on and lifts as usual.
+    #[test]
+    fn a_cancelled_finger_is_cancelled_and_the_others_go_on() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        p.fingers(&at(&[(3, 500.0, 500.0), (4, 700.0, 600.0)]), LATER, &out);
+        p.finger_cancelled(4, LATER + 5, &out);
+        p.fingers(&at(&[(3, 510.0, 500.0)]), LATER + 10, &out);
+        p.fingers(&[], LATER + 20, &out);
+        assert_eq!(
+            frames(&out),
+            [
+                vec![(0, FingerPhase::Down), (1, FingerPhase::Down)],
+                vec![(0, FingerPhase::Move), (1, FingerPhase::Cancel)],
+                vec![(0, FingerPhase::Move)],
+                vec![(0, FingerPhase::Up)]
+            ]
+        );
+    }
+
+    /// The cancelled finger's id is free again, and the finger itself is
+    /// not taken up again if the client still lists it once more.
+    #[test]
+    fn a_cancelled_fingers_id_is_free_and_the_finger_stays_out() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        p.fingers(&at(&[(3, 500.0, 500.0), (4, 700.0, 600.0)]), LATER, &out);
+        p.finger_cancelled(3, LATER + 5, &out);
+        p.fingers(
+            &at(&[(3, 500.0, 500.0), (4, 700.0, 600.0)]),
+            LATER + 10,
+            &out,
+        );
+        p.fingers(
+            &at(&[(4, 700.0, 600.0), (5, 100.0, 600.0)]),
+            LATER + 20,
+            &out,
+        );
+        let sent = frames(&out);
+        assert_eq!(sent[1], [(0, FingerPhase::Cancel), (1, FingerPhase::Move)]);
+        assert_eq!(sent[2], [(1, FingerPhase::Move)]);
+        assert_eq!(sent[3], [(0, FingerPhase::Down), (1, FingerPhase::Move)]);
+    }
+
+    /// Losing one of a gesture's two fingers ends the gesture without a
+    /// click, as a whole.
+    #[test]
+    fn a_cancelled_finger_of_a_two_finger_gesture_cancels_the_gesture() {
+        let (mut p, out) = (pad(), Recorder::default());
+        p.set_native_touch(true);
+        p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
+        p.fingers(&two((100.0, 400.0), (200.0, 400.0)), 2, &out);
+        p.fingers(&two((100.0, 460.0), (200.0, 460.0)), 3, &out);
+        p.finger_cancelled(9, 3, &out);
+        p.fingers(&two((100.0, 470.0), (200.0, 470.0))[..1], 4, &out);
+        p.fingers(&[], 5, &out);
+        assert_eq!(
+            frames(&out),
+            [
+                vec![(0, FingerPhase::Down), (1, FingerPhase::Down)],
+                vec![(0, FingerPhase::Move), (1, FingerPhase::Move)],
+                vec![(0, FingerPhase::Cancel), (1, FingerPhase::Cancel)]
             ]
         );
     }
