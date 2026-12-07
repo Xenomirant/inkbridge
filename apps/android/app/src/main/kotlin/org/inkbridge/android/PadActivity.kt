@@ -95,9 +95,14 @@ class PadActivity : ComponentActivity() {
                 status("Disconnected", warning = true)
                 return
             }
+            val ended = s.endReason()
+            if (ended != null) {
+                leaveTakenOver(s, ended)
+                return
+            }
             if (!s.isConnected()) {
-                // Reconnects on its own, unless another tablet took the computer over.
-                status(s.endReason() ?: "Connection lost, reconnecting…", warning = true)
+                // The keeper reconnects.
+                status("Connection lost, reconnecting…", warning = true)
                 return
             }
             val host = s.host()
@@ -134,6 +139,19 @@ class PadActivity : ComponentActivity() {
             // Fast enough that the area follows a rotation almost at once.
             info.postDelayed(this, 250)
         }
+    }
+
+    /**
+     * Another tablet took the computer over ([reason], from the core): back to the home screen,
+     * which says who uses the computer now. Getting it back is the user's tap on the computer
+     * (it takes over in turn): the keeper stops with the session and doesn't fight for it.
+     */
+    private fun leaveTakenOver(session: org.inkbridge.core.Session, reason: String) {
+        SessionHolder.notice = HomeStatus.takenOver(reason, session.host().name)
+        // Not at the next start either: that would take the computer back unasked.
+        Storage(this).openPad = null
+        if (SessionHolder.session === session) SessionHolder.session = null
+        finish()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

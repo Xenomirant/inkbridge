@@ -270,6 +270,9 @@ unless they pair. While a session runs the cable links dial the other tablets ev
 on `usbmuxd` can take over too. The core's errors are now plain sentences (unreachable names every
 address tried) on both apps, and VPN and tunnel addresses go last in the pairing code. The pad of
 the tablet that lost the computer shows why (`Session.endReason()`) instead of "reconnecting".
+The Android app then leaves the pad for the home screen, which says "iPad is using Desk PC now.", and
+doesn't reopen the pad at the next start. Its home screen also keeps a failed connection's reason
+("In use by Pad.") until the next connection: it used to clear it at once.
 Tested on loopback with fake tablets only. To do: two real tablets. Using both connected tablets at
 once (each with its own pen and picture) is what the user wants where possible: the next design
 step (see ADR-0013, Consequences).

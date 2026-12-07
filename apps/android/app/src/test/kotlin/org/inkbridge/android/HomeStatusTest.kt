@@ -24,4 +24,19 @@ class HomeStatusTest {
     fun otherFailuresSayTheConnectionFailed() {
         assertEquals("Connection failed: boom", HomeStatus.failure(IllegalStateException("boom")))
     }
+
+    @Test
+    fun aTakeOverSaysWhoUsesTheComputerNow() {
+        assertEquals("iPad is using Desk PC now.", HomeStatus.takenOver("Taken over by iPad.", "Desk PC"))
+        assertEquals(
+            "Lenovo TB331FC is using Desk PC now.",
+            HomeStatus.takenOver("Taken over by Lenovo TB331FC.", "Desk PC")
+        )
+    }
+
+    @Test
+    fun anEndReasonThatReadsOtherwiseShowsAsItIs() {
+        assertEquals("The computer closed the session.", HomeStatus.takenOver("The computer closed the session.", "PC"))
+        assertEquals("Taken over by .", HomeStatus.takenOver("Taken over by .", "PC"))
+    }
 }
