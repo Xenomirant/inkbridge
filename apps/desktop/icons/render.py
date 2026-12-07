@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Renders the desktop app icons from the Inkbridge mark (an ink drop whose
-highlight is a bridge; the same geometry as apps/android/icon/inkbridge.svg)
-without any image library: python3 render.py (writes next to this file)."""
-import math, os, struct, zlib
+"""Renders the desktop and iPad app icons from the Inkbridge mark (an ink drop
+whose highlight is a bridge; the same geometry as apps/android/icon/inkbridge.svg)
+without any image library: python3 render.py (writes next to this file and
+into the iPad app's asset catalog)."""
+import bisect, json, math, os, struct, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+IOS_ICON = os.path.join(HERE, "..", "..", "ios", "Inkbridge", "Assets.xcassets", "AppIcon.appiconset")
 
 def cubic(p0, p1, p2, p3, t):
     u = 1 - t
@@ -12,10 +14,13 @@ def cubic(p0, p1, p2, p3, t):
 
 # Left edge of the drop's upper half: from the tip (54,25) to (33,63).
 _EDGE = [cubic((54, 25), (54, 25), (33, 49), (33, 63), i / 400) for i in range(401)]
+_EDGE_Y = [p[1] for p in _EDGE]  # rises from 25 to 63
 
 def half_width(y):
     """Half-width of the drop's upper part at height y (25..63)."""
-    best = min(_EDGE, key=lambda p: abs(p[1] - y))
+    i = bisect.bisect_left(_EDGE_Y, y)
+    near = [p for p in _EDGE[max(i - 1, 0):i + 1]]
+    best = min(near, key=lambda p: abs(p[1] - y))
     return 54 - best[0]
 
 def inside(x, y):
@@ -25,14 +30,15 @@ def inside(x, y):
     in_arch = y <= 70 and 7.5 ** 2 <= r2 <= 12.5 ** 2
     return in_drop and not in_arch
 
-def render(size, background=True, mark=(255, 255, 255), bg=(0x10, 0x11, 0x14)):
+def render(size, background=True, mark=(255, 255, 255), bg=(0x10, 0x11, 0x14), shape="rounded", ss=4):
+    """RGBA rows. The mark sits in a rounded square (app icon), in a full
+    square (shape="square": iPadOS rounds the corners itself), or alone; with
+    background=False and shape="square" it is alone at the app icon's size."""
     # Share of the icon's height the mark fills (its box: x 33..75, y 25..84).
-    fill = 0.62 if background else 0.94
+    fill = 0.62 if background or shape == "square" else 0.94
     units = 59 / fill  # canvas units across the icon
-    """RGBA rows. The mark sits in a rounded square (app icon) or alone."""
-    ss = 4
     rows = []
-    radius = 0.22 * size
+    radius = 0.22 * size if shape == "rounded" else 0
     for py in range(size):
         row = bytearray()
         for px in range(size):
@@ -49,7 +55,7 @@ def render(size, background=True, mark=(255, 255, 255), bg=(0x10, 0x11, 0x14)):
                 # Rounded square, anti-aliased by distance to its corner arcs.
                 dx = max(radius - px - 0.5, px + 0.5 - (size - radius), 0)
                 dy = max(radius - py - 0.5, py + 0.5 - (size - radius), 0)
-                inside_sq = max(0.0, min(1.0, radius - math.hypot(dx, dy) + 0.5))
+                inside_sq = 1.0 if radius == 0 else max(0.0, min(1.0, radius - math.hypot(dx, dy) + 0.5))
                 rgb = [round(bg[i] * (1 - a) + mark[i] * a) for i in range(3)]
                 row += bytes(rgb + [round(255 * inside_sq)])
             else:
@@ -57,12 +63,15 @@ def render(size, background=True, mark=(255, 255, 255), bg=(0x10, 0x11, 0x14)):
         rows.append(bytes(row))
     return rows
 
-def png(rows):
+def png(rows, alpha=True):
+    """A PNG of RGBA rows; alpha=False drops the alpha channel (opaque icons)."""
     size = len(rows)
+    if not alpha:
+        rows = [bytes(b for i, b in enumerate(r) if i % 4 != 3) for r in rows]
     raw = b"".join(b"\x00" + r for r in rows)
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6 if alpha else 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 def ico(images):
@@ -92,6 +101,36 @@ def main():
         with open(os.path.join(HERE, name), "wb") as f:
             f.write(blob)
         print(name, len(blob))
+    ios_icon()
+
+def ios_icon():
+    """The iPad app icon: one 1024-point image per appearance (iPadOS 18
+    and later use the dark and tinted ones, earlier versions the first)."""
+    os.makedirs(IOS_ICON, exist_ok=True)
+    variants = [
+        # Opaque, square: the system rounds the corners.
+        ("icon.png", None, png(render(1024, shape="square", ss=3), alpha=False)),
+        # Dark and tinted: the mark alone, the system draws the background
+        # (and tints the white mark for the tinted look).
+        ("icon-dark.png", "dark", png(render(1024, background=False, shape="square", ss=3))),
+        ("icon-tinted.png", "tinted", png(render(1024, background=False, shape="square", ss=3))),
+    ]
+    images = []
+    for name, look, blob in variants:
+        with open(os.path.join(IOS_ICON, name), "wb") as f:
+            f.write(blob)
+        print("ios", name, len(blob))
+        image = {"filename": name, "idiom": "universal", "platform": "ios", "size": "1024x1024"}
+        if look:
+            image["appearances"] = [{"appearance": "luminosity", "value": look}]
+        images.append(image)
+    contents = {"images": images, "info": {"author": "xcode", "version": 1}}
+    with open(os.path.join(IOS_ICON, "Contents.json"), "w") as f:
+        json.dump(contents, f, indent=2)
+        f.write("\n")
+    with open(os.path.join(IOS_ICON, "..", "Contents.json"), "w") as f:
+        json.dump({"info": {"author": "xcode", "version": 1}}, f, indent=2)
+        f.write("\n")
 
 if __name__ == "__main__":
     main()
