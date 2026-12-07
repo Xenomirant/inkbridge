@@ -16,6 +16,13 @@ use crate::pen_thread::PenInput;
 use crate::touch::TouchMapping;
 use crate::video::VideoPipeline;
 
+mod admission;
+use admission::{Admission, Newcomer, Refusal, SessionInfo, admit};
+
+/// Tablets in session at once: one, as there is one pen (ADR-0013).
+/// ADR-0014 raises it behind a setting.
+const MAX_SESSIONS: usize = 1;
+
 /// How long the cable links wait after reaching a tablet while no session
 /// runs, so the accept loop starts its session before they look again and
 /// the tablet isn't dialled twice.
@@ -92,6 +99,17 @@ struct Admitted {
     deadline: tokio::time::Instant,
 }
 
+impl Admitted {
+    /// What admission needs to know of it.
+    fn newcomer(&self) -> Newcomer {
+        Newcomer {
+            fingerprint: self.conn.peer_fingerprint(),
+            explicit: self.take_over,
+            can_ask: !self.asked && self.hello.version.minor >= ib_protocol::TAKE_OVER_MINOR,
+        }
+    }
+}
+
 /// Why the host ends a running session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
@@ -109,12 +127,35 @@ struct Current {
     name: String,
     /// Where its connection comes from.
     remote: IpAddr,
+    /// When its session started.
+    started: std::time::Instant,
+}
+
+impl Current {
+    fn info(&self) -> SessionInfo {
+        session_info(self.fingerprint, self.started)
+    }
+}
+
+/// A session as admission sees it.
+fn session_info(
+    fingerprint: ib_transport::Fingerprint,
+    started: std::time::Instant,
+) -> SessionInfo {
+    SessionInfo {
+        fingerprint,
+        started,
+        // Not tracked yet: with one session there is nothing to choose.
+        last_pen: None,
+    }
 }
 
 /// The session the accept loop runs.
 struct Running<'a> {
     future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
     fingerprint: ib_transport::Fingerprint,
+    /// When it started.
+    started: std::time::Instant,
     conn: Connection,
     /// Tells the session to end; kept until it has.
     stop: tokio::sync::oneshot::Sender<Stop>,
@@ -450,7 +491,8 @@ impl Host {
     /// connection authenticates on a task of its own, while the session
     /// runs, and is then placed: it starts a session if none runs,
     /// replaces its own tablet's session, takes the computer over if its
-    /// user asked for it, and is turned away as busy otherwise.
+    /// user asked for it, and is turned away as busy otherwise (the rule
+    /// is [`admission::admit`]).
     async fn accept_loop<'a>(self: &'a Arc<Self>, on_paired: &'a (impl Fn(&str) + Send + Sync)) {
         // One accept is kept across sessions: dropping it part-way would
         // drop the tablet whose handshake it is carrying.
@@ -568,16 +610,29 @@ impl Host {
     ) {
         let peer = admitted.conn.peer_fingerprint();
         let name = admitted.hello.device_name.clone();
-        if let Some(running) = session.as_ref() {
-            let in_session = self.current().map_or_default(|c| c.name);
-            let stop = if running.fingerprint == peer {
-                Stop::Replaced
-            } else if admitted.take_over {
-                tracing::info!(tablet = %name, from = %in_session, "the tablet takes the computer over");
-                Stop::TakenOver(name)
-            } else if !admitted.asked
-                && admitted.hello.version.minor >= ib_protocol::TAKE_OVER_MINOR
-            {
+        // The sessions this loop runs, not `current`: a session started
+        // here must never drop one that still runs.
+        let running = session
+            .as_ref()
+            .map(|r| session_info(r.fingerprint, r.started));
+        let current = self.current();
+        match admit(running.as_slice(), &admitted.newcomer(), MAX_SESSIONS) {
+            Admission::Start => {}
+            Admission::Replace(old) => {
+                let stop = if old == peer {
+                    Stop::Replaced
+                } else {
+                    let in_session = current.map_or_default(|c| c.name);
+                    tracing::info!(tablet = %name, from = %in_session, "the tablet takes the computer over");
+                    Stop::TakenOver(name)
+                };
+                if let Some(running) = session.take_if(|r| r.fingerprint == old) {
+                    let _ = running.stop.send(stop);
+                    running.future.await;
+                }
+                self.set_current(None);
+            }
+            Admission::Refuse(Refusal::InUse(_)) => {
                 // It authenticated before this session started: ask now.
                 let host = Arc::clone(self);
                 let deadline = admitted
@@ -589,9 +644,11 @@ impl Host {
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")))
                 });
                 return;
-            } else {
+            }
+            Admission::Refuse(Refusal::Busy) => {
                 // Idle tablets on a cable are reached every few seconds:
                 // not news.
+                let in_session = current.map_or_default(|c| c.name);
                 tracing::debug!(tablet = %name, %in_session, "busy: an older app gets Busy");
                 authenticating.spawn(async move {
                     let mut ctl = admitted.ctl;
@@ -601,12 +658,7 @@ impl Host {
                     Ok(None)
                 });
                 return;
-            };
-            if let Some(running) = session.take() {
-                let _ = running.stop.send(stop);
-                running.future.await;
             }
-            self.set_current(None);
         }
         *session = Some(self.start(admitted, on_paired));
     }
@@ -618,10 +670,12 @@ impl Host {
         on_paired: &'a (impl Fn(&str) + Send + Sync),
     ) -> Running<'a> {
         let conn = admitted.conn.clone();
+        let started = std::time::Instant::now();
         self.set_current(Some(Current {
             fingerprint: conn.peer_fingerprint(),
             name: admitted.hello.device_name.clone(),
             remote: conn.remote_addr().ip().to_canonical(),
+            started,
         }));
         let tablets: Vec<Ipv4Addr> = crate::usb::tether_links()
             .iter()
@@ -632,6 +686,7 @@ impl Host {
         Running {
             future: Box::pin(self.run_session(admitted, kind, on_paired, stop_rx)),
             fingerprint: conn.peer_fingerprint(),
+            started,
             conn,
             stop,
         }
@@ -778,17 +833,15 @@ impl Host {
     /// later whether it takes over. `None` if it declined; older apps
     /// can't be asked and are placed as they are.
     async fn ask(&self, mut admitted: Admitted) -> anyhow::Result<Option<Admitted>> {
-        let peer = admitted.conn.peer_fingerprint();
-        let other = self.current().filter(|c| c.fingerprint != peer);
-        let Some(other) = other else {
+        let current = self.current();
+        let running = current.as_ref().map(Current::info);
+        let admission = admit(running.as_slice(), &admitted.newcomer(), MAX_SESSIONS);
+        let Admission::Refuse(Refusal::InUse(by)) = admission else {
             return Ok(Some(admitted));
         };
-        if admitted.take_over
-            || admitted.asked
-            || admitted.hello.version.minor < ib_protocol::TAKE_OVER_MINOR
-        {
+        let Some(other) = current.filter(|c| c.fingerprint == by) else {
             return Ok(Some(admitted));
-        }
+        };
         admitted.asked = true;
         if ib_session::host_ask_take_over(&mut admitted.ctl, &other.name).await? {
             admitted.take_over = true;
