@@ -213,8 +213,9 @@ pub enum ControlMessage {
     /// other tablet's session and start this one.
     TakeOver,
     /// Host → client (protocol 0.6+): this session ends because `by` took
-    /// the computer over. The host closes the connection next. Only sent
-    /// to clients of 0.6 or later.
+    /// the computer over. The client closes the connection once it has
+    /// read it (the host closes it after a second otherwise). Only sent to
+    /// clients of 0.6 or later.
     TakenOver {
         by: String,
     },

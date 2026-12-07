@@ -850,7 +850,7 @@ impl Host {
 
         let result = self.control_loop(&mut ctl, &mut session, stop).await;
         if let Ok(Some(why)) = &result {
-            Self::tell_why(&mut ctl, why, hello.version.minor).await;
+            Self::tell_why(conn, &mut ctl, why, hello.version.minor).await;
         }
         datagrams.abort();
         drop(session); // stops capture and encoding
@@ -861,10 +861,11 @@ impl Host {
     }
 
     /// Tells a tablet of protocol 0.6 or later that another tablet took
-    /// the computer over, before its connection closes. Older apps just
-    /// see the session end. Bounded: a tablet that doesn't read must not
-    /// hold up the one taking over.
-    async fn tell_why(ctl: &mut ib_transport::Control, why: &Stop, minor: u16) {
+    /// the computer over, and waits for it to close the connection: closing
+    /// it here could drop the message before the app has read it. Older
+    /// apps just see the session end. Bounded: a tablet that doesn't read
+    /// must not hold up the one taking over.
+    async fn tell_why(conn: &Connection, ctl: &mut ib_transport::Control, why: &Stop, minor: u16) {
         let Stop::TakenOver(by) = why else { return };
         if minor < ib_protocol::TAKE_OVER_MINOR {
             return;
@@ -873,6 +874,7 @@ impl Host {
             ctl.send(&ControlMessage::TakenOver { by: by.clone() })
                 .await?;
             ctl.close_send().await;
+            conn.closed().await;
             Ok::<_, ib_transport::TransportError>(())
         };
         match tokio::time::timeout(std::time::Duration::from_secs(1), told).await {

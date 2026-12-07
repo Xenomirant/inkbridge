@@ -1030,7 +1030,6 @@ impl HostState {
                 if let Ok(mut g) = self.taken_over.lock() {
                     *g = Some(by);
                 }
-                // The computer closes the connection next.
                 self.closed.store(true, Ordering::Release);
             }
             ControlMessage::KeyNames {
@@ -1117,9 +1116,17 @@ fn spawn_session_tasks(
         closed: closed.clone(),
     };
     let reader = state.clone();
+    let conn = connection.clone();
     runtime.spawn(async move {
         while let Ok(msg) = receiver.recv().await {
+            let taken_over = matches!(msg, ControlMessage::TakenOver { .. });
             reader.apply(msg);
+            if taken_over {
+                // The computer waits for this before it starts the other
+                // tablet's session.
+                conn.close("taken over");
+                break;
+            }
         }
     });
 

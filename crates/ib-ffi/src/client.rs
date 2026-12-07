@@ -685,6 +685,9 @@ mod tests {
                             .send(&ib_protocol::ControlMessage::TakenOver { by })
                             .await;
                         ctl.close_send().await;
+                        // As the host does: the tablet closes once it has read it.
+                        let wait = Duration::from_secs(1);
+                        let _ = tokio::time::timeout(wait, conn.closed()).await;
                     } else {
                         // Let the session start before it drops.
                         tokio::time::sleep(Duration::from_millis(200)).await;
