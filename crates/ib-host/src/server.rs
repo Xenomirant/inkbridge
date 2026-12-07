@@ -1443,8 +1443,11 @@ fn is_probably_tether(ip: std::net::Ipv4Addr) -> bool {
 }
 
 /// A VPN or other tunnel: by the interface's name (macOS `utun`, Linux
-/// `tun`/`tap`/`wg`/`ppp`, Tailscale, ZeroTier, IPsec), or by a shared
-/// address (100.64.0.0/10, used by Tailscale and carrier NAT).
+/// `tun`/`tap`/`wg`/`ppp`, Tailscale, ZeroTier, IPsec, and on Windows the
+/// adapter's friendly name when it names its VPN: OpenVPN, `WireGuard`,
+/// Cisco `AnyConnect`, `GlobalProtect`), or by a shared address
+/// (100.64.0.0/10, used by Tailscale and carrier NAT). A Windows VPN
+/// adapter left with a generic name ("Ethernet 3") isn't recognised.
 fn is_probably_tunnel(name: &str, ip: Ipv4Addr) -> bool {
     const PREFIXES: [&str; 10] = [
         "utun",
@@ -1458,10 +1461,21 @@ fn is_probably_tunnel(name: &str, ip: Ipv4Addr) -> bool {
         "ppp",
         "ipsec",
     ];
+    /// Anywhere in the name: Windows names adapters in words.
+    const WORDS: [&str; 8] = [
+        "vpn",
+        "tap-windows",
+        "wintun",
+        "tunnel",
+        "anyconnect",
+        "pangp",
+        "wireguard",
+        "tailscale",
+    ];
     let name = name.to_ascii_lowercase();
     let o = ip.octets();
     let shared = o[0] == 100 && (64..128).contains(&o[1]);
-    shared || PREFIXES.iter().any(|p| name.starts_with(p))
+    shared || PREFIXES.iter().any(|p| name.starts_with(p)) || WORDS.iter().any(|w| name.contains(w))
 }
 
 /// The link an incoming connection came over: a tablet on this computer's
@@ -2756,6 +2770,21 @@ mod tests {
             ]
         );
         assert!(!is_probably_tunnel("en0", "100.128.0.1".parse().unwrap()));
+        let lan: Ipv4Addr = "10.20.30.40".parse().unwrap();
+        for windows_vpn in [
+            "OpenVPN TAP-Windows6",
+            "OpenVPN Wintun",
+            "OpenVPN Data Channel Offload",
+            "PANGP Virtual Ethernet Adapter",
+            "Cisco AnyConnect Secure Mobility Client Connection",
+            "ProtonVPN TUN",
+            "Local Area Connection* 12 (WireGuard Tunnel)",
+        ] {
+            assert!(is_probably_tunnel(windows_vpn, lan), "{windows_vpn}");
+        }
+        for windows_lan in ["Ethernet", "Ethernet 3", "Wi-Fi", "vEthernet (WSL)"] {
+            assert!(!is_probably_tunnel(windows_lan, lan), "{windows_lan}");
+        }
         assert!(!is_probably_tunnel(
             "en0",
             "100.63.255.255".parse().unwrap()

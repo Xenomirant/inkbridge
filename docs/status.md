@@ -275,6 +275,9 @@ the iPad's error text, see below), then two real tablets. Both tablets at once i
 ## Open issues
 - iPad app: `AppModel.describe` prints `"\(known)"`, which for UniFFI's flat error reads
   `Busy(message: "In use by Pad.")`. It should show the message alone.
+- Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
+  Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
+  ("Ethernet 3") is taken for the local network.
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
 - Possible brief flicker on the tablet after switching the View (zoom) mode.
 - Wi-Fi stalls: on the campus network the link pauses for 100-230 ms every 5-10 s and loses 14-40
