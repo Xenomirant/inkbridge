@@ -32,7 +32,8 @@ final class PadViewController: UIViewController {
     private let keysButton = UIButton(type: .system)
     private lazy var keyInput = KeyInputView(session: session)
     /// The stroke drawn on the iPad at once, until the computer's arrives.
-    private let ink = InkView()
+    private lazy var ink = InkView(trail: InkTrail(session: session, enabled: model?.client?.inkPreview() ?? true))
+    private let inkButton = UIButton(type: .system)
 
     /// Pen and fingers, handled by the core like on every client.
     private lazy var input = PenInput(session: session)
@@ -157,13 +158,21 @@ final class PadViewController: UIViewController {
         screenButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
             done(self?.displayMenu() ?? [])
         }])
+        // Local ink over the picture: the short grey trail behind the tip.
+        inkButton.setTitle("Ink", for: .normal)
+        inkButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+        inkButton.isHidden = !session.hasVideo()
+        showInkChoice()
+        inkButton.addAction(UIAction { [weak self] _ in self?.toggleInk() }, for: .touchUpInside)
         keysButton.setTitle("Keys", for: .normal)
         keysButton.addAction(UIAction { [weak self] _ in self?.toggleKeyboard() }, for: .touchUpInside)
         statusLabel.font = .preferredFont(forTextStyle: .footnote)
         statusLabel.textColor = .secondaryLabel
         statusLabel.isUserInteractionEnabled = true
         statusLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleDetail)))
-        for item in [back, screenButton, keysButton, statusLabel] as [UIView] { toolbar.addArrangedSubview(item) }
+        for item in [back, inkButton, screenButton, keysButton, statusLabel] as [UIView] {
+            toolbar.addArrangedSubview(item)
+        }
         toolbar.axis = .horizontal
         toolbar.spacing = 16
         toolbar.layoutMargins = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
@@ -179,6 +188,20 @@ final class PadViewController: UIViewController {
     }
 
     @objc private func toggleDetail() { detailed.toggle() }
+
+    private func toggleInk() {
+        guard let client = model?.client else { return }
+        let on = !client.inkPreview()
+        try? client.setInkPreview(on: on)
+        ink.setEnabled(on)
+        showInkChoice()
+    }
+
+    /// The Ink button is tinted while local ink is on (as Android's chips).
+    private func showInkChoice() {
+        let on = model?.client?.inkPreview() ?? true
+        inkButton.tintColor = on ? view.tintColor : .secondaryLabel
+    }
 
     private func displayMenu() -> [UIMenuElement] {
         session.displays().enumerated().map { index, display in

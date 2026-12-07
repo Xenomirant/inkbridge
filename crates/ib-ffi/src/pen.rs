@@ -3,7 +3,8 @@
 //! coordinates; this module maps them into the computer's picture, turns
 //! the device's tilt convention into the protocol's, tracks the pen's
 //! state (touching, hovering, away) and sends transitions reliably, and
-//! tells a two-finger scroll from a pinch. The clients keep only what is
+//! turns two fingers into touch for the computer (or, where it has no real
+//! touch, tells a two-finger scroll from a pinch). The clients keep only what is
 //! theirs: reading events, the video surface and the UI.
 
 use std::sync::{Arc, Mutex};
@@ -142,22 +143,24 @@ impl Output for Session {
     }
 }
 
-/// Movement before two fingers count as a scroll or a pinch, as touchpad
-/// drivers do (libinput): until then nothing is sent.
+/// Movement before two fingers count as a gesture, as touchpad drivers do
+/// (libinput): until then nothing is sent, so fingers merely resting (a
+/// press-and-hold is a right click on a touchscreen) do nothing.
 const GESTURE_SLOP_MM: f32 = 4.0;
 /// How long after the pen leaves hover range it counts as away: it may be
 /// touching down, which some OSes report as leaving hover first.
 pub const PEN_AWAY_MS: u64 = 60;
-/// Local ink stays this long after the pen lifts, until the computer's
-/// real stroke is on screen.
-pub const INK_FADE_MS: u64 = 700;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Gesture {
     None,
+    /// Two fingers down, not yet moved past the slop.
     Undecided,
+    /// Sent as `Scroll` (the computer has no real touch).
     Pan,
-    Zoom,
+    /// Sent as `Touch` frames: a pinch, or any gesture when the computer
+    /// takes real touch (it pans, zooms and rotates by itself then).
+    Touch,
 }
 
 /// The input state of one pad (no I/O: the output and time are given).
@@ -170,6 +173,8 @@ pub(crate) struct Pad {
     last: Option<StylusSample>,
     /// What the computer last heard reliably: contact, eraser, button.
     sent: Option<(PenContact, bool, bool)>,
+    /// The computer injects real touch (`TouchGestures`).
+    native_touch: bool,
     gesture: Gesture,
     ids: (u32, u32),
     start: [(f32, f32); 2],
@@ -186,6 +191,7 @@ impl Pad {
             area: Area::default(),
             last: None,
             sent: None,
+            native_touch: false,
             gesture: Gesture::None,
             ids: (0, 0),
             start: [(0.0, 0.0); 2],
@@ -200,6 +206,12 @@ impl Pad {
             self.px_per_mm = px_per_mm;
         }
         self.area = Area::fit(self.view, self.aspect);
+    }
+
+    /// Whether the computer takes two-finger gestures as plain touch. A
+    /// gesture in progress keeps its kind.
+    pub(crate) fn set_native_touch(&mut self, native: bool) {
+        self.native_touch = native;
     }
 
     /// The computer's region size; changes the area when its shape changes.
@@ -317,8 +329,8 @@ impl Pad {
             if translation.max(spread) < GESTURE_SLOP_MM * self.px_per_mm {
                 return;
             }
-            if spread > translation {
-                self.gesture = Gesture::Zoom;
+            if self.native_touch || spread > translation {
+                self.gesture = Gesture::Touch;
                 let frame = vec![
                     self.finger(0, sa, FingerPhase::Down),
                     self.finger(1, sb, FingerPhase::Down),
@@ -347,7 +359,7 @@ impl Pad {
                 }
                 self.centroid = mid;
             }
-            Gesture::Zoom => {
+            Gesture::Touch => {
                 let frame = vec![
                     self.finger(0, a, FingerPhase::Move),
                     self.finger(1, b, FingerPhase::Move),
@@ -371,7 +383,7 @@ impl Pad {
                 let (x, y) = self.area.normalise(self.centroid.0, self.centroid.1);
                 out.scroll(x, y, 0.0, 0.0, t_us, true);
             }
-            Gesture::Zoom => {
+            Gesture::Touch => {
                 let frame = self.frame.iter().map(|f| Finger { phase, ..*f }).collect();
                 out.touch(frame);
             }
@@ -468,14 +480,9 @@ impl PenInput {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pad.set_region(host.region_width, host.region_height);
+        pad.set_native_touch(self.session.native_touch());
         f(&mut pad)
     }
-}
-
-/// How long local ink stays after the pen lifts, in milliseconds.
-#[uniffi::export]
-pub fn ink_fade_ms() -> u64 {
-    INK_FADE_MS
 }
 
 #[cfg(test)]
@@ -648,6 +655,35 @@ mod tests {
             phases,
             [FingerPhase::Down, FingerPhase::Move, FingerPhase::Cancel]
         );
+        assert!(out.scrolls.lock().unwrap().is_empty());
+    }
+
+    /// A computer with real touch gets every two-finger gesture as touch,
+    /// from where the fingers first landed, and never a scroll: it pans,
+    /// zooms and rotates by itself, also all at once.
+    #[test]
+    fn with_native_touch_two_fingers_moving_together_are_touch() {
+        let (mut p, out) = (pad(), Recorder::default());
+        p.set_native_touch(true);
+        p.fingers(&two((100.0, 400.0), (200.0, 400.0)), 0, &out);
+        p.fingers(&two((100.0, 410.0), (200.0, 410.0)), 1, &out);
+        assert!(out.touches.lock().unwrap().is_empty(), "within the slop");
+        p.fingers(&two((100.0, 460.0), (200.0, 460.0)), 2, &out);
+        p.fingers(&two((90.0, 500.0), (230.0, 500.0)), 3, &out);
+        p.fingers(&[], 4, &out);
+        let touches = out.touches.lock().unwrap();
+        let phases: Vec<FingerPhase> = touches.iter().map(|f| f[0].phase).collect();
+        assert_eq!(
+            phases,
+            [
+                FingerPhase::Down,
+                FingerPhase::Move,
+                FingerPhase::Move,
+                FingerPhase::Up
+            ]
+        );
+        let (down, last_move) = (touches[0][0], touches[2][0]);
+        assert!(down.y < last_move.y, "the fingers moved down: {touches:?}");
         assert!(out.scrolls.lock().unwrap().is_empty());
     }
 }

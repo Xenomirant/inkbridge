@@ -14,7 +14,6 @@ import org.inkbridge.core.PenContact
 import org.inkbridge.core.PenInput
 import org.inkbridge.core.RawFinger
 import org.inkbridge.core.Session
-import org.inkbridge.core.inkFadeMs
 
 /**
  * Full-screen writing surface. Captures the stylus at full sample rate,
@@ -61,15 +60,14 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /**
      * With video, the pad is a transparent layer over the computer's screen
-     * and local ink is only a bridge until the real ink arrives: it fades
-     * shortly after each stroke.
+     * and local ink is only a bridge until the real ink arrives: a short
+     * trail behind the pen tip ([InkLayer]).
      */
     var videoMode = false
         set(v) {
             field = v
             setBackgroundColor(if (v) Color.TRANSPARENT else Color.rgb(250, 250, 250))
         }
-    private val fadeInk = Runnable { clearInk() }
 
     init {
         setBackgroundColor(Color.rgb(250, 250, 250))
@@ -81,9 +79,6 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /** Predicts where the pen tip will be next, to draw slightly ahead of it. */
     private val predictor: MotionEventPredictor by lazy { MotionEventPredictor.newInstance(this) }
-
-    /** The prediction currently on screen, erased before the next one is drawn. */
-    private var shownPrediction: InkLayer.Segment? = null
 
     fun clearInk() {
         ink?.eraseColor(Color.TRANSPARENT)
@@ -237,7 +232,6 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         if (i < 0) return onFingers(ev)
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             onPenDown?.invoke()
-            removeCallbacks(fadeInk)
             requestUnbufferedDispatch(ev) // full sample rate, no 60 Hz batching
         }
         val contact = when (ev.actionMasked) {
@@ -251,15 +245,14 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         if (inkLayer != null) predictor.record(ev)
         drawLocal(ev, i, contact)
         drawPrediction(ev, i, contact)
-        if (videoMode && contact != PenContact.CONTACT) postDelayed(fadeInk, inkFadeMs().toLong())
+        inkLayer?.refresh()
         return true
     }
 
     /**
-     * Fingers. Two fingers form a gesture the computer receives as native
-     * touch: a PAN is sent as two fingers at a fixed distance (so the OS can
-     * never mistake it for zooming), a ZOOM as the real finger positions.
-     * A single finger or a resting palm does nothing.
+     * Fingers, handed to the core: two fingers reach the computer as real
+     * touch where it has it (it pans, zooms and rotates), otherwise as a
+     * scroll or a pinch. A single finger or a resting palm does nothing.
      */
     private fun onFingers(ev: MotionEvent): Boolean {
         if (viewMode) return onViewFingers(ev)
@@ -298,15 +291,10 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         return true
     }
 
-    /**
-     * Draws a short predicted extension beyond the last real point (video
-     * mode only). The previous prediction is erased first; the real segment
-     * drawn just before repairs any ink the erasing touched.
-     */
+    /** A short predicted extension beyond the last real point (video mode only). */
     private fun drawPrediction(ev: MotionEvent, i: Int, contact: PenContact) {
         val front = inkLayer ?: return
-        shownPrediction?.let { front.draw(it.copy(width = it.width + 2f, erase = true)) }
-        shownPrediction = null
+        front.predict(null)
         if (contact != PenContact.CONTACT || lastX.isNaN() || ev.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) return
         val predicted = predictor.predict() ?: return
         try {
@@ -323,20 +311,19 @@ class PenPadView(context: Context, private val session: Session) : View(context)
                 dy *= max / len
             }
             val w = 1.5f + ev.getPressure(i).coerceIn(0f, 1f) * 9f
-            val seg = InkLayer.Segment(lastX, lastY, lastX + dx, lastY + dy, w, erase = false)
-            front.draw(seg)
-            shownPrediction = seg
+            front.predict(InkLayer.Prediction(lastX, lastY, lastX + dx, lastY + dy, w))
         } finally {
             predicted.recycle()
         }
     }
 
     private fun drawLocal(ev: MotionEvent, i: Int, contact: PenContact) {
+        val front = inkLayer
         if (contact != PenContact.CONTACT) {
             lastX = Float.NaN
+            front?.lift()
             return
         }
-        val front = inkLayer
         val c = inkCanvas
         if (front == null && c == null) return
         val eraser = ev.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER
@@ -345,15 +332,13 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             val x = if (h < ev.historySize) ev.getHistoricalX(i, h) else ev.getX(i)
             val y = if (h < ev.historySize) ev.getHistoricalY(i, h) else ev.getY(i)
             val p = if (h < ev.historySize) ev.getHistoricalPressure(i, h) else ev.getPressure(i)
-            if (!lastX.isNaN()) {
-                val w = if (eraser) 40f else 1.5f + p.coerceIn(0f, 1f) * 9f
-                if (front != null) {
-                    // Video mode: straight into the front buffer (next refresh).
-                    front.draw(InkLayer.Segment(lastX, lastY, x, y, w, eraser))
-                } else {
-                    inkPaint.strokeWidth = w
-                    c?.drawLine(lastX, lastY, x, y, inkPaint)
-                }
+            if (front != null) {
+                // Video mode: the trail, drawn straight into the front buffer
+                // (no local ink while erasing).
+                if (!eraser) front.penTo(x, y, p)
+            } else if (!lastX.isNaN()) {
+                inkPaint.strokeWidth = if (eraser) 40f else 1.5f + p.coerceIn(0f, 1f) * 9f
+                c?.drawLine(lastX, lastY, x, y, inkPaint)
             }
             lastX = x
             lastY = y

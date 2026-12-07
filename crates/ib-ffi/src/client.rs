@@ -86,6 +86,21 @@ fn tether_address() -> Option<std::net::IpAddr> {
         .find(std::net::IpAddr::is_ipv4)
 }
 
+/// The app's settings, the same on every client.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// Local ink: the short trail drawn at once behind the pen tip
+    /// ([`crate::InkTrail`]).
+    ink_preview: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { ink_preview: true }
+    }
+}
+
 /// The tablet's side of Inkbridge: create one at app start.
 #[derive(uniffi::Object)]
 pub struct Client {
@@ -93,6 +108,7 @@ pub struct Client {
     device_name: String,
     identity: Mutex<DeviceIdentity>,
     hosts: Mutex<Vec<PairedHost>>,
+    settings: Mutex<Settings>,
     link: UsbLink,
     /// Which paired computer waiting for USB listens for next.
     turn: AtomicUsize,
@@ -118,6 +134,28 @@ impl Client {
     #[uniffi::constructor]
     pub fn new(data_dir: String, device_name: String) -> Result<Arc<Self>, InkbridgeError> {
         Self::open(data_dir.into(), device_name, UsbLink::platform())
+    }
+
+    /// Whether the pad draws local ink (on unless turned off).
+    pub fn ink_preview(&self) -> bool {
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ink_preview
+    }
+
+    /// Turns local ink on or off, for this and later sessions.
+    pub fn set_ink_preview(&self, on: bool) -> Result<(), InkbridgeError> {
+        let mut settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = settings.clone();
+        changed.ink_preview = on;
+        let json = serde_json::to_vec_pretty(&changed).map_err(io_error)?;
+        write_private(&self.dir.join(SETTINGS), &json)?;
+        *settings = changed;
+        Ok(())
     }
 
     /// The identity computers know this tablet by.
@@ -263,11 +301,16 @@ impl Client {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let settings = std::fs::read(dir.join(SETTINGS))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         Ok(Arc::new(Self {
             dir,
             device_name,
             identity: Mutex::new(identity),
             hosts: Mutex::new(hosts),
+            settings: Mutex::new(settings),
             link,
             turn: AtomicUsize::new(0),
         }))
@@ -412,6 +455,7 @@ async fn first_ok<T>(
 }
 
 const HOSTS: &str = "paired-computers.json";
+const SETTINGS: &str = "settings.json";
 const CERT: &str = "identity-cert.der";
 const KEY: &str = "identity-key.der";
 
@@ -476,6 +520,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ib-client-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn the_ink_preview_is_on_until_turned_off_and_stays_off() {
+        let dir = temp_dir("settings");
+        let client = Client::open(dir.clone(), "Tablet".into(), UsbLink::None).unwrap();
+        assert!(client.ink_preview());
+        client.set_ink_preview(false).unwrap();
+        drop(client);
+        let again = Client::open(dir, "Tablet".into(), UsbLink::None).unwrap();
+        assert!(!again.ink_preview());
     }
 
     #[test]

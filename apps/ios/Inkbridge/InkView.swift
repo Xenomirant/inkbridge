@@ -2,78 +2,57 @@ import UIKit
 
 /// Local ink: the stroke drawn on the iPad the moment the Pencil moves,
 /// before the computer's picture of it arrives (a capture, an encode and a
-/// network trip later). A short predicted extension, from the touches
-/// iPadOS predicts, runs ahead of the tip. The ink is a bridge only: it
-/// goes away shortly after the pen lifts, when the real ink is on screen.
-/// A faint see-through grey: it shows where the stroke goes without
-/// competing with the app's real colours. Same look and widths as on
-/// Android.
+/// network trip later). The core keeps it a short trail behind the tip:
+/// each piece stays about as long as the measured latency, until the real
+/// stroke is under it, and fades within a few frames; this view draws what
+/// the core says, every frame while there is any. A short predicted
+/// extension, from the touches iPadOS predicts, runs ahead of the tip.
+/// A faint see-through grey, same look and widths as on Android.
 final class InkView: UIView {
-    /// From the core, the same on every client.
-    static let fadeAfter = TimeInterval(inkFadeMs()) / 1000
-    /// Opaque grey, made see-through for the whole view at once (so
-    /// overlapping pieces of a stroke don't add up to darker spots).
-    private static let color = UIColor(white: 0.5, alpha: 1).cgColor
-    static let opacity: Float = 0.35
+    /// Grey at the ink's full strength; each piece's own fade on top.
+    private static let opacity: CGFloat = 0.35
+    private static let grey: CGFloat = 0.5
 
-    /// The stroke being drawn: one path per width (pressure varies along a
-    /// stroke; a path has one width), in a layer per stroke.
-    private var stroke: CALayer?
-    private var widths: [Int: (CAShapeLayer, CGMutablePath)] = [:]
+    private let trail: InkTrail
+    private var shown: [InkSegment] = []
+    private var frameLink: CADisplayLink?
     private var last: CGPoint?
     private let prediction = CAShapeLayer()
-    private var fade: DispatchWorkItem?
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    init(trail: InkTrail) {
+        self.trail = trail
+        super.init(frame: .zero)
         isUserInteractionEnabled = false
+        isOpaque = false
         backgroundColor = .clear
-        layer.opacity = Self.opacity
-        style(prediction, width: 1.5)
+        contentMode = .redraw
+        prediction.strokeColor = UIColor(white: Self.grey, alpha: Self.opacity).cgColor
+        prediction.fillColor = nil
+        prediction.lineCap = .round
+        prediction.lineJoin = .round
         layer.addSublayer(prediction)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    private func style(_ shape: CAShapeLayer, width: CGFloat) {
-        shape.strokeColor = Self.color
-        shape.fillColor = nil
-        shape.lineWidth = width
-        shape.lineCap = .round
-        shape.lineJoin = .round
+    /// 1.5 to 10.5 pixels, as on Android.
+    private func width(_ pressure: CGFloat) -> CGFloat {
+        (1.5 + min(max(pressure, 0), 1) * 9) / max(contentScaleFactor, 1)
     }
 
     /// The pen touched down.
     func begin(at point: CGPoint) {
-        fade?.cancel()
-        let strokeLayer = CALayer()
-        layer.insertSublayer(strokeLayer, below: prediction)
-        stroke = strokeLayer
-        widths = [:]
+        trail.lift()
+        trail.penTo(x: Float(point.x), y: Float(point.y), pressure: 0)
         last = point
     }
 
     /// The pen moved to `point` with `pressure` (0…1).
     func add(_ point: CGPoint, pressure: CGFloat) {
-        guard let from = last, let stroke else { return }
-        // 1.5 to 10.5 pixels, as on Android, in half-point steps.
-        let points = (1.5 + min(max(pressure, 0), 1) * 9) / max(contentScaleFactor, 1)
-        let key = max(1, Int((points * 2).rounded()))
-        let entry = widths[key] ?? {
-            let shape = CAShapeLayer()
-            style(shape, width: CGFloat(key) / 2)
-            stroke.addSublayer(shape)
-            return (shape, CGMutablePath())
-        }()
-        entry.1.move(to: from)
-        entry.1.addLine(to: point)
-        widths[key] = entry
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        entry.0.path = entry.1
-        CATransaction.commit()
+        trail.penTo(x: Float(point.x), y: Float(point.y), pressure: Float(pressure))
         last = point
+        refresh()
     }
 
     /// Where iPadOS expects the pen to be next; replaces the last prediction.
@@ -84,7 +63,7 @@ final class InkView: UIView {
             let path = CGMutablePath()
             path.move(to: from)
             points.forEach { path.addLine(to: $0) }
-            prediction.lineWidth = (1.5 + min(max(pressure, 0), 1) * 9) / max(contentScaleFactor, 1)
+            prediction.lineWidth = width(pressure)
             prediction.path = path
         } else {
             prediction.path = nil
@@ -92,22 +71,53 @@ final class InkView: UIView {
         CATransaction.commit()
     }
 
-    /// The pen lifted: the ink stays until the real one has arrived.
+    /// The pen lifted: what is left of the trail fades on its own.
     func end() {
         predict([], pressure: 0)
+        trail.lift()
         last = nil
-        stroke = nil
-        let work = DispatchWorkItem { [weak self] in self?.clear() }
-        fade = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fadeAfter, execute: work)
+        refresh()
+    }
+
+    /// Turns local ink on or off (the user's choice, kept by the core's client).
+    func setEnabled(_ on: Bool) {
+        trail.setEnabled(on: on)
+        refresh()
     }
 
     func clear() {
-        fade?.cancel()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.sublayers?.filter { $0 !== prediction }.forEach { $0.removeFromSuperlayer() }
-        prediction.path = nil
-        CATransaction.commit()
+        trail.clear()
+        predict([], pressure: 0)
+        refresh()
+    }
+
+    /// Takes the trail as it is now and redraws; runs every frame while
+    /// any ink is left.
+    @objc private func refresh() {
+        shown = trail.visible()
+        setNeedsDisplay()
+        if shown.isEmpty {
+            frameLink?.invalidate()
+            frameLink = nil
+        } else if frameLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(refresh))
+            link.add(to: .main, forMode: .common)
+            frameLink = link
+        }
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.setLineCap(.round)
+        // Each piece replaces what is under it, so overlapping pieces of a
+        // stroke don't add up to darker spots (as on Android).
+        context.setBlendMode(.copy)
+        for piece in shown {
+            context.setStrokeColor(UIColor(white: Self.grey, alpha: Self.opacity * CGFloat(piece.alpha)).cgColor)
+            context.setLineWidth(width(CGFloat(piece.pressure)))
+            context.move(to: CGPoint(x: CGFloat(piece.x0), y: CGFloat(piece.y0)))
+            context.addLine(to: CGPoint(x: CGFloat(piece.x1), y: CGFloat(piece.y1)))
+            context.strokePath()
+        }
     }
 }

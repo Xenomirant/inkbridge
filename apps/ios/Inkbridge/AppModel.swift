@@ -13,7 +13,8 @@ final class AppModel: ObservableObject {
     /// Set while the pad is shown.
     @Published private(set) var session: Session?
 
-    private let client: Client?
+    /// The core's client: paired computers and the app's settings.
+    let client: Client?
     private var usbWatch: Task<Void, Never>?
     private var keeper: Task<Void, Never>?
 

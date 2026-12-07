@@ -30,10 +30,12 @@ uniffi::setup_scaffolding!();
 
 mod apple;
 mod client;
+mod ink;
 mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
 pub use client::{Client, PairedHost};
-pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt, ink_fade_ms};
+pub use ink::{InkSegment, InkTrail};
+pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt};
 
 // ----- Errors ---------------------------------------------------------------
 
@@ -387,6 +389,9 @@ pub struct Session {
     /// Whether the computer types what the tablet sends (protocol 0.3).
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
+    /// Whether two-finger gestures go to the computer as plain touch
+    /// (protocol 0.5 `TouchGestures`).
+    native_touch: Arc<AtomicBool>,
     /// Incoming encoded video, if the session streams the screen.
     video: Option<Mutex<mpsc::Receiver<VideoChunk>>>,
     telemetry: Arc<Mutex<Telemetry>>,
@@ -784,6 +789,11 @@ impl Session {
         self.connection.peer_fingerprint()
     }
 
+    /// Whether the computer takes two-finger gestures as plain touch.
+    pub(crate) fn native_touch(&self) -> bool {
+        self.native_touch.load(Ordering::Acquire)
+    }
+
     /// Runs `task` on the session's runtime (timers of the input code).
     pub(crate) fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
         self.runtime.spawn(task);
@@ -870,6 +880,7 @@ impl Session {
             displays: tasks.displays,
             keyboard: tasks.keyboard,
             key_names: tasks.key_names,
+            native_touch: tasks.native_touch,
             video,
             telemetry: tasks.telemetry,
         }))
@@ -969,6 +980,7 @@ struct SessionTasks {
     displays: Arc<Mutex<DisplayChoice>>,
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
+    native_touch: Arc<AtomicBool>,
     telemetry: Arc<Mutex<Telemetry>>,
 }
 
@@ -981,6 +993,7 @@ struct HostState {
     displays: Arc<Mutex<DisplayChoice>>,
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
+    native_touch: Arc<AtomicBool>,
 }
 
 impl HostState {
@@ -989,6 +1002,9 @@ impl HostState {
         match msg {
             ControlMessage::Keyboard { available } => {
                 self.keyboard.store(available, Ordering::Release);
+            }
+            ControlMessage::TouchGestures { native } => {
+                self.native_touch.store(native, Ordering::Release);
             }
             ControlMessage::KeyNames {
                 meta,
@@ -1069,6 +1085,7 @@ fn spawn_session_tasks(
         displays: Arc::new(Mutex::new(DisplayChoice::default())),
         keyboard: Arc::new(AtomicBool::new(false)),
         key_names: Arc::new(Mutex::new(KeyNames::default())),
+        native_touch: Arc::new(AtomicBool::new(false)),
     };
     let reader = state.clone();
     runtime.spawn(async move {
@@ -1108,6 +1125,7 @@ fn spawn_session_tasks(
         displays: state.displays,
         keyboard: state.keyboard,
         key_names: state.key_names,
+        native_touch: state.native_touch,
         telemetry: state.telemetry,
     }
 }

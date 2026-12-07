@@ -149,10 +149,18 @@ class PadActivity : ComponentActivity() {
 
         pad = PenPadView(this, session)
         val screen = if (session.hasVideo()) SurfaceView(this) else null
-        val ink = if (screen != null) InkLayer(this) else null
+        val client = Core.client(this)
+        val ink = if (screen != null) InkLayer(this, session, client.inkPreview()) else null
         pad.inkLayer = ink
         info = Ui.label(this, "", 12f, Ui.TEXT).apply { setPadding(dp(10f), dp(5f), dp(10f), dp(5f)) }
         val clear = Ui.chip(this, "Clear") { pad.clearInk() }
+        // Local ink over the picture: the short grey trail behind the pen tip.
+        val inkChip = Ui.chip(this, "Ink") { chip ->
+            val on = !client.inkPreview()
+            runCatching { client.setInkPreview(on) }
+            ink?.setEnabled(on)
+            Ui.setChecked(chip, on)
+        }.apply { Ui.setChecked(this, client.inkPreview()) }
         // Zoomable view: "View" switches two-finger gestures to moving and
         // zooming the tablet's view of the desktop; "Fit" shows it all.
         val view = Ui.chip(this, "View") { chip ->
@@ -172,7 +180,7 @@ class PadActivity : ComponentActivity() {
             .apply { visibility = android.view.View.GONE }
         keysChip = typing
         val tools = if (screen != null) {
-            Ui.glassBar(this, clear, view, fit, choose, typing)
+            Ui.glassBar(this, inkChip, view, fit, choose, typing)
         } else {
             Ui.glassBar(this, clear, typing)
         }
