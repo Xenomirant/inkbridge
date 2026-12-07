@@ -3,7 +3,8 @@
 //!
 //! It runs the same [`ib_host::service::Service`] as `inkbridge-host` in the
 //! background. The tray icon shows whether a tablet is connected; its menu
-//! and a small window show the details, pair tablets and manage pairings.
+//! and a small window show the details of each connected tablet, pair
+//! tablets and manage pairings.
 //! Closing the window keeps Inkbridge running; "Quit" stops it.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -45,7 +46,7 @@ impl AppState {
     }
 }
 
-/// The connected tablet, for the window.
+/// A connected tablet, for the window.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct TabletView {
     name: String,
@@ -89,7 +90,8 @@ fn problem_view(p: &HostProblem) -> ProblemView {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct StatusView {
     computer: String,
-    tablet: Option<TabletView>,
+    /// The tablets in session, in the order they connected.
+    tablets: Vec<TabletView>,
     pairing_open: bool,
     paired: Vec<PairedView>,
     problems: Vec<ProblemView>,
@@ -138,9 +140,11 @@ async fn status_view(state: &AppState) -> Result<StatusView, String> {
         .collect();
     Ok(StatusView {
         computer,
-        tablet: status
-            .tablet()
-            .map(|t| tablet_view(t, host.tablet_rtt(t.fingerprint))),
+        tablets: status
+            .tablets
+            .iter()
+            .map(|t| tablet_view(t, host.tablet_rtt(t.fingerprint)))
+            .collect(),
         pairing_open: status.pairing_open,
         paired,
         problems: status.problems.iter().map(problem_view).collect(),
@@ -186,8 +190,13 @@ async fn forget(state: tauri::State<'_, AppState>, fingerprint: String) -> Resul
 
 /// The Advanced section of the window.
 #[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, as the window shows them"
+)]
 struct AdvancedView {
     adb: bool,
+    several_tablets: bool,
     autostart: bool,
     /// "windows" or "macos": which extra-screen setup applies.
     os: &'static str,
@@ -198,8 +207,10 @@ struct AdvancedView {
 #[tauri::command]
 fn advanced(app: AppHandle) -> AdvancedView {
     use tauri_plugin_autostart::ManagerExt;
+    let settings = settings::load();
     AdvancedView {
-        adb: settings::load().adb,
+        adb: settings.adb,
+        several_tablets: settings.several_tablets,
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         os: std::env::consts::OS,
         extra_screen_installed: ib_host::platform::extend_supported(),
@@ -230,6 +241,16 @@ async fn set_adb(app: AppHandle, enabled: bool) -> Result<(), String> {
     }
     let mut s = settings::load();
     s.adb = enabled;
+    settings::save(&s).map_err(|e| e.to_string())?;
+    restart_service(&app)
+}
+
+/// Turns "Several tablets at once" on or off; the host restarts to apply
+/// it (the tablets connected now connect again).
+#[tauri::command]
+fn set_several_tablets(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut s = settings::load();
+    s.several_tablets = enabled;
     settings::save(&s).map_err(|e| e.to_string())?;
     restart_service(&app)
 }
@@ -319,8 +340,15 @@ async fn fix_usb_routing() -> Result<(), String> {
 }
 
 fn options() -> ServiceOptions {
+    options_from(&settings::load())
+}
+
+/// What the host starts with, given the app's settings.
+fn options_from(settings: &settings::Settings) -> ServiceOptions {
     ServiceOptions {
-        adb: settings::load().adb,
+        adb: settings.adb,
+        several_tablets: settings.several_tablets,
+        max_tablets: settings.max_tablets,
         runner: Runner::App,
         ..ServiceOptions::default()
     }
@@ -406,16 +434,19 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-/// One line for the tray's menu.
+/// One line for the tray's menu, naming every connected tablet.
 fn summary(status: &HostStatus) -> String {
-    let line = match status.tablet() {
-        Some(t) => format!(
-            "Connected: {} ({})",
-            t.name,
-            if t.usb { "USB" } else { "Wi-Fi" }
-        ),
-        None if status.pairing_open => "Waiting for a tablet to pair".into(),
-        None => "Waiting for your tablet".into(),
+    let tablets: Vec<String> = status
+        .tablets
+        .iter()
+        .map(|t| format!("{} ({})", t.name, if t.usb { "USB" } else { "Wi-Fi" }))
+        .collect();
+    let line = if !tablets.is_empty() {
+        format!("Connected: {}", tablets.join(", "))
+    } else if status.pairing_open {
+        "Waiting for a tablet to pair".into()
+    } else {
+        "Waiting for your tablet".into()
     };
     match status.problems.len() {
         0 => line,
@@ -530,7 +561,7 @@ fn follow_status(app: AppHandle) {
             };
             let _ = tray.set_tooltip(Some(tooltip(&now, limit)));
             let _ = status_item.set_text(summary(&now));
-            let connected = now.tablet().is_some();
+            let connected = !now.tablets.is_empty();
             if last_connected != Some(connected) {
                 let _ = tray.set_icon(tray_icon(connected));
                 last_connected = Some(connected);
@@ -550,26 +581,40 @@ fn follow_status(app: AppHandle) {
 /// A short system notification when a tablet connects or pairs.
 fn notify_change(app: &AppHandle, before: &HostStatus, now: &HostStatus) {
     use tauri_plugin_notification::NotificationExt;
-    let Some(tablet) = now.tablet() else { return };
+    for body in news(before, now) {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Inkbridge")
+            .body(body)
+            .show();
+    }
+}
+
+/// What to notify between two statuses: each tablet that connected (one
+/// that just paired says so instead).
+fn news(before: &HostStatus, now: &HostStatus) -> Vec<String> {
     let paired = before.pairing_open && !now.pairing_open;
-    let connected = before.tablet().map(|t| &t.name) != Some(&tablet.name);
-    let body = if paired {
-        format!("{} is paired with this computer.", tablet.name)
-    } else if connected {
-        format!(
-            "{} connected over {}.",
-            tablet.name,
-            if tablet.usb { "USB" } else { "Wi-Fi" }
-        )
-    } else {
-        return;
-    };
-    let _ = app
-        .notification()
-        .builder()
-        .title("Inkbridge")
-        .body(body)
-        .show();
+    now.tablets
+        .iter()
+        .filter(|t| {
+            !before
+                .tablets
+                .iter()
+                .any(|b| b.fingerprint == t.fingerprint)
+        })
+        .map(|t| {
+            if paired {
+                format!("{} is paired with this computer.", t.name)
+            } else {
+                format!(
+                    "{} connected over {}.",
+                    t.name,
+                    if t.usb { "USB" } else { "Wi-Fi" }
+                )
+            }
+        })
+        .collect()
 }
 
 /// Past this size the log moves to `inkbridge.log.1` when Inkbridge
@@ -664,6 +709,7 @@ fn main() {
             advanced,
             set_autostart,
             set_adb,
+            set_several_tablets,
             install_extra_screen,
             remove_extra_screen,
             fix_usb_routing,
@@ -722,6 +768,54 @@ mod tests {
     fn adb_must_be_found_before_it_is_turned_on() {
         assert_eq!(adb_ready(None), Err(ib_host::adb::NOT_FOUND.to_owned()));
         assert_eq!(adb_ready(Some("/opt/homebrew/bin/adb".into())), Ok(()));
+    }
+
+    fn tablet(name: &str, n: u8, usb: bool) -> TabletStatus {
+        TabletStatus {
+            name: name.into(),
+            fingerprint: ib_transport::Fingerprint([n; 32]),
+            usb,
+            tcp: false,
+        }
+    }
+
+    /// The tray names every connected tablet, and each one that connects
+    /// is news once.
+    #[test]
+    fn the_tray_lists_every_tablet() {
+        let one = HostStatus {
+            tablets: vec![tablet("Pad", 1, true)],
+            ..HostStatus::default()
+        };
+        assert_eq!(summary(&one), "Connected: Pad (USB)");
+        let two = HostStatus {
+            tablets: vec![tablet("Pad", 1, true), tablet("iPad", 2, false)],
+            ..HostStatus::default()
+        };
+        assert_eq!(summary(&two), "Connected: Pad (USB), iPad (Wi-Fi)");
+        assert_eq!(
+            news(&HostStatus::default(), &one),
+            ["Pad connected over USB."]
+        );
+        assert_eq!(news(&one, &two), ["iPad connected over Wi-Fi."]);
+        assert_eq!(news(&two, &one), Vec::<String>::new());
+        let pairing = HostStatus {
+            pairing_open: true,
+            ..one.clone()
+        };
+        assert_eq!(news(&pairing, &two), ["iPad is paired with this computer."]);
+    }
+
+    /// The host gets the app's "Several tablets at once": off, one tablet.
+    #[test]
+    fn several_tablets_reach_the_host() {
+        let off = options_from(&settings::Settings::default());
+        assert_eq!(off.max_sessions(), 1);
+        let on = options_from(&settings::Settings {
+            several_tablets: true,
+            ..settings::Settings::default()
+        });
+        assert_eq!(on.max_sessions(), 2);
     }
 
     /// Exiting waits for the host to stop, but not forever.

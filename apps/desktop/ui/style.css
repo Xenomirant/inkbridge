@@ -44,6 +44,8 @@ main { flex: 1; overflow-y: auto; padding: 10px 16px; display: flex; flex-direct
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
 .dot.on { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 20%, transparent); }
 .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px color-mix(in srgb, var(--warn) 20%, transparent); }
+/* The connected tablets in the status card, with several at once. */
+ul.tablets li { display: block; padding: 6px 0; }
 /* Problems in the status card: what doesn't work, the fix, its buttons. */
 ul.problems li { display: block; padding: 10px 0 4px; }
 ul.problems li:first-child { border-top: 1px solid var(--outline); }
