@@ -26,8 +26,14 @@ final class AppModel: ObservableObject {
 
     func refresh() {
         hosts = client?.pairedHosts() ?? []
+        let hint = "Start Inkbridge on your computer and scan its QR code."
+        // Other messages (why the last session ended) stay until the next try.
         if !busy && session == nil {
-            status = hosts.isEmpty ? "Start Inkbridge on your computer and scan its QR code." : ""
+            if hosts.isEmpty {
+                status = hint
+            } else if status == hint {
+                status = ""
+            }
         }
     }
 
@@ -81,7 +87,9 @@ final class AppModel: ObservableObject {
     }
 
     /// While the pad shows: reconnect if the session drops, and move it
-    /// onto the USB cable when the computer answers there.
+    /// onto the USB cable when the computer answers there. After another
+    /// tablet took the computer over, back to the home screen without
+    /// reconnecting: taking it back is the user's tap.
     private func keepGoing() {
         keeper?.cancel()
         guard let client else { return }
@@ -89,6 +97,13 @@ final class AppModel: ObservableObject {
         keeper = Task.detached {
             while !Task.isCancelled {
                 guard let current = await MainActor.run(body: { self.session }) else { return }
+                if let reason = current.endReason() {
+                    let notice = takenOverNotice(reason: reason, computer: current.host().name)
+                    await MainActor.run {
+                        if self.session === current { self.leave(saying: notice) }
+                    }
+                    return
+                }
                 guard let better = client.betterSession(current: current, screen: screen, timeoutMs: 1500) else {
                     continue
                 }
@@ -105,14 +120,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Back to the home screen; the session ends.
-    func leave() {
+    /// Back to the home screen, which shows `notice`; the session ends.
+    func leave(saying notice: String = "") {
         keeper?.cancel()
         keeper = nil
         if let session {
             Task.detached { session.disconnect() }
         }
         session = nil
+        status = notice
         refresh()
         watchUsb()
     }
