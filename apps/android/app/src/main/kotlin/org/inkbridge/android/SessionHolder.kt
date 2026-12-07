@@ -8,6 +8,10 @@ object SessionHolder {
     @Volatile
     var session: Session? = null
 
+    /** Why the last connection failed or session ended, for the home screen ([HomeStatus.idle]). */
+    @Volatile
+    var notice: String? = null
+
     /** Ends the current session in the background (disconnect briefly blocks). */
     fun close() {
         val s = session ?: return

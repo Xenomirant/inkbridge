@@ -10,7 +10,6 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlin.concurrent.thread
-import org.inkbridge.core.InkbridgeException
 import org.inkbridge.core.Session
 import org.inkbridge.core.coreVersion
 import org.inkbridge.core.parsePairingCode
@@ -207,7 +206,7 @@ class MainActivity : ComponentActivity() {
                 ).apply { bottomMargin = gap }
             )
         }
-        if (!busy) status.text = if (hosts.isEmpty()) "Start Inkbridge on your computer to get its QR code." else ""
+        if (!busy) status.text = HomeStatus.idle(SessionHolder.notice, hosts.isNotEmpty())
     }
 
     /**
@@ -247,7 +246,9 @@ class MainActivity : ComponentActivity() {
 
     private fun pair(code: String) {
         val info = runCatching { parsePairingCode(code) }.getOrElse {
-            status.text = "That QR code isn't an Inkbridge pairing code."
+            // The core says what is wrong with the code; a connection under way goes on.
+            SessionHolder.notice = HomeStatus.failure(it)
+            refresh()
             return
         }
         connect(code, pair = true, label = info.addresses.firstOrNull() ?: "computer")
@@ -256,6 +257,7 @@ class MainActivity : ComponentActivity() {
     private fun connect(code: String, pair: Boolean, label: String) {
         if (busy) return
         busy = true
+        SessionHolder.notice = null
         status.text = if (pair) "Pairing with $label…" else "Connecting to $label…"
         refresh()
         val metrics = resources.displayMetrics
@@ -277,6 +279,7 @@ class MainActivity : ComponentActivity() {
         val host = session.host()
         SessionHolder.close()
         SessionHolder.session = session
+        SessionHolder.notice = null
         // The code of the computer, to reopen its pad after an app restart.
         val fingerprint = session.computerFingerprint()
         storage.openPad = Core.client(this).pairedHosts().firstOrNull { it.fingerprint == fingerprint }?.code
@@ -288,10 +291,8 @@ class MainActivity : ComponentActivity() {
 
     private fun fail(t: Throwable) {
         busy = false
-        status.text = when (t) {
-            is InkbridgeException -> t.message ?: "Connection failed."
-            else -> "Connection failed: ${t.message}"
-        }
+        // Stays on the home screen until the next connection.
+        SessionHolder.notice = HomeStatus.failure(t)
         refresh()
     }
 
