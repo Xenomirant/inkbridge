@@ -36,8 +36,14 @@ change, left open.
 - + A tap always gets the computer within about a second (a few seconds over `usbmuxd`), and the
   other tablet says why its session ended.
 - + Background connections learn who is using the computer instead of hanging.
-- − The tablet that lost the computer stays off until its user taps again, also after the other
-  tablet leaves.
+- The tablet that lost the computer goes back to its home screen, which says who is using the
+  computer now (the core words it: `Session::taken_over_notice`). Its keeper stops; the app never
+  takes the computer back on its own, also not when it brings back a pad after the system stopped
+  it (`Client::reconnect` doesn't take over).
+- − Over Wi-Fi that tablet stays off until its user taps again, also after the other tablet
+  leaves. On a cable it waits on its home screen: while the other tablet is in session it hears
+  `InUse` and gives up; once the computer is free again, the computer dials it like any paired
+  tablet on the cable and it gets the computer without a tap.
 - − Idle tablets on a cable answer a handshake every few seconds while another one draws.
 - Two tablets at once (each with its own pen and picture) remains possible later: sessions are now
   placed by one decision in the accept loop, where a second slot would go.

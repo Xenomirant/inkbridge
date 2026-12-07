@@ -268,11 +268,25 @@ own (home-screen USB watch, reconnects, moving onto the cable) hear "In use by P
 of waiting, so the tablet that lost the computer doesn't take it back. Apps before 0.6 get Busy
 unless they pair. While a session runs the cable links dial the other tablets every 3 s, so an iPad
 on `usbmuxd` can take over too. The core's errors are now plain sentences (unreachable names every
-address tried) on both apps, and VPN and tunnel addresses go last in the pairing code. The pad of
-the tablet that lost the computer shows why (`Session.endReason()`) instead of "reconnecting".
-The Android app then leaves the pad for the home screen, which says "iPad is using Desk PC now.", and
-doesn't reopen the pad at the next start. Its home screen also keeps a failed connection's reason
-("In use by Pad.") until the next connection: it used to clear it at once.
+address tried) on both apps, and VPN and tunnel addresses go last in the pairing code.
+The tablet that lost the computer goes back to its home screen, which shows the core's line
+(`Session.takenOverNotice()`, "iPad is using Desk PC now."); the apps no longer word or parse it.
+Its keeper stops there, so it doesn't fight for the computer:
+- Over Wi-Fi it stays on the home screen until its user taps the computer, also after the other
+  tablet leaves.
+- On a cable it waits on the home screen for the computer to dial it. While the other tablet is in
+  session that wait hears "In use by …" and gives up, so it doesn't take the computer back by
+  itself. Once the computer is free again, it dials this tablet as any paired tablet on the cable,
+  and the session starts without a tap (as it would on a fresh start).
+- The Android app doesn't reopen the pad at the next start. If Android stopped the app while its
+  pad was in the background, the next start brings the pad back with `Client.reconnect`, which
+  never takes over: while another tablet is in session it fails with "In use by …" and the app
+  gives the pad up. Only a tap (`Client.connect`) takes over.
+- On Android the take-over line goes after 5 minutes (it may no longer be true by then) or at the
+  next connection; a failed connection's reason ("In use by Pad.") stays until the next connection.
+  The iPad keeps either line until the next connection.
+- On the iPad the take-over can arrive while the app is in the background: it goes to the home
+  screen then, and waits for the cable only once it is back in the foreground.
 Tested on loopback with fake tablets only. To do: two real tablets. Using both connected tablets at
 once (each with its own pen and picture) is what the user wants where possible: the next design
 step (see ADR-0013, Consequences).
