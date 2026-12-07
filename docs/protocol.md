@@ -20,7 +20,7 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
    - otherwise → `Reject { reason, host_version }` and the connection closes.
 3. Both sides use the intersection of their `PenFeatures`; `codec` is the first entry in the host's preference list that the client also supports (`None` = pen-only session).
 
-A peer that hasn't opened its control stream and passed step 2 (pairing included, and its answer to `InUse` below) within 5 s of connecting is dropped. Peers authenticate while a session runs, so a silent connection keeps nobody out. At most one unpaired peer is authenticated at a time: another one arriving meanwhile is closed as `busy`, and paired tablets never wait for unpaired ones.
+A peer that hasn't opened its control stream and passed step 2 (pairing included, and its answer to `InUse` below) within 5 s of connecting is dropped. Peers authenticate while a session runs, so a silent connection keeps nobody out. At most one unpaired peer is authenticated at a time: another one arriving meanwhile is closed as `busy`, and paired tablets never wait for unpaired ones. A peer arriving while the host's pairing store is busy for a moment (a tablet being saved) can't be told apart yet: at most two of those authenticate at a time, so strangers don't get around the cap that way and paired tablets aren't turned away for it.
 
 ## Another tablet in session (0.6)
 The host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. When a paired tablet has passed step 2 while another tablet's session runs:

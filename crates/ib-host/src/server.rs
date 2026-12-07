@@ -36,6 +36,32 @@ const MAX_AUTHENTICATING: usize = 16;
 /// strangers can't take up the room paired tablets need.
 const MAX_UNPAIRED_AUTHENTICATING: usize = 1;
 
+/// Peers authenticating at once whose pairing wasn't known when they
+/// connected (the pairing store was busy for a moment): bounded on their
+/// own, so neither a stranger slips past the unpaired cap nor a paired
+/// tablet is turned away for it.
+const MAX_UNKNOWN_AUTHENTICATING: usize = 2;
+
+/// A place among the peers of one kind authenticating at once, given back
+/// when the authentication's task ends in any way: done, panicked or
+/// cancelled.
+struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Slot {
+    /// A place in `taken`, unless `max` are taken already.
+    fn take(taken: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
+        let slot = Self(Arc::clone(taken));
+        // Over the cap: the slot is given back as it drops.
+        (taken.fetch_add(1, std::sync::atomic::Ordering::AcqRel) < max).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Encoded frames waiting for the network. Small on purpose: a deep queue is
 /// latency; when it's full the pipeline skips to a keyframe instead.
 const VIDEO_QUEUE: usize = 3;
@@ -101,8 +127,8 @@ enum Event {
     /// A tablet connected, or was dialled on a cable.
     Connected(Connection),
     /// An authentication (or the answer to `InUse`, or a rejection)
-    /// finished: whether it counted as unpaired, and the tablet to place.
-    Done(bool, anyhow::Result<Option<Admitted>>),
+    /// finished: the tablet to place.
+    Done(anyhow::Result<Option<Admitted>>),
     /// The endpoint closed.
     Closed,
 }
@@ -409,7 +435,8 @@ impl Host {
         let mut dialed = self.dialed_rx.lock().await;
         let mut session: Option<Running<'a>> = None;
         let mut authenticating = tokio::task::JoinSet::new();
-        let mut unpaired = 0usize;
+        let unpaired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unknown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         loop {
             let event = tokio::select! {
                 () = Self::running(&mut session) => Event::Ended,
@@ -429,7 +456,7 @@ impl Host {
                 Some(conn) = dialed.recv() => Event::Connected(conn),
                 Some(done) = authenticating.join_next(), if !authenticating.is_empty() => {
                     match done {
-                        Ok((stranger, result)) => Event::Done(stranger, result),
+                        Ok(result) => Event::Done(result),
                         Err(e) => {
                             tracing::warn!("authentication task failed: {e}");
                             continue;
@@ -461,36 +488,33 @@ impl Host {
                         running.conn.close("replaced by a new connection");
                     }
                     // Not waiting for the store: the session this loop
-                    // polls would stall meanwhile. A busy store (a tablet
-                    // being saved) counts as paired; strangers are still
-                    // bounded by MAX_AUTHENTICATING and the deadline.
-                    let paired = self.store.try_lock().map_or(true, |s| s.is_paired(peer));
-                    let full = authenticating.len() >= MAX_AUTHENTICATING
-                        || (!paired && unpaired >= MAX_UNPAIRED_AUTHENTICATING);
-                    if full {
-                        tracing::debug!(peer = %conn.remote_addr(), paired, "busy: too many connections authenticating");
+                    // polls would stall meanwhile. While it is busy (a
+                    // tablet being saved), the peer's pairing is unknown
+                    // and has a small cap of its own.
+                    let paired = self.store.try_lock().ok().map(|s| s.is_paired(peer));
+                    let slot = match paired {
+                        _ if authenticating.len() >= MAX_AUTHENTICATING => None,
+                        Some(true) => Some(None),
+                        Some(false) => Slot::take(&unpaired, MAX_UNPAIRED_AUTHENTICATING).map(Some),
+                        None => Slot::take(&unknown, MAX_UNKNOWN_AUTHENTICATING).map(Some),
+                    };
+                    let Some(slot) = slot else {
+                        tracing::debug!(peer = %conn.remote_addr(), ?paired, "busy: too many connections authenticating");
                         conn.close("busy");
                         continue;
-                    }
-                    if !paired {
-                        unpaired += 1;
-                    }
+                    };
                     let host = Arc::clone(self);
-                    authenticating.spawn(async move { (!paired, host.authenticate(conn).await) });
+                    authenticating.spawn(async move {
+                        let _slot = slot;
+                        host.authenticate(conn).await
+                    });
                 }
-                Event::Done(stranger, result) => {
-                    if stranger {
-                        unpaired -= 1;
-                    }
-                    match result {
-                        Ok(Some(admitted)) => {
-                            self.place(admitted, &mut session, &mut authenticating, on_paired)
-                                .await;
-                        }
-                        Ok(None) => {}
-                        Err(e) => tracing::warn!("connection not admitted: {e:#}"),
-                    }
+                Event::Done(Ok(Some(admitted))) => {
+                    self.place(admitted, &mut session, &mut authenticating, on_paired)
+                        .await;
                 }
+                Event::Done(Ok(None)) => {}
+                Event::Done(Err(e)) => tracing::warn!("connection not admitted: {e:#}"),
             }
         }
     }
@@ -516,7 +540,7 @@ impl Host {
         self: &'a Arc<Self>,
         admitted: Admitted,
         session: &mut Option<Running<'a>>,
-        authenticating: &mut tokio::task::JoinSet<(bool, anyhow::Result<Option<Admitted>>)>,
+        authenticating: &mut tokio::task::JoinSet<anyhow::Result<Option<Admitted>>>,
         on_paired: &'a (impl Fn(&str) + Send + Sync),
     ) {
         let peer = admitted.conn.peer_fingerprint();
@@ -537,10 +561,9 @@ impl Host {
                     .deadline
                     .max(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
                 authenticating.spawn(async move {
-                    let asked = tokio::time::timeout_at(deadline, host.ask(admitted))
+                    tokio::time::timeout_at(deadline, host.ask(admitted))
                         .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")));
-                    (false, asked)
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")))
                 });
                 return;
             } else {
@@ -550,7 +573,7 @@ impl Host {
                     let reject = ib_session::host_reject(&mut ctl, ib_protocol::RejectReason::Busy);
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reject).await;
                     admitted.conn.close("busy");
-                    (false, Ok(None))
+                    Ok(None)
                 });
                 return;
             };
@@ -2036,6 +2059,77 @@ mod tests {
         .await;
         within(old.closed()).await;
         in_session(&host, "iPad").await;
+    }
+
+    /// An authentication's place among its kind is given back however its
+    /// task ends: a panic there must not leave the place taken for good
+    /// (with one place for strangers, every pairing would be turned away).
+    #[tokio::test]
+    async fn an_authentication_gives_its_place_back_even_if_it_panics() {
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = Slot::take(&taken, 1).unwrap();
+        assert!(Slot::take(&taken, 1).is_none(), "over the cap");
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _slot = slot;
+            panic!("authentication failed badly");
+        });
+        assert!(tasks.join_next().await.unwrap().is_err());
+        assert_eq!(taken.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(Slot::take(&taken, 1).is_some());
+
+        let slot = Slot::take(&taken, 1).unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _slot = slot;
+            std::future::pending::<()>().await;
+        });
+        tasks.abort_all();
+        assert!(tasks.join_next().await.unwrap().is_err());
+        assert_eq!(
+            taken.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "cancelled"
+        );
+    }
+
+    /// Peers that connect while the pairing store is busy can't be told
+    /// apart: only a couple of them authenticate at once, so strangers
+    /// don't get around the cap on unpaired peers that way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peers_arriving_while_the_store_is_busy_are_capped() {
+        let (host, identity, addr, _) = running_host().await;
+        let busy = host.store.lock().await;
+        let mut peers = Vec::new();
+        for _ in 0..=MAX_UNKNOWN_AUTHENTICATING {
+            let endpoint =
+                ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+            let conn = within(endpoint.connect(addr, identity.fingerprint()))
+                .await
+                .unwrap();
+            std::mem::forget(endpoint);
+            peers.push(conn);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // The one over the cap is closed at once, the others only at the
+        // handshake deadline (compared, not timed: a loaded machine
+        // mustn't fail this).
+        let last = peers.pop().unwrap();
+        let over_the_cap_first = within(async {
+            tokio::select! {
+                () = last.closed() => true,
+                () = peers[0].closed() => false,
+            }
+        })
+        .await;
+        assert!(
+            over_the_cap_first,
+            "one more peer is closed as busy at once"
+        );
+        drop(busy);
+        for conn in peers {
+            within(conn.closed()).await;
+        }
     }
 
     /// A peer that isn't paired can't take the computer over, however much
