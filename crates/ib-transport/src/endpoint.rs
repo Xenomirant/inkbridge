@@ -955,8 +955,9 @@ mod tests {
             within(refused).await.unwrap(),
             "the tablet refuses this host"
         );
-        // The host records the failure before it closes the connection,
-        // which is what ended the relay.
+        // The host records the failure in the same poll in which the
+        // connection closes (which ended the relay): on this single-threaded
+        // test runtime it is there once the relay has ended.
         assert_eq!(
             host.tcp_handshake_failure(relay_addr),
             Some(crate::HandshakeFailure::CertificateRefused)
