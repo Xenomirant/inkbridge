@@ -193,13 +193,27 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// Turns USB through adb on or off; the host restarts to apply it.
+/// Turns USB through adb on or off; the host restarts to apply it. Turning
+/// it on without adb changes nothing and tells the user why.
 #[tauri::command]
 async fn set_adb(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if enabled {
+        let found = tauri::async_runtime::spawn_blocking(ib_host::adb::find_adb)
+            .await
+            .map_err(|e| e.to_string())?;
+        adb_ready(found)?;
+    }
     let mut s = settings::load();
     s.adb = enabled;
     settings::save(&s).map_err(|e| e.to_string())?;
     restart_service(&app)
+}
+
+/// Whether adb was found, as the window shows it.
+fn adb_ready(found: Option<std::path::PathBuf>) -> Result<(), String> {
+    found
+        .map(|_| ())
+        .ok_or_else(|| ib_host::adb::NOT_FOUND.to_owned())
 }
 
 /// Runs a one-time setup that asks for admin rights (Windows shows its
@@ -526,7 +540,8 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let service = tauri::async_runtime::block_on(async { Service::start(&options()) })?;
+            let service = tauri::async_runtime::block_on(async { Service::start(&options()) })
+                .inspect_err(|e| tracing::error!("Inkbridge couldn't start: {e:#}"))?;
             let first_run = tauri::async_runtime::block_on(service.host().paired_count()) == 0;
             *app.state::<AppState>()
                 .service
@@ -548,5 +563,17 @@ fn main() {
     match app {
         Ok(app) => app.run(|_, _| {}),
         Err(e) => tracing::error!("Inkbridge couldn't start: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Turning USB through adb on without adb says why and changes nothing.
+    #[test]
+    fn adb_must_be_found_before_it_is_turned_on() {
+        assert_eq!(adb_ready(None), Err(ib_host::adb::NOT_FOUND.to_owned()));
+        assert_eq!(adb_ready(Some("/opt/homebrew/bin/adb".into())), Ok(()));
     }
 }

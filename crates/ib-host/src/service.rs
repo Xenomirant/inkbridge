@@ -137,18 +137,10 @@ impl Service {
         for link in crate::links::defaults() {
             host.add_link(link);
         }
-        if options.adb {
-            let adb = crate::adb::find_adb().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "adb not found. Install Android's platform tools and put adb on the PATH \
-                     (or set ANDROID_HOME)."
-                )
-            })?;
-            tracing::info!(adb = %adb.display(), "tablets on a USB cable with USB debugging connect through adb");
-            host.add_link(Arc::new(crate::links::AdbLink::new(
-                adb,
-                host.local_addr()?.port(),
-            )));
+        if options.adb
+            && let Some(link) = adb_link(crate::adb::find_adb(), host.local_addr()?.port())
+        {
+            host.add_link(link);
         }
         let task = tokio::spawn(host.clone().run(|name| {
             tracing::info!(device = name, "paired; pairing is closed");
@@ -196,6 +188,20 @@ impl Service {
             let _ = t.join();
         }
     }
+}
+
+/// The Advanced adb link, if adb was found. Without adb the host runs
+/// without it: everything else still works, so it is no reason to stop.
+fn adb_link(adb: Option<PathBuf>, port: u16) -> Option<Arc<crate::links::AdbLink>> {
+    let Some(adb) = adb else {
+        tracing::warn!(
+            "{} Tablets can't connect through adb.",
+            crate::adb::NOT_FOUND
+        );
+        return None;
+    };
+    tracing::info!(adb = %adb.display(), "tablets on a USB cable with USB debugging connect through adb");
+    Some(Arc::new(crate::links::AdbLink::new(adb, port)))
 }
 
 /// Fake sink that logs each injected event (`--fake-sink`).
@@ -268,5 +274,12 @@ mod tests {
         service.host().close_pairing().await;
         assert!(!service.status().borrow().pairing_open);
         service.shutdown();
+    }
+
+    /// adb wanted but missing: the host starts without the adb link.
+    #[test]
+    fn a_missing_adb_is_left_out_not_an_error() {
+        assert!(adb_link(None, 1).is_none());
+        assert!(adb_link(Some(PathBuf::from("adb")), 1).is_some());
     }
 }

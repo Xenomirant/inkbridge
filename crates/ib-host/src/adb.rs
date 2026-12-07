@@ -10,26 +10,42 @@
 //! Needs Android's platform tools (adb) and USB debugging on the tablet.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// What to tell the user when adb is wanted but not found.
+pub const NOT_FOUND: &str = "adb not found. Install Android's platform tools and put adb on the PATH \
+     (or set ANDROID_HOME).";
+
 /// Where adb usually is, after `PATH`.
 fn adb_candidates() -> Vec<PathBuf> {
+    adb_candidates_with(|name| std::env::var_os(name))
+}
+
+/// [`adb_candidates`] with the environment variables from `var`. A Mac app
+/// started from the Finder doesn't get the shell's `PATH`, so Homebrew's
+/// folders are listed too.
+fn adb_candidates_with(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
     let mut dirs: Vec<PathBuf> = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .iter()
-        .filter_map(std::env::var_os)
+        .filter_map(|name| var(name))
         .map(|sdk| PathBuf::from(sdk).join("platform-tools"))
         .collect();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(local) = var("LOCALAPPDATA") {
         let local = PathBuf::from(local).join("Android");
         dirs.push(local.join("Sdk").join("platform-tools"));
         dirs.push(local.join("platform-tools"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = var("HOME") {
         let home = PathBuf::from(home);
         dirs.push(home.join("Library/Android/sdk/platform-tools"));
         dirs.push(home.join("Android/Sdk/platform-tools"));
+    }
+    if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
     }
     let mut all = vec![PathBuf::from(exe)];
     all.extend(dirs.into_iter().map(|d| d.join(exe)));
@@ -111,5 +127,28 @@ mod tests {
                        R5CT\tdevice usb:1-1 product:x model:TB331FC\n\n";
         assert_eq!(ready_devices(listing), ["HA1B2C3D", "R5CT"]);
         assert_eq!(ready_devices(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn adb_is_looked_for_on_the_path_first_then_in_the_sdk() {
+        let all = adb_candidates_with(|name| (name == "ANDROID_HOME").then(|| "/sdk".into()));
+        let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
+        assert_eq!(all[0], PathBuf::from(exe));
+        assert_eq!(all[1], PathBuf::from("/sdk/platform-tools").join(exe));
+    }
+
+    /// A Mac app started from the Finder doesn't get the shell's `PATH`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn homebrew_adb_is_found_without_the_shell_path() {
+        let all = adb_candidates_with(|_| None);
+        assert!(
+            all.contains(&PathBuf::from("/opt/homebrew/bin/adb")),
+            "{all:?}"
+        );
+        assert!(
+            all.contains(&PathBuf::from("/usr/local/bin/adb")),
+            "{all:?}"
+        );
     }
 }
