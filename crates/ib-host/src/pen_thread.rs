@@ -16,8 +16,11 @@ use ib_session::PenStream;
 use crate::scroll::ScrollEngine;
 use crate::touch::{TouchMapper, TouchMapping};
 
-/// How often resting fingers are re-sent so the OS keeps them down.
-const TOUCH_KEEPALIVE: Duration = Duration::from_millis(50);
+/// How often resting fingers are re-sent so the OS keeps them down (µs).
+const TOUCH_KEEPALIVE_US: u64 = 50_000;
+
+/// Inertia tick interval (~120 Hz, µs): smooth regardless of the network.
+const FLING_TICK_US: u64 = 8_000;
 
 #[derive(Debug)]
 pub enum PenInput {
@@ -73,25 +76,36 @@ pub fn spawn(
 fn run(sink: Box<dyn PenSink>, region: Region, rx: &Receiver<PenInput>) {
     tracing::info!(backend = sink.name(), ?region, "pen thread ready");
     let mut t = PenThread::new(sink, region);
-    loop {
-        // Tick finely while inertia scrolls; otherwise just keep resting
-        // fingers alive.
-        let wait = if t.scroll.is_flinging() {
-            FLING_TICK
-        } else {
-            TOUCH_KEEPALIVE
-        };
-        match rx.recv_timeout(wait) {
-            Ok(PenInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(input) => t.handle(input),
-            Err(RecvTimeoutError::Timeout) => t.on_idle(),
-        }
-    }
+    event_loop(&mut t, ib_clock::now_us, |deadline_us| match deadline_us {
+        Some(due) => rx.recv_timeout(Duration::from_micros(
+            due.saturating_sub(ib_clock::now_us()),
+        )),
+        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    });
     let _ = t.sink.release();
 }
 
-/// Inertia tick interval (~120 Hz): smooth regardless of the network.
-const FLING_TICK: Duration = Duration::from_millis(8);
+/// The pen thread's loop. `recv` waits for the next input until the given
+/// host deadline (µs, `None`: no deadline) and `now_us` reads the host clock.
+/// Both are injected so tests can run the loop on a simulated clock.
+///
+/// Inputs are handled the moment they arrive. Periodic work (inertia ticks,
+/// touch keep-alives) runs when its deadline passes, also while inputs keep
+/// arriving faster than its interval.
+fn event_loop(
+    t: &mut PenThread,
+    now_us: impl Fn() -> u64,
+    mut recv: impl FnMut(Option<u64>) -> Result<PenInput, RecvTimeoutError>,
+) {
+    loop {
+        match recv(t.next_deadline_us()) {
+            Ok(PenInput::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(input) => t.handle(input, now_us()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        t.run_due(now_us());
+    }
+}
 
 /// State owned by the pen thread.
 struct PenThread {
@@ -108,6 +122,10 @@ struct PenThread {
     /// Scroll events were injected and the sink hasn't been told the
     /// gesture ended (fingers up and inertia over).
     scroll_open: bool,
+    /// Host time (µs) of the next inertia tick, while flinging.
+    fling_due_us: u64,
+    /// Host time (µs) the fingers were last sent to the sink.
+    last_touch_us: u64,
 }
 
 impl PenThread {
@@ -126,10 +144,13 @@ impl PenThread {
             scroll: ScrollEngine::new(),
             scrolling: false,
             scroll_open: false,
+            fling_due_us: 0,
+            last_touch_us: 0,
         }
     }
 
-    fn handle(&mut self, input: PenInput) {
+    /// Handles one input at host time `now_us`.
+    fn handle(&mut self, input: PenInput, now_us: u64) {
         match input {
             PenInput::Batch(batch) => {
                 for s in self.stream.on_batch(batch) {
@@ -165,6 +186,7 @@ impl PenThread {
                     .collect();
                 let frame = self.touch.map(&contacts, self.region, self.pointer);
                 self.inject_touch(&frame);
+                self.last_touch_us = now_us;
             }
             PenInput::Scroll {
                 x,
@@ -173,7 +195,7 @@ impl PenThread {
                 dy,
                 t_us,
                 end,
-            } => self.on_scroll(x, y, dx, dy, t_us, end),
+            } => self.on_scroll(x, y, dx, dy, t_us, end, now_us),
             PenInput::Text(text) => {
                 // Content isn't logged; it is what the user types.
                 tracing::debug!(chars = text.chars().count(), "typing text from the tablet");
@@ -206,16 +228,31 @@ impl PenThread {
         }
     }
 
-    /// Nothing arrived for a while: advance inertia, keep resting fingers down.
-    fn on_idle(&mut self) {
-        if self.scroll.is_flinging() {
-            let (dx, dy) = self.scroll.tick(ib_clock::now_us());
+    /// Host time (µs) the next periodic job is due, if any is pending.
+    fn next_deadline_us(&self) -> Option<u64> {
+        let fling = self.scroll.is_flinging().then_some(self.fling_due_us);
+        let keep_alive = self
+            .touch
+            .keep_alive()
+            .map(|_| self.last_touch_us.saturating_add(TOUCH_KEEPALIVE_US));
+        fling.into_iter().chain(keep_alive).min()
+    }
+
+    /// Runs the periodic jobs due at host time `now_us`: advances inertia and
+    /// keeps resting fingers down.
+    fn run_due(&mut self, now_us: u64) {
+        if self.scroll.is_flinging() && now_us >= self.fling_due_us {
+            let (dx, dy) = self.scroll.tick(now_us);
             self.inject_scroll(dx, dy);
             self.finish_scroll_if_over();
+            self.fling_due_us = now_us.saturating_add(FLING_TICK_US);
         }
-        if let Some(frame) = self.touch.keep_alive() {
+        if now_us >= self.last_touch_us.saturating_add(TOUCH_KEEPALIVE_US)
+            && let Some(frame) = self.touch.keep_alive()
+        {
             let frame = frame.to_vec();
             self.inject_touch(&frame);
+            self.last_touch_us = now_us;
         }
     }
 
@@ -227,7 +264,11 @@ impl PenThread {
         self.pointer = emit(&mut self.sink, s, self.region);
     }
 
-    fn on_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32, t_us: u64, end: bool) {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of PenInput::Scroll plus the host time"
+    )]
+    fn on_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32, t_us: u64, end: bool, now_us: u64) {
         if ![x, y, dx, dy].iter().all(|v| v.is_finite()) {
             return;
         }
@@ -256,7 +297,8 @@ impl PenThread {
         self.inject_scroll(sx, sy);
         if end {
             self.scrolling = false;
-            self.scroll.on_end(t_us, ib_clock::now_us());
+            self.scroll.on_end(t_us, now_us);
+            self.fling_due_us = now_us.saturating_add(FLING_TICK_US);
             self.finish_scroll_if_over();
         }
     }
@@ -335,7 +377,8 @@ fn emit(sink: &mut Box<dyn PenSink>, s: PenSample, region: Region) -> DesktopPoi
 mod tests {
     use super::*;
     use ib_inject::{FakePenSink, InjectError, PointerSink};
-    use ib_protocol::PenState;
+    use ib_protocol::{PenState, TouchPhase};
+    use std::cell::Cell;
     use std::sync::{Arc, Mutex};
 
     /// Shares the fake's recordings with the test after the thread exits.
@@ -379,42 +422,100 @@ mod tests {
         fn move_pointer(&mut self, at: ib_geometry::DesktopPoint) -> Result<(), InjectError> {
             self.0.lock().unwrap().move_pointer(at)
         }
+
+        fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
+            self.0.lock().unwrap().touch(frame)
+        }
     }
 
-    #[test]
-    fn two_finger_scroll_targets_fingers_and_continues_with_inertia() {
+    /// What a simulated run injected, with the host time (µs) of each scroll
+    /// and touch frame.
+    struct Simulated {
+        fake: FakePenSink,
+        scroll_at: Vec<u64>,
+        touch_at: Vec<u64>,
+    }
+
+    /// Runs [`event_loop`] on a simulated clock: each input arrives at its
+    /// host time (µs), and waiting for a deadline jumps the clock there. The
+    /// script should end with [`PenInput::Shutdown`].
+    fn simulate(script: Vec<(u64, PenInput)>) -> Simulated {
         let fake = Arc::new(Mutex::new(FakePenSink::default()));
-        let f2 = fake.clone();
         let region = Region {
             x: 0,
             y: 0,
             width: 1001,
             height: 1001,
         };
-        let (tx, h) = spawn(
-            Box::new(move || Ok(Box::new(Shared(f2)) as Box<dyn PenSink>)),
-            region,
-        )
-        .unwrap();
-        tx.send(PenInput::SetTouchMapping(TouchMapping::Absolute))
-            .unwrap();
-        // A quick downward flick at the centre: 8 steps of 1% of the height.
-        for i in 1..=8u64 {
-            tx.send(PenInput::Scroll {
-                x: 0.5,
-                y: 0.5,
-                dx: 0.0,
-                dy: 0.01,
-                t_us: i * 8_000,
-                end: i == 8,
-            })
-            .unwrap();
+        let mut t = PenThread::new(Box::new(Shared(fake.clone())), region);
+        let clock = Cell::new(0u64);
+        let mut script = script.into_iter().peekable();
+        let (mut scroll_at, mut touch_at) = (Vec::new(), Vec::new());
+        event_loop(
+            &mut t,
+            || clock.get(),
+            |deadline| {
+                // Stamp what the previous iteration injected.
+                {
+                    let f = fake.lock().unwrap();
+                    scroll_at.resize(f.scrolls.len(), clock.get());
+                    touch_at.resize(f.touch_frames.len(), clock.get());
+                }
+                let next_at = script.peek().map(|&(at, _)| at);
+                match (next_at, deadline) {
+                    (Some(at), d) if d.is_none_or(|d| at <= d) => {
+                        clock.set(clock.get().max(at));
+                        Ok(script.next().unwrap().1)
+                    }
+                    (_, Some(d)) => {
+                        clock.set(clock.get().max(d));
+                        Err(RecvTimeoutError::Timeout)
+                    }
+                    _ => Err(RecvTimeoutError::Disconnected),
+                }
+            },
+        );
+        drop(t);
+        let fake = std::mem::take(&mut *fake.lock().unwrap());
+        Simulated {
+            fake,
+            scroll_at,
+            touch_at,
         }
-        std::thread::sleep(Duration::from_millis(400)); // let inertia run
-        tx.send(PenInput::Shutdown).unwrap();
-        h.join().unwrap();
+    }
 
-        let fake = fake.lock().unwrap();
+    /// A quick downward flick at the centre: 8 steps of 1% of the height,
+    /// 8 ms apart; the fingers lift at 64 ms.
+    fn flick() -> Vec<(u64, PenInput)> {
+        (1..=8u64)
+            .map(|i| (i * 8_000, scroll(0.01, i * 8_000, i == 8)))
+            .collect()
+    }
+
+    /// A hover sample batch from the pen.
+    fn hover(seq: u32, t_us: u64) -> PenInput {
+        PenInput::Batch(PenBatch {
+            seq,
+            samples: vec![PenSample {
+                t_us,
+                x: 0.25,
+                y: 0.25,
+                state: PenState::Hover,
+                ..Default::default()
+            }],
+        })
+    }
+
+    #[test]
+    fn two_finger_scroll_targets_fingers_and_continues_with_inertia() {
+        let mut script = vec![(0, PenInput::SetTouchMapping(TouchMapping::Absolute))];
+        script.extend(flick());
+        // Let inertia run for 400 ms after the lift.
+        script.push((464_000, PenInput::Shutdown));
+        let Simulated {
+            fake, scroll_at, ..
+        } = simulate(script);
+
         assert_eq!(
             fake.pointer_moves.len(),
             1,
@@ -439,6 +540,98 @@ mod tests {
             fake.scroll_ends, 0,
             "still coasting: the gesture isn't over"
         );
+        // Lift at 64 ms, shutdown at 464 ms: a tick every 8 ms in between.
+        let ticks = &scroll_at[8..];
+        assert_eq!(ticks.first(), Some(&72_000));
+        assert_eq!(ticks.last(), Some(&456_000));
+        assert!(ticks.windows(2).all(|w| w[1] - w[0] == FLING_TICK_US));
+    }
+
+    #[test]
+    fn inertia_ticks_on_time_while_pen_batches_stream() {
+        // The pen hovers at 500 Hz (faster than the inertia tick) during and
+        // after the flick.
+        let mut script = flick();
+        script.extend((1..=200u32).map(|i| {
+            let t = u64::from(i) * 2_000;
+            (t, hover(i, t))
+        }));
+        script.sort_by_key(|&(at, _)| at);
+        script.push((400_000, PenInput::Shutdown));
+        let Simulated {
+            fake, scroll_at, ..
+        } = simulate(script);
+
+        assert_eq!(fake.events.len(), 200, "every pen batch is injected");
+        let ticks = &scroll_at[8..];
+        assert!(
+            ticks.len() >= 40,
+            "inertia keeps ticking, got {} ticks",
+            ticks.len()
+        );
+        assert_eq!(
+            ticks[0],
+            64_000 + FLING_TICK_US,
+            "first tick 8 ms after lift"
+        );
+        assert!(
+            ticks.windows(2).all(|w| w[1] - w[0] == FLING_TICK_US),
+            "ticks every 8 ms: {ticks:?}"
+        );
+    }
+
+    #[test]
+    fn resting_fingers_are_kept_alive_while_pen_batches_stream() {
+        let fingers = |phase| {
+            PenInput::Touch(vec![
+                TouchContact {
+                    id: 0,
+                    x: 0.4,
+                    y: 0.5,
+                    phase,
+                },
+                TouchContact {
+                    id: 1,
+                    x: 0.6,
+                    y: 0.5,
+                    phase,
+                },
+            ])
+        };
+        let mut script = vec![(0, fingers(TouchPhase::Down))];
+        // Pen batches every 5 ms, well inside the 50 ms keep-alive interval.
+        script.extend((1..=59u32).map(|i| {
+            let t = u64::from(i) * 5_000;
+            (t, hover(i, t))
+        }));
+        script.push((300_000, PenInput::Shutdown));
+        let Simulated { fake, touch_at, .. } = simulate(script);
+
+        assert_eq!(fake.events.len(), 59, "every pen batch is injected");
+        assert_eq!(
+            touch_at,
+            vec![0, 50_000, 100_000, 150_000, 200_000, 250_000],
+            "the fingers go down, then are re-sent every 50 ms"
+        );
+        assert!(
+            fake.touch_frames[1..]
+                .iter()
+                .all(|f| f.len() == 2 && f.iter().all(|p| p.phase == TouchPhase::Move)),
+            "keep-alives repeat the resting fingers"
+        );
+    }
+
+    #[test]
+    fn nothing_pending_means_no_deadline() {
+        let fake = Arc::new(Mutex::new(FakePenSink::default()));
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let t = PenThread::new(Box::new(Shared(fake)), region);
+        assert_eq!(t.next_deadline_us(), None);
     }
 
     /// Runs `inputs` through a pen thread with a fake sink; returns the fake.
