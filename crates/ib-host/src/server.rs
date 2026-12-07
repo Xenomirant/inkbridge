@@ -279,6 +279,20 @@ impl Host {
             .map(Connection::rtt)
     }
 
+    /// Ends the tablet's session, if one runs (the host is stopping), so
+    /// the tablet hears of it at once instead of after its idle timeout.
+    pub fn end_session(&self) {
+        let conn = self
+            .link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(conn) = conn {
+            conn.close("the computer stopped Inkbridge");
+        }
+        self.status.send_modify(|s| s.tablet = None);
+    }
+
     /// Closes pairing (the code on screen stops working).
     pub async fn close_pairing(&self) {
         *self.pairing.lock().await = None;
@@ -1812,6 +1826,32 @@ mod tests {
             .await
             .unwrap();
         join(&conn, None).await.unwrap();
+    }
+
+    /// A host that stops ends the tablet's session: the tablet sees its
+    /// connection close instead of waiting for the idle timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopping_host_ends_the_session() {
+        let (host, identity, addr, offer) = running_host().await;
+        let endpoint = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        let conn = endpoint
+            .connect(addr, identity.fingerprint())
+            .await
+            .unwrap();
+        join(&conn, Some(offer.secret)).await.unwrap();
+        let mut status = host.status();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            status.wait_for(|s| s.tablet.is_some()),
+        )
+        .await
+        .expect("the session started")
+        .unwrap();
+        host.end_session();
+        assert_eq!(host.status().borrow().tablet, None);
+        tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed())
+            .await
+            .expect("the tablet's connection closed");
     }
 
     /// Where UDP is blocked, or over `adb reverse`, the whole session runs

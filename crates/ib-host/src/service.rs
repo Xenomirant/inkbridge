@@ -180,9 +180,13 @@ impl Service {
         self.host.open_pairing().await
     }
 
-    /// Stops the host and releases the pen.
+    /// Stops the host: ends the tablet's session, removes the extra screen
+    /// (it would stay on the desktop after the process) and releases the
+    /// pen.
     pub fn shutdown(mut self) {
+        self.host.end_session();
         self.task.abort();
+        platform::stop_extending();
         let _ = self.pen_tx.send(PenInput::Shutdown);
         if let Some(t) = self.pen_thread.take() {
             let _ = t.join();

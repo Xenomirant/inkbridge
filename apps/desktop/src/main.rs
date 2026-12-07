@@ -22,7 +22,7 @@ use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 const TRAY_ID: &str = "inkbridge";
 
@@ -291,18 +291,41 @@ fn quit(app: AppHandle) {
     stop(&app);
 }
 
-/// Stops the host (releasing the pen) and exits.
+/// Stops the host and exits.
 fn stop(app: &AppHandle) {
-    if let Some(service) = app
+    stop_service(app);
+    app.exit(0);
+}
+
+/// How long exiting waits for the host to stop.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// Stops the host, if it runs: ends the session, removes the extra screen
+/// and releases the pen. Waits at most [`STOP_WAIT`], so exiting can't hang.
+fn stop_service(app: &AppHandle) {
+    let service = app
         .state::<AppState>()
         .service
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
+        .take();
+    if let Some(service) = service
+        && !finishes_within(STOP_WAIT, move || service.shutdown())
     {
-        service.shutdown();
+        tracing::warn!("Inkbridge didn't stop in time, exiting anyway");
     }
-    app.exit(0);
+}
+
+/// Runs `f` on its own thread; whether it finished within `limit`.
+fn finishes_within(limit: Duration, f: impl FnOnce() + Send + 'static) -> bool {
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("inkbridge-stop".into())
+        .spawn(move || {
+            f();
+            let _ = done_tx.send(());
+        });
+    spawned.is_ok() && done.recv_timeout(limit).is_ok()
 }
 
 fn show_window(app: &AppHandle) {
@@ -588,7 +611,13 @@ fn main() {
         })
         .build(tauri::generate_context!());
     match app {
-        Ok(app) => app.run(|_, _| {}),
+        Ok(app) => app.run(|app, event| {
+            // Quit stopped the host already; logging out or the OS ending
+            // the app must end the session and remove the extra screen too.
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                stop_service(app);
+            }
+        }),
         Err(e) => tracing::error!("Inkbridge couldn't start: {e}"),
     }
 }
@@ -602,6 +631,15 @@ mod tests {
     fn adb_must_be_found_before_it_is_turned_on() {
         assert_eq!(adb_ready(None), Err(ib_host::adb::NOT_FOUND.to_owned()));
         assert_eq!(adb_ready(Some("/opt/homebrew/bin/adb".into())), Ok(()));
+    }
+
+    /// Exiting waits for the host to stop, but not forever.
+    #[test]
+    fn stopping_waits_a_bounded_time() {
+        assert!(finishes_within(Duration::from_secs(5), || {}));
+        assert!(!finishes_within(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_secs(1));
+        }));
     }
 
     /// Starting Inkbridge again appends to the log; a long log moves aside.
