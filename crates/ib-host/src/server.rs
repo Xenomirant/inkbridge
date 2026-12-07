@@ -567,7 +567,9 @@ impl Host {
                 });
                 return;
             } else {
-                tracing::info!(tablet = %name, %in_session, "busy: an older app gets Busy");
+                // Idle tablets on a cable are reached every few seconds:
+                // not news.
+                tracing::debug!(tablet = %name, %in_session, "busy: an older app gets Busy");
                 authenticating.spawn(async move {
                     let mut ctl = admitted.ctl;
                     let reject = ib_session::host_reject(&mut ctl, ib_protocol::RejectReason::Busy);
@@ -767,7 +769,8 @@ impl Host {
             admitted.take_over = true;
             return Ok(Some(admitted));
         }
-        tracing::info!(
+        // Idle tablets on a cable are reached every few seconds: not news.
+        tracing::debug!(
             tablet = %admitted.hello.device_name,
             in_session = %other.name,
             "busy: the tablet didn't ask to take over"

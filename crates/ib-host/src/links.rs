@@ -263,7 +263,13 @@ impl CableLink for UsbmuxLink {
             for device in due {
                 match crate::usbmux::dial(&self.address, &device, self.port, local).await {
                     Ok(relays) => {
-                        tracing::info!(serial = %device.serial, "iPad on USB: connecting over the cable");
+                        // While a session runs, an idle iPad is reached
+                        // every few seconds and declines: not news.
+                        if want.busy() {
+                            tracing::debug!(serial = %device.serial, "iPad on USB: connecting over the cable");
+                        } else {
+                            tracing::info!(serial = %device.serial, "iPad on USB: connecting over the cable");
+                        }
                         self.live
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
