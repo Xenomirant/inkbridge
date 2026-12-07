@@ -78,8 +78,9 @@ android {
         applicationId = "org.inkbridge.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // Release builds on GitHub set both from the tag and the run number.
+        versionCode = System.getenv("INKBRIDGE_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("INKBRIDGE_VERSION")?.takeIf { it.isNotEmpty() } ?: "0.1.0"
         ndk { abiFilters += shippedAbis }
     }
 

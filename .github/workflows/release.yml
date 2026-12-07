@@ -16,8 +16,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A tag builds for testers only from a commit whose CI passed on main, and
+  # names the builds after the tag (v0.1.0-alpha.1 -> 0.1.0-alpha.1) so a
+  # report can say which build it is. Runs by hand keep the version in the
+  # source and skip the check.
+  prepare:
+    name: Version and CI check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: CI passed on this commit
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --commit "$GITHUB_SHA" --status success --json databaseId -q length)
+          if [ "$passed" = 0 ]; then
+            echo "::error::CI hasn't passed on main for $GITHUB_SHA: tag a commit after its CI run is green"
+            exit 1
+          fi
+      - id: version
+        name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"; fi
+
   desktop:
     name: Desktop app (${{ matrix.os }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +78,15 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build and bundle
         working-directory: apps/desktop
-        run: cargo tauri build --bundles ${{ matrix.bundles }} --ci
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          if [ -n "$VERSION" ]; then
+            cargo tauri build --bundles ${{ matrix.bundles }} --ci --config "{\"version\":\"$VERSION\"}"
+          else
+            cargo tauri build --bundles ${{ matrix.bundles }} --ci
+          fi
       - name: Collect the installers
         shell: bash
         run: |
@@ -85,6 +123,7 @@ jobs:
 
   android:
     name: Android app
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Tag builds sign with the release key, kept in the "release" environment
@@ -108,6 +147,9 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           INKBRIDGE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          INKBRIDGE_VERSION: ${{ needs.prepare.outputs.version }}
+          # Grows with every run, so each build installs over the last one.
+          INKBRIDGE_VERSION_CODE: ${{ github.run_number }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           if [ -n "$KEYSTORE_BASE64" ]; then
