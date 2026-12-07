@@ -24,6 +24,76 @@ use crate::problems::{HostProblem, ProblemKind, Problems};
 const SOFTWARE_MAX_PIXELS: u64 = 1920 * 1088;
 const FPS: u16 = 60;
 
+/// A software encoder made while another one runs (a second tablet's
+/// session, with no hardware encoder) gets this pixel budget and frame rate
+/// instead (ADR-0014, decision 6): two full ones would make both tablets
+/// lag. The hardware path is not limited.
+const SHARED_SOFTWARE_MAX_PIXELS: u64 = 1280 * 720;
+const SHARED_SOFTWARE_FPS: u16 = 30;
+
+/// Counts the software encoders running, to tell a second one.
+#[derive(Debug, Default)]
+pub struct SoftwareEncoders(std::sync::atomic::AtomicUsize);
+
+/// The software encoders of this process.
+static SOFTWARE_ENCODERS: SoftwareEncoders =
+    SoftwareEncoders(std::sync::atomic::AtomicUsize::new(0));
+
+impl SoftwareEncoders {
+    /// A place among them while the returned slot lives.
+    fn join(&'static self) -> SoftwareSlot {
+        let before = self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        SoftwareSlot {
+            count: self,
+            shared: before > 0,
+        }
+    }
+}
+
+/// A software encoder's place among those running.
+#[derive(Debug)]
+struct SoftwareSlot {
+    count: &'static SoftwareEncoders,
+    /// Another software encoder ran when this one was made.
+    shared: bool,
+}
+
+impl Drop for SoftwareSlot {
+    fn drop(&mut self) {
+        self.count
+            .0
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The software encoder, holding its place among those running.
+struct Software {
+    encoder: OpenH264Encoder,
+    _slot: SoftwareSlot,
+}
+
+impl VideoEncoder for Software {
+    fn name(&self) -> &'static str {
+        self.encoder.name()
+    }
+
+    fn config(&self) -> EncoderConfig {
+        self.encoder.config()
+    }
+
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        force_keyframe: bool,
+    ) -> Result<ib_encode::EncodedFrame, ib_encode::EncodeError> {
+        self.encoder.encode(frame, force_keyframe)
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.encoder.set_bitrate(kbps);
+    }
+}
+
 /// Creates a replacement capture source (e.g. CPU capture for the software
 /// encoder when the hardware path fails).
 pub type SourceFactory = Box<dyn FnOnce() -> Box<dyn ScreenSource> + Send>;
@@ -116,12 +186,36 @@ impl VideoPipeline {
         out: tokio::sync::mpsc::Sender<VideoChunk>,
         problems: &Problems,
     ) -> anyhow::Result<Self> {
+        Self::start_among(
+            source,
+            fallback,
+            region,
+            client_max,
+            out,
+            problems,
+            &SOFTWARE_ENCODERS,
+        )
+    }
+
+    /// Like [`start_with`](Self::start_with), counting its software
+    /// encoder among `software` (tests).
+    fn start_among(
+        source: Box<dyn ScreenSource>,
+        fallback: Option<SourceFactory>,
+        region: Region,
+        client_max: (u32, u32),
+        out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
+        software: &'static SoftwareEncoders,
+    ) -> anyhow::Result<Self> {
         let (commands, rx) = channel();
         let problems = problems.clone();
         let thread = std::thread::Builder::new()
             .name("inkbridge-video".into())
             .spawn(move || {
-                if let Err(e) = run(source, fallback, region, client_max, &rx, &out, &problems) {
+                let started = Pipeline::new(source, fallback, region, client_max, problems.clone())
+                    .map(|p| Pipeline { software, ..p });
+                if let Err(e) = started.and_then(|p| run(p, &rx, &out, &problems)) {
                     tracing::error!("video pipeline stopped: {e:#}");
                     problems.capture_failed(&e);
                 }
@@ -168,12 +262,22 @@ fn oriented_max(region: Region, client_max: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// Encoder for the given capture region.
-fn encoder_for(region: Region, client_max: (u32, u32)) -> anyhow::Result<OpenH264Encoder> {
+/// Software encoder for the given capture region; `shared` while another
+/// software encoder runs (see [`SHARED_SOFTWARE_MAX_PIXELS`]).
+fn encoder_for(
+    region: Region,
+    client_max: (u32, u32),
+    shared: bool,
+) -> anyhow::Result<OpenH264Encoder> {
     let client_max = oriented_max(region, client_max);
+    let (max_pixels, fps) = if shared {
+        (SHARED_SOFTWARE_MAX_PIXELS, SHARED_SOFTWARE_FPS)
+    } else {
+        (SOFTWARE_MAX_PIXELS, FPS)
+    };
     let pixels = u64::from(region.width) * u64::from(region.height);
-    let budget = if pixels > SOFTWARE_MAX_PIXELS {
-        (SOFTWARE_MAX_PIXELS as f64 / pixels as f64).sqrt()
+    let budget = if pixels > max_pixels {
+        (max_pixels as f64 / pixels as f64).sqrt()
     } else {
         1.0
     };
@@ -190,10 +294,18 @@ fn encoder_for(region: Region, client_max: (u32, u32)) -> anyhow::Result<OpenH26
         codec: VideoCodec::H264,
         width,
         height,
-        fps: FPS,
+        fps,
         bitrate_kbps,
     };
-    tracing::info!(?region, width, height, bitrate_kbps, "video encoder");
+    tracing::info!(
+        ?region,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        shared,
+        "video encoder"
+    );
     Ok(OpenH264Encoder::new(config)?)
 }
 
@@ -234,6 +346,7 @@ fn make_encoder(
     frame: &Frame,
     region: Region,
     client_max: (u32, u32),
+    software: &'static SoftwareEncoders,
 ) -> anyhow::Result<Box<dyn VideoEncoder>> {
     match &frame.data {
         #[cfg(windows)]
@@ -271,7 +384,11 @@ fn make_encoder(
             if let Some(enc) = vaapi_encoder(region, client_max) {
                 return Ok(enc);
             }
-            Ok(Box::new(encoder_for(region, client_max)?))
+            let slot = software.join();
+            Ok(Box::new(Software {
+                encoder: encoder_for(region, client_max, slot.shared)?,
+                _slot: slot,
+            }))
         }
     }
 }
@@ -423,15 +540,11 @@ const HARDWARE_MAX_KBPS: u32 = 25_000;
 const REFINE_FRAMES: u8 = 4;
 
 fn run(
-    source: Box<dyn ScreenSource>,
-    fallback: Option<SourceFactory>,
-    region: Region,
-    client_max: (u32, u32),
+    mut p: Pipeline,
     commands: &Receiver<VideoCommand>,
     out: &tokio::sync::mpsc::Sender<VideoChunk>,
     problems: &Problems,
 ) -> anyhow::Result<()> {
-    let mut p = Pipeline::new(source, fallback, region, client_max, problems.clone())?;
     // The screen is captured: a problem from an earlier try is solved.
     problems.clear(ProblemKind::ScreenCapture);
     problems.clear(ProblemKind::ScreenRecording);
@@ -482,6 +595,11 @@ struct Pipeline {
     last_cut: Option<std::time::Instant>,
     /// Where falling back to the software encoder is reported.
     problems: Problems,
+    /// The software encoders running, to tell whether this one is a second.
+    software: &'static SoftwareEncoders,
+    /// When the last frame was encoded, to hold an encoder below
+    /// [`FPS`] to its own rate.
+    last_encoded: Option<std::time::Instant>,
 }
 
 impl Pipeline {
@@ -509,7 +627,25 @@ impl Pipeline {
             refine: 0,
             last_cut: None,
             problems,
+            software: &SOFTWARE_ENCODERS,
+            last_encoded: None,
         })
+    }
+
+    /// How long until the encoder may take the next frame: zero, unless it
+    /// runs below [`FPS`] (a second software encoder) and encoded one
+    /// less than its frame interval ago.
+    fn too_soon(&self) -> Duration {
+        let Some(enc) = &self.encoder else {
+            return Duration::ZERO;
+        };
+        let fps = enc.config().fps;
+        if fps == 0 || fps >= FPS {
+            return Duration::ZERO;
+        }
+        let interval = Duration::from_secs(1) / u32::from(fps);
+        self.last_encoded
+            .map_or(Duration::ZERO, |t| interval.saturating_sub(t.elapsed()))
     }
 
     fn apply_commands(&mut self, commands: &Receiver<VideoCommand>) -> anyhow::Result<Flow> {
@@ -534,7 +670,13 @@ impl Pipeline {
     /// The next frame to encode: a fresh capture, or the last one again when
     /// a keyframe is due on a static screen.
     fn next_input(&mut self) -> anyhow::Result<Option<Frame>> {
-        Ok(match self.source.next_frame(Duration::from_millis(50))? {
+        // A frame held back by the encoder's rate goes out once its time
+        // comes, unless a newer one arrives first.
+        let wait = match self.too_soon() {
+            soon if self.resend && !soon.is_zero() => soon,
+            _ => Duration::from_millis(50),
+        };
+        Ok(match self.source.next_frame(wait)? {
             Some(f) => {
                 self.refine = REFINE_FRAMES;
                 Some(f)
@@ -562,7 +704,7 @@ impl Pipeline {
         if self.encoder.is_some() {
             return Ok(true);
         }
-        match make_encoder(frame, self.region, self.client_max) {
+        match make_encoder(frame, self.region, self.client_max, self.software) {
             Ok(e) => {
                 note_hardware_given_up(&self.problems, hardware_given_up().as_deref());
                 self.encoder_max = e.config().bitrate_kbps;
@@ -612,6 +754,13 @@ impl Pipeline {
                 self.rate.on_skip(self.rate.applied);
                 self.last_cut = Some(std::time::Instant::now());
             }
+            self.last = Some(frame);
+            self.resend = true;
+            return Ok(Flow::Continue);
+        }
+        // An encoder below the full frame rate takes the newest frame
+        // once its interval has passed.
+        if !self.too_soon().is_zero() {
             self.last = Some(frame);
             self.resend = true;
             return Ok(Flow::Continue);
@@ -666,6 +815,7 @@ impl Pipeline {
             }
         };
         self.frame_no += 1;
+        self.last_encoded = Some(std::time::Instant::now());
         let chunk = VideoChunk {
             frame_no: self.frame_no,
             kind: encoded.kind,
@@ -730,6 +880,20 @@ mod tests {
     use ib_capture::FakeScreenSource;
     use ib_protocol::FrameKind;
 
+    /// A pipeline whose software encoder is the only one: other tests'
+    /// pipelines, running at the same time, don't make it a second one.
+    fn start_alone(
+        source: Box<dyn ScreenSource>,
+        fallback: Option<SourceFactory>,
+        region: Region,
+        client_max: (u32, u32),
+        out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
+    ) -> anyhow::Result<VideoPipeline> {
+        let alone: &'static SoftwareEncoders = Box::leak(Box::default());
+        VideoPipeline::start_among(source, fallback, region, client_max, out, problems, alone)
+    }
+
     fn small() -> Region {
         Region {
             x: 0,
@@ -746,7 +910,7 @@ mod tests {
         let problems = Problems::default();
         let mut status = problems.status().subscribe();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let p = VideoPipeline::start_with(
+        let p = start_alone(
             Box::new(FakeScreenSource::unavailable("no display connected")),
             None,
             small(),
@@ -774,7 +938,7 @@ mod tests {
         );
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let p = VideoPipeline::start_with(
+        let p = start_alone(
             Box::new(FakeScreenSource::default()),
             None,
             small(),
@@ -848,7 +1012,7 @@ mod tests {
             width: 128,
             height: 80,
         };
-        let p = VideoPipeline::start_with(
+        let p = start_alone(
             Box::new(FakeScreenSource::default()),
             None,
             region,
@@ -889,7 +1053,7 @@ mod tests {
             width: 128,
             height: 80,
         };
-        let p = VideoPipeline::start_with(
+        let p = start_alone(
             Box::new(FakeScreenSource::default()),
             None,
             region,
@@ -924,7 +1088,7 @@ mod tests {
             width: 128,
             height: 80,
         };
-        let p = VideoPipeline::start_with(
+        let p = start_alone(
             Box::new(FakeScreenSource::still_after(3)),
             None,
             region,
@@ -997,6 +1161,7 @@ mod tests {
                 height: 1440,
             },
             (1920, 1920),
+            false,
         )
         .unwrap();
         assert_eq!((strip.config().width, strip.config().height), (900, 1440));
@@ -1008,6 +1173,7 @@ mod tests {
                 height: 1440,
             },
             (1920, 1920),
+            false,
         )
         .unwrap();
         let c = full.config();
@@ -1020,10 +1186,68 @@ mod tests {
         );
     }
 
+    /// A software encoder made while another runs (a second tablet's
+    /// session) gets a smaller picture and half the frame rate; once the
+    /// other is gone, the next one is full again.
+    #[test]
+    fn a_second_software_encoder_gets_a_smaller_picture_and_rate() {
+        let screen = Region {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let full = encoder_for(screen, (1920, 1920), false).unwrap().config();
+        let second = encoder_for(screen, (1920, 1920), true).unwrap().config();
+        assert_eq!(full.fps, FPS);
+        assert_eq!(second.fps, SHARED_SOFTWARE_FPS);
+        assert!(u64::from(second.width) * u64::from(second.height) <= SHARED_SOFTWARE_MAX_PIXELS);
+        assert!(second.width < full.width && second.bitrate_kbps < full.bitrate_kbps);
+
+        let count: &'static SoftwareEncoders = Box::leak(Box::default());
+        let first = count.join();
+        let other = count.join();
+        assert_eq!((first.shared, other.shared), (false, true));
+        drop((first, other));
+        assert!(!count.join().shared, "alone again");
+    }
+
+    /// A second software encoder takes a frame at most every 1/30 s, even
+    /// from a screen that changes all the time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_software_encoder_keeps_to_its_frame_rate() {
+        let count: &'static SoftwareEncoders = Box::leak(Box::default());
+        let _other = count.join();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let p = VideoPipeline::start_among(
+            Box::new(FakeScreenSource::default()),
+            None,
+            small(),
+            (1920, 1080),
+            tx,
+            &Problems::default(),
+            count,
+        )
+        .unwrap();
+        let mut done = Vec::new();
+        for _ in 0..8 {
+            done.push(rx.recv().await.unwrap().encode_done_t_us);
+        }
+        drop(p);
+        let interval = 1_000_000 / u64::from(SHARED_SOFTWARE_FPS);
+        for pair in done.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= interval * 9 / 10,
+                "frames {} µs apart",
+                pair[1] - pair[0]
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn new_region_changes_the_picture_size() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let p = VideoPipeline::start_with(
+        let p = start_alone(
             Box::new(FakeScreenSource::default()),
             None,
             Region {
