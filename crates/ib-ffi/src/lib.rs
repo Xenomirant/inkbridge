@@ -34,7 +34,7 @@ mod errors;
 mod ink;
 mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
-pub use client::{Client, PairedHost};
+pub use client::{Attempt, Client, PairedHost};
 pub use errors::InkbridgeError;
 pub use ink::{InkSegment, InkTrail};
 pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt};
@@ -816,7 +816,8 @@ impl Session {
     /// Hello/pairing exchange on a fresh connection (either direction), then
     /// starts the session's background tasks. `take_over`: the user asked
     /// for this connection, so it takes the computer over from another
-    /// tablet in session.
+    /// tablet in session. `stop`, when cancelled, ends the handshake.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn establish(
         runtime: tokio::runtime::Runtime,
         keep: KeepAlive,
@@ -825,8 +826,9 @@ impl Session {
         pairing: Option<([u8; ib_protocol::PAIRING_SECRET_LEN], String)>,
         screen: ClientScreen,
         take_over: bool,
+        stop: Option<&crate::client::Attempt>,
     ) -> Result<Arc<Self>, InkbridgeError> {
-        let (control, hello) = runtime.block_on(async {
+        let (control, hello) = runtime.block_on(crate::client::unless_stopped(stop, async {
             let mut control = connection
                 .open_control()
                 .await
@@ -854,7 +856,7 @@ impl Session {
             };
             let host = client_handshake(&mut control, hello, pairing, take_over).await?;
             Ok::<_, InkbridgeError>((control, host))
-        })?;
+        }))?;
 
         let tasks = spawn_session_tasks(&runtime, control, &connection, hello.region);
         let video = hello.codec.map(|_| {
