@@ -117,6 +117,12 @@ impl PenSink for DisplaySink {
 }
 
 impl PointerSink for DisplaySink {
+    fn native_touch(&mut self) -> bool {
+        self.others()
+            .pointer()
+            .is_some_and(PointerSink::native_touch)
+    }
+
     fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
         self.others()
             .pointer()

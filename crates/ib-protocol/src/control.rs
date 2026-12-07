@@ -192,4 +192,13 @@ pub enum ControlMessage {
         alt: String,
         shift: String,
     },
+    /// Host → client (protocol 0.5+): whether two-finger gestures should
+    /// arrive as plain `Touch` frames (`native`: the computer injects real
+    /// touch where the fingers are, so its apps pan, zoom and rotate as on a
+    /// touchscreen) instead of being told apart into `Scroll` and pinch
+    /// `Touch` on the tablet. Sent once the session's video is settled;
+    /// without it the client scrolls and pinches.
+    TouchGestures {
+        native: bool,
+    },
 }

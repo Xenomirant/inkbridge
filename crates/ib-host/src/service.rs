@@ -9,7 +9,7 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ib_inject::{FakePenSink, KeySink, PenSink};
+use ib_inject::{FakePenSink, KeySink, PenSink, PointerSink};
 use ib_session::PairingStore;
 use ib_transport::PairingOffer;
 
@@ -101,16 +101,22 @@ impl Service {
             Box::new(move || platform::pen_sink(region))
         };
         // Advertise what the backend actually delivers (probe it once).
-        let (pen_features, keyboard) = if fake {
-            let mut sink = FakePenSink::default();
-            (sink.features(), sink.keys().is_some())
+        let probe = |s: &mut dyn PenSink| {
+            (
+                s.features(),
+                s.keys().is_some(),
+                s.pointer().is_some_and(PointerSink::native_touch),
+            )
+        };
+        let (pen_features, keyboard, touch) = if fake {
+            probe(&mut FakePenSink::default())
         } else {
             platform::pen_sink(region).map_or_else(
                 |e| {
                     tracing::warn!("{e}");
-                    (ib_protocol::PenFeatures::default(), false)
+                    (ib_protocol::PenFeatures::default(), false, false)
                 },
-                |mut s| (s.features(), s.keys().is_some()),
+                |mut s| probe(&mut *s),
             )
         };
         let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region)?;
@@ -122,6 +128,7 @@ impl Service {
             region,
             pen_features,
             keyboard,
+            touch,
             video: platform::video_supported(),
         };
         let host = Host::new(identity, config, store, pen_tx.clone())?;

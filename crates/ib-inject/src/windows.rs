@@ -305,6 +305,11 @@ impl PenSink for WindowsPenSink {
 }
 
 impl PointerSink for WindowsPenSink {
+    /// Synthetic touch is a real touchscreen to Windows and its apps.
+    fn native_touch(&mut self) -> bool {
+        true
+    }
+
     fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
         if frame.is_empty() {
             return Ok(());

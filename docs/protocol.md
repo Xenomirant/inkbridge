@@ -34,7 +34,7 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
 - **End:** `Goodbye`, then close. Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning
-`PROTOCOL_VERSION` (currently 0.1). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
+`PROTOCOL_VERSION` (currently 0.5). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
 
 ## Keyboard (0.3)
 A host that can type sends `Keyboard { available }` after the hello, only to clients of 0.3 or later
@@ -50,6 +50,15 @@ as Unicode characters (`KEYEVENTF_UNICODE`), macOS as characters attached to key
 shift }`, what it calls its modifier keys (`⌘ ⌃ ⌥ ⇧` on a Mac, `Win Ctrl Alt Shift` on Windows), only
 to clients of 0.4 or later. Clients label their key row with them; without the message they assume
 Windows names.
+
+## Touch gestures (0.5)
+Once the session's video is set up, a host sends `TouchGestures { native }`
+to clients of 0.5 or later. With `native: true` (the host injects real touch where the fingers are:
+Windows, Linux with uinput or a portal that granted touch) the client sends every two-finger gesture
+as `Touch` frames, from the moment the fingers have moved a few millimetres, without deciding between
+scrolling and zooming: the computer's apps pan, zoom and rotate as on a touchscreen (maps pan, Krita
+moves its canvas). Otherwise (macOS, pen-only sessions, older hosts) the client tells the two apart:
+`Scroll` for fingers moving together, pinch `Touch` frames for fingers spreading.
 
 ## TCP fallback (ADR-0009)
 Same port number as QUIC, TLS 1.3 with the same certificates, pinning and ALPN. A session is **three

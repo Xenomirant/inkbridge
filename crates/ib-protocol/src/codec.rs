@@ -143,6 +143,7 @@ mod tests {
                 alt: "⌥".into(),
                 shift: "⇧".into(),
             },
+            ControlMessage::TouchGestures { native: true },
         ] {
             let bytes = encode(&msg).unwrap();
             assert_eq!(decode::<ControlMessage>(&bytes).unwrap(), msg);

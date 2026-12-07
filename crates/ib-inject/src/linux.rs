@@ -474,6 +474,11 @@ impl PenSink for UinputPenSink {
 }
 
 impl PointerSink for UinputPenSink {
+    /// The "Inkbridge Touch" device is a multitouch touchscreen.
+    fn native_touch(&mut self) -> bool {
+        true
+    }
+
     fn scroll(&mut self, dx_px: f64, dy_px: f64) -> Result<(), InjectError> {
         // Content down → wheel up (positive); content right → scroll left.
         let wy = self.wheel_rest.1 + dy_px * WHEEL_PER_PX;

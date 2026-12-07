@@ -28,6 +28,7 @@ pub use keys::{Key, MAX_TEXT_LEN, Modifiers};
 pub use pen::{Buttons, PenBatch, PenSample, PenState, Tool};
 pub use version::{
     DISPLAY_CHOICE_MINOR, KEY_NAMES_MINOR, KEYBOARD_MINOR, PROTOCOL_VERSION, ProtocolVersion,
+    TOUCH_GESTURES_MINOR,
 };
 
 /// Default UDP port: the host listens here (Wi-Fi), and a tablet listens here

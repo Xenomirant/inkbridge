@@ -112,6 +112,9 @@ pub struct HostConfig {
     pub pen_features: PenFeatures,
     /// Whether the pen backend can type (keyboard from the tablet).
     pub keyboard: bool,
+    /// Whether the pen backend injects real touch (two-finger gestures go
+    /// through as touch rather than as scrolling).
+    pub touch: bool,
     /// Whether screen streaming is available on this host.
     pub video: bool,
 }
@@ -546,14 +549,8 @@ impl Host {
             }
         }
 
-        // Fingers act where they touch the picture when the tablet shows it;
-        // otherwise (pen-only) gestures start at the cursor.
-        let mapping = if session.video.is_some() {
-            TouchMapping::Absolute
-        } else {
-            TouchMapping::AnchoredAtPointer
-        };
-        let _ = self.pen.send(PenInput::SetTouchMapping(mapping));
+        self.set_up_touch(&mut ctl, session.video.is_some(), hello.version.minor)
+            .await?;
 
         // Datagrams → pen thread, on their own task.
         let pen_rx = conn.pen();
@@ -605,6 +602,31 @@ impl Host {
             });
         }
         choices
+    }
+
+    /// Fingers act where they touch the picture when the tablet shows it;
+    /// otherwise (pen-only) gestures start at the cursor. Tells the tablet
+    /// whether to send two fingers as plain touch: real touch where the
+    /// fingers are needs the picture under them.
+    async fn set_up_touch(
+        &self,
+        ctl: &mut ib_transport::Control,
+        video: bool,
+        minor: u16,
+    ) -> anyhow::Result<()> {
+        let mapping = if video {
+            TouchMapping::Absolute
+        } else {
+            TouchMapping::AnchoredAtPointer
+        };
+        let _ = self.pen.send(PenInput::SetTouchMapping(mapping));
+        if minor >= ib_protocol::TOUCH_GESTURES_MINOR {
+            ctl.send(&ControlMessage::TouchGestures {
+                native: self.config.touch && video,
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Tells a new session what else this host offers: the keyboard and the
@@ -1166,6 +1188,7 @@ mod tests {
             },
             pen_features: PenFeatures::default(),
             keyboard: false,
+            touch: false,
             video: false,
         };
         let (pen, pen_rx) = std::sync::mpsc::channel();
@@ -1344,6 +1367,7 @@ mod tests {
             region: real[0].bounds,
             pen_features: PenFeatures::default(),
             keyboard: false,
+            touch: false,
             video: true,
         };
         let (pen, pen_rx) = std::sync::mpsc::channel();
@@ -1507,6 +1531,7 @@ mod tests {
             region: all[0].bounds,
             pen_features: PenFeatures::default(),
             keyboard: false,
+            touch: false,
             video: true,
         };
         let (pen, pen_rx) = std::sync::mpsc::channel();
@@ -1651,6 +1676,7 @@ mod tests {
             },
             pen_features: PenFeatures::default(),
             keyboard: true,
+            touch: true,
             video: false,
         };
         let (pen, pen_rx) = std::sync::mpsc::channel();
@@ -1692,6 +1718,14 @@ mod tests {
         })
         .await;
         assert_eq!(meta, crate::platform::key_names()[0]);
+        // Real touch needs the picture under the fingers: a pen-only session
+        // scrolls and pinches even on a host that injects touch.
+        let native = wait_for(&mut ctl, |m| match m {
+            ControlMessage::TouchGestures { native } => Some(native),
+            _ => None,
+        })
+        .await;
+        assert!(!native);
         ctl.send(&ControlMessage::Text("paint\n".into()))
             .await
             .unwrap();
@@ -1731,6 +1765,7 @@ mod tests {
             },
             pen_features: PenFeatures::default(),
             keyboard: false,
+            touch: false,
             video: false,
         };
         let (pen, pen_rx) = std::sync::mpsc::channel();

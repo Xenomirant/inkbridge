@@ -139,6 +139,10 @@ impl PenSink for PortalPointerSink {
 }
 
 impl PointerSink for PortalPointerSink {
+    fn native_touch(&mut self) -> bool {
+        self.pointer.has_touch()
+    }
+
     fn move_pointer(&mut self, at: DesktopPoint) -> Result<(), InjectError> {
         let (x, y) = self.logical(at);
         self.pointer.move_to(x, y).then_some(()).ok_or_else(gone)

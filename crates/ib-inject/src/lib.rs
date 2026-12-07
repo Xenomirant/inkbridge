@@ -128,6 +128,14 @@ pub trait PenSink: Send {
 
 /// Finger gestures and the mouse pointer.
 pub trait PointerSink: Send {
+    /// Whether [`PointerSink::touch`] reaches the computer as real touch
+    /// (the OS and its apps see a touchscreen: panning, zooming, rotating).
+    /// Backends that only emulate a pinch (macOS: Ctrl + scroll) say no, and
+    /// the tablet then sends two-finger scrolling as `scroll`.
+    fn native_touch(&mut self) -> bool {
+        false
+    }
+
     /// Injects one multi-finger touch frame (all fingers of the gesture).
     /// The OS turns it into native panning, inertia and pinch-zoom.
     fn touch(&mut self, _frame: &[TouchPoint]) -> Result<(), InjectError> {
@@ -215,6 +223,10 @@ impl PenSink for FakePenSink {
 }
 
 impl PointerSink for FakePenSink {
+    fn native_touch(&mut self) -> bool {
+        true
+    }
+
     fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
         self.touch_frames.push(frame.to_vec());
         Ok(())
