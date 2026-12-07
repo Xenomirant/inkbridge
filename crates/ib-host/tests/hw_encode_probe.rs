@@ -7,7 +7,9 @@
 //!
 //! Captures the primary display on the GPU, encodes frames with the Media
 //! Foundation hardware encoder, decodes every one with an independent decoder
-//! (openh264) to prove the bitstream is valid, and reports encode times.
+//! (openh264) to prove the bitstream is valid, and reports encode times —
+//! once scaled down to 1920 and once at the full capture size (what the host
+//! sends when the tablet's decoder allows it).
 #![cfg(windows)]
 
 use std::time::{Duration, Instant};
@@ -32,7 +34,18 @@ fn gpu_capture_hardware_encode_decodes_cleanly() {
         panic!("expected a GPU frame")
     };
 
-    let (width, height) = fit_within(frame.width, frame.height, 1920, 1920);
+    for max in [1920, 4096] {
+        encode_and_decode(&mut source, &frame, gpu, max);
+    }
+}
+
+fn encode_and_decode(
+    source: &mut WindowsScreenSource,
+    frame: &ib_capture::Frame,
+    gpu: &ib_capture::GpuFrame,
+    max: u32,
+) {
+    let (width, height) = fit_within(frame.width, frame.height, max, max);
     let config = EncoderConfig {
         codec: VideoCodec::H264,
         width,
