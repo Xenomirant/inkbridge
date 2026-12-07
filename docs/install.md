@@ -89,7 +89,7 @@ picture and lower latency, and a running session moves onto the cable when you p
 ## Reporting a problem
 Open an [issue](https://github.com/Xenomirant/inkbridge/issues/new/choose) with the computer and
 its OS version, the tablet and its Android version, and what happened. The computer's log helps a
-lot, `inkbridge.log` in:
+lot, `inkbridge.log` (and `inkbridge.log.1`, the older part) in:
 
 - Windows: `%APPDATA%\Inkbridge\Inkbridge\config`
 - macOS: `~/Library/Application Support/org.Inkbridge.Inkbridge`

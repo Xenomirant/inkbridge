@@ -12,6 +12,7 @@
 
 mod settings;
 
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -459,13 +460,32 @@ fn notify_change(app: &AppHandle, before: &HostStatus, now: &HostStatus) {
         .show();
 }
 
+/// Past this size the log moves to `inkbridge.log.1` when Inkbridge
+/// starts (one old log is kept); below it, each run appends.
+const LOG_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Opens the log in `dir` for appending: starting Inkbridge again (which
+/// then shows the running one and exits) must not wipe the running one's
+/// log.
+fn open_log(dir: &Path, limit: u64) -> std::io::Result<std::fs::File> {
+    let path = dir.join("inkbridge.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > limit) {
+        // Windows refuses while the running app has it open: append then.
+        let _ = std::fs::rename(&path, dir.join("inkbridge.log.1"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 /// Logs go to a file next to the host's identity: the app has no console.
 fn init_logging() {
     let dir = ib_host::storage::config_dir();
     let _ = std::fs::create_dir_all(&dir);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    match std::fs::File::create(dir.join("inkbridge.log")) {
+    match open_log(&dir, LOG_LIMIT) {
         Ok(file) => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
@@ -473,6 +493,12 @@ fn init_logging() {
             .init(),
         Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
     }
+    // A panic's message goes to stderr, which the app doesn't have.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("Inkbridge panicked: {info}");
+        default(info);
+    }));
 }
 
 /// The one-time admin setups relaunch this program with admin rights and
@@ -501,7 +527,8 @@ fn run_admin_flag() -> Option<i32> {
 }
 
 fn main() {
-    // Before logging starts, which would truncate the running app's log.
+    // Before logging starts: these run with admin rights and leave the
+    // app's log alone.
     if let Some(code) = run_admin_flag() {
         std::process::exit(code);
     }
@@ -575,5 +602,33 @@ mod tests {
     fn adb_must_be_found_before_it_is_turned_on() {
         assert_eq!(adb_ready(None), Err(ib_host::adb::NOT_FOUND.to_owned()));
         assert_eq!(adb_ready(Some("/opt/homebrew/bin/adb".into())), Ok(()));
+    }
+
+    /// Starting Inkbridge again appends to the log; a long log moves aside.
+    #[test]
+    fn the_log_is_appended_to_and_moves_aside_when_long() {
+        let dir = std::env::temp_dir().join(format!("inkbridge-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("inkbridge.log");
+        std::fs::write(&log, "first run\n").unwrap();
+        let mut file = open_log(&dir, 100).unwrap();
+        std::io::Write::write_all(&mut file, b"second run\n").unwrap();
+        drop(file);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "first run\nsecond run\n"
+        );
+        assert!(!dir.join("inkbridge.log.1").exists());
+
+        let big = "x".repeat(101);
+        std::fs::write(&log, &big).unwrap();
+        drop(open_log(&dir, 100).unwrap());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inkbridge.log.1")).unwrap(),
+            big
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
