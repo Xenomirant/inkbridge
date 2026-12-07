@@ -1174,14 +1174,16 @@ impl Host {
         let pen_tx = self.pen.clone();
         let datagrams = tokio::spawn(async move {
             while let Ok(batch) = pen_rx.recv().await {
-                if batch.samples.iter().any(|s| s.state == PenState::Contact) {
-                    last_pen.touched();
-                }
+                let touches = batch.samples.iter().any(|s| s.state == PenState::Contact);
+                // The batch goes first: noting the touch can wait.
                 if pen_tx
                     .send(PenInput::Session(pen, Input::Batch(batch)))
                     .is_err()
                 {
                     break;
+                }
+                if touches {
+                    last_pen.touched();
                 }
             }
         });
