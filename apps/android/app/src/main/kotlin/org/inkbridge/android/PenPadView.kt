@@ -55,6 +55,16 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     /** Pen and fingers, handled by the core like on every client. */
     private val input = PenInput(session)
 
+    /**
+     * One-finger touch (the "Touch" chip): where the computer takes real
+     * touch, a finger touches it as its own screen while no pen is near.
+     */
+    var fingerTouch = true
+        set(v) {
+            field = v
+            input.setFingerTouch(v)
+        }
+
     /** Called whenever the active (letterboxed) area moves or resizes. */
     var onAreaChanged: ((RectF) -> Unit)? = null
 
@@ -250,9 +260,11 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     }
 
     /**
-     * Fingers, handed to the core: two fingers reach the computer as real
-     * touch where it has it (it pans, zooms and rotates), otherwise as a
-     * scroll or a pinch. A single finger or a resting palm does nothing.
+     * Fingers, handed to the core: where the computer has real touch and no
+     * pen was near for a second, every finger touches it as its own screen;
+     * otherwise two fingers reach it as real touch where it has it (it pans,
+     * zooms and rotates), or as a scroll or a pinch. Then a single finger or
+     * a resting palm does nothing.
      */
     private fun onFingers(ev: MotionEvent): Boolean {
         if (viewMode) return onViewFingers(ev)
