@@ -122,7 +122,7 @@ impl Service {
             Box::new(move || platform::pen_sink(region))
         };
         let (pen_features, keyboard, touch) = probe_pen(fake, region, &problems);
-        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region, problems.clone())?;
+        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region, None, problems.clone())?;
 
         let name = platform::host_name();
         let config = HostConfig {

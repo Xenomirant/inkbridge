@@ -91,11 +91,13 @@ pub enum Input {
 pub type SinkFactory = Box<dyn FnOnce() -> Result<Box<dyn PenSink>, InjectError> + Send>;
 
 /// Starts the pen thread. The sink is created **on** the thread, so
-/// backends with thread affinity are safe. A backend that can't be used
-/// (or isn't allowed to post input) is raised in `problems`.
+/// backends with thread affinity are safe; `display` is the display (id
+/// and bounds, as listed) it is made on, if known. A backend that can't be
+/// used (or isn't allowed to post input) is raised in `problems`.
 pub fn spawn(
     make_sink: SinkFactory,
     region: Region,
+    display: Option<(u64, Region)>,
     problems: Problems,
 ) -> std::io::Result<(Sender<PenInput>, JoinHandle<()>)> {
     let (tx, rx) = channel();
@@ -104,7 +106,7 @@ pub fn spawn(
         .spawn(move || {
             crate::platform::raise_thread_priority();
             match make_sink() {
-                Ok(sink) => run(sink, region, &rx, problems),
+                Ok(sink) => run(sink, region, display, &rx, problems),
                 Err(e) => {
                     tracing::error!("pen injection unavailable: {e}");
                     problems.pen_failed(&e);
@@ -114,9 +116,16 @@ pub fn spawn(
     Ok((tx, handle))
 }
 
-fn run(sink: Box<dyn PenSink>, region: Region, rx: &Receiver<PenInput>, problems: Problems) {
+fn run(
+    sink: Box<dyn PenSink>,
+    region: Region,
+    display: Option<(u64, Region)>,
+    rx: &Receiver<PenInput>,
+    problems: Problems,
+) {
     tracing::info!(backend = sink.name(), ?region, "pen thread ready");
     let mut t = PenThread::new(sink, region, problems);
+    t.sink_display = display;
     event_loop(&mut t, ib_clock::now_us, |deadline_us| match deadline_us {
         Some(due) => rx.recv_timeout(Duration::from_micros(
             due.saturating_sub(ib_clock::now_us()),
@@ -470,10 +479,19 @@ impl PenThread {
 
     /// Session `id` now shows `display`: the sink follows at once if the
     /// session holds the pen or nobody does, and at hand-over otherwise.
+    /// A session's first display, the one it starts on, leaves a sink that
+    /// is there already alone: moving it there again can be slow (GNOME's
+    /// tablet mapping on Linux). Later ones always put the sink there, as
+    /// the display may have been made again under the same id.
     fn set_display(&mut self, id: SessionId, display: u64, bounds: Region) {
         let free = self.holder.is_none();
         let holds = self.holds(id);
-        self.source(id).display = Some((display, bounds));
+        let source = self.source(id);
+        let first = source.display.is_none();
+        source.display = Some((display, bounds));
+        if first && self.sink_display == Some((display, bounds)) {
+            return;
+        }
         if holds || free {
             // Nothing may stay pressed on the display we leave.
             if let Some((_, src)) = &mut self.holder {
@@ -938,6 +956,7 @@ mod tests {
         let (tx, h) = spawn(
             Box::new(move || Ok(Box::new(Shared(f2)) as Box<dyn PenSink>)),
             region,
+            None,
             Problems::default(),
         )
         .unwrap();
@@ -1013,6 +1032,7 @@ mod tests {
         let (_tx, h) = spawn(
             Box::new(|| Err(InjectError::Unavailable("no /dev/uinput".into()))),
             region,
+            None,
             problems.clone(),
         )
         .unwrap();
@@ -1185,6 +1205,7 @@ mod tests {
         let (tx, h) = spawn(
             Box::new(move || Ok(Box::new(Shared(f2)) as Box<dyn PenSink>)),
             region,
+            None,
             Problems::default(),
         )
         .unwrap();
@@ -1457,5 +1478,31 @@ mod tests {
             ["OutOfRange", "Contact"],
             "the same display: the pen stays"
         );
+    }
+
+    /// Each session says which display it starts on. The sink already
+    /// there is left alone; a session starting elsewhere moves a free pen,
+    /// and a display a session sets again (made again under the same id)
+    /// moves it too.
+    #[test]
+    fn a_session_starting_where_the_pen_is_leaves_the_sink_alone() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut t = PenThread::new(Box::new(Logging(log.clone())), region, Problems::default());
+        t.sink_display = Some((1, region));
+        let take = || std::mem::take(&mut *log.lock().unwrap());
+
+        t.handle(A, Input::SetDisplay(1, region), 0);
+        assert!(take().is_empty(), "the sink is on A's display already");
+        t.handle(A, Input::SetDisplay(1, region), 0);
+        assert_eq!(take(), ["release", "display 1"], "set again: made again");
+        t.handle(A, Input::Disconnected, 0);
+        t.handle(B, Input::SetDisplay(2, region), 0);
+        assert_eq!(take(), ["release", "display 2"], "B starts elsewhere");
     }
 }
