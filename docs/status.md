@@ -319,17 +319,22 @@ model keeps, per tablet fingerprint, the display it shows, its extra-screen kind
 its own 15 s extra-screen grace (only the same tablet coming back keeps the extra screen). A tablet
 starts on the display it showed last, also after a restart: the host writes it to `displays.txt` in
 the config folder, next to `paired-devices.txt`. If that display is gone, or another tablet in
-session shows it, the tablet shows the main display. `--display`, `--extend` and `--sharp` on the
-command line win over what tablets showed last. There is one extra screen: a tablet that asks for it
-takes it, and the tablet that had it shows the main display (it is not closed). Another tablet's
-extra screen is not in a tablet's display menu. Capture (`platform::mac_source`, `windows_source`,
+session shows it, the tablet shows the main display. `--display` and `--extend` on the command line
+win over what tablets showed last, `--sharp` only over the kind of extra screen. There is one extra
+screen: a tablet that asks for it takes it, and the display model moves the tablet that had it to
+the main display (it is not closed). Its running session follows only in step 4, which can't happen
+yet with one session at a time. Another tablet's extra screen is not in a tablet's display menu. A
+session ends in the display model also when the host stops and aborts it, so a host restarted in
+the same process (the desktop app) counts no tablet as still in session. Capture (`platform::mac_source`, `windows_source`,
 `capture_source`) and `VideoPipeline::start` take the session's display instead of a global choice,
 and each session tells the pen thread its display at its start (a sink already there is left alone,
 so nothing slow such as GNOME's tablet mapping runs again). With one session nothing changes except
 that each tablet starts where it was last. Tested on the fake display backend with two tablets
 (their own displays, a taken display, the extra screen moving to the newer request, the grace per
-tablet, the file in a temporary folder across a restart). Not checked on real displays yet. To do
-with several sessions (step 4): tell the tablet whose extra screen was taken (`DisplaysChanged`).
+tablet, the file in a temporary folder across a restart, a session cut off by a host stop). Not
+checked on real displays yet. To do with several sessions (step 4): the session of the tablet whose
+extra screen was taken restarts its capture on the main display, sends it `SetDisplay` and tells it
+the new list (`DisplaysChanged`).
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with

@@ -164,8 +164,9 @@ Steps, each one approvable on its own:
 4. **Several sessions, behind the setting.** A session map keyed by fingerprint, `max_sessions = 2`,
    a command channel per session (`DisplaysChanged`, `Stop`), `cable_want` asking for paired tablets
    not in session, `HostStatus.tablets` as a list, and the tray listing both. At most one extra
-   screen: a newer request takes it, and the older tablet moves to the main display. On Linux keep
-   one session on the main portal stream until step 6.
+   screen: a newer request takes it, and the older tablet's session restarts its capture on the
+   main display and tells the tablet. On Linux keep one session on the main portal stream until
+   step 6.
 5. **Measure.** p50/p95 per tablet, alone and together, on macOS, Windows (NVENC) and Linux (VA-API),
    over Wi-Fi and USB. Decide the setting's default from the numbers.
 6. **Linux main-display fan-out.** One portal stream, the latest frame shared by `Arc`, a crop per
