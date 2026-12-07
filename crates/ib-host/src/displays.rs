@@ -164,9 +164,12 @@ struct State {
     /// What a tablet starts with when the command line said (`--display`,
     /// `--extend`, `--sharp`).
     default: Choice,
-    /// The command line set `default`: it wins over what tablets showed
-    /// last.
+    /// The command line chose the display (`--display`, `--extend`): it
+    /// wins over what tablets showed last.
     default_set: bool,
+    /// The command line chose the kind of extra screen (`--sharp`): it
+    /// wins over the kind tablets had last, not over what they showed.
+    sharp_set: bool,
     /// Counts the host's stops, so a session of an earlier run that ends
     /// late changes nothing.
     run: u64,
@@ -181,13 +184,17 @@ impl State {
         let Self {
             default,
             default_set,
+            sharp_set,
             tablets,
             memory,
             ..
         } = self;
         tablets.entry(owner).or_insert_with(|| Tablet {
             choice: match memory.get(owner) {
-                Some(r) if !*default_set => Choice::recalled(r),
+                Some(r) if !*default_set => Choice {
+                    sharp: if *sharp_set { default.sharp } else { r.sharp },
+                    ..Choice::recalled(r)
+                },
                 _ => *default,
             },
             ..Tablet::default()
@@ -254,6 +261,7 @@ impl Displays {
             state: Mutex::new(State {
                 default: Choice::default(),
                 default_set: false,
+                sharp_set: false,
                 run: 0,
                 tablets: HashMap::new(),
                 extra: None,
@@ -437,11 +445,12 @@ impl Displays {
         state.default_set = true;
     }
 
-    /// `--sharp`: the extra screen is the pixel-for-pixel kind.
+    /// `--sharp`: the extra screen is the pixel-for-pixel kind. Tablets
+    /// still start on the display they showed last.
     pub fn set_default_sharp(&self, wanted: bool) {
         let mut state = self.state();
         state.default.sharp = wanted;
-        state.default_set = true;
+        state.sharp_set = true;
     }
 
     /// Whether the command line asked for an extra screen.
@@ -1327,6 +1336,29 @@ mod tests {
         assert!(a.unwrap().primary);
         assert!(again.extend_wanted(A));
         assert!(again.set_default_display(9).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--sharp` alone sets the kind of extra screen: tablets still start
+    /// on the display they showed last.
+    #[test]
+    fn sharp_alone_keeps_the_remembered_display() {
+        let dir = temp_dir("sharp");
+        let file = dir.join("displays.txt");
+        let (d, _) = displays(Duration::from_secs(60));
+        d.remember_in(&file).unwrap();
+        let (_, a) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        d.set_step_wanted(A, Some(4));
+        drop(a);
+
+        let (again, _) = displays(Duration::from_secs(60));
+        again.remember_in(&file).unwrap();
+        again.set_default_sharp(true);
+        let (a, _a) = again.session_started(A);
+        assert_eq!(a.map(|s| s.id), Some(SECOND));
+        assert!(again.sharp_wanted(A));
+        assert_eq!(again.step_wanted(A, true), 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
