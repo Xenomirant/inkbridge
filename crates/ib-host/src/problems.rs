@@ -5,7 +5,9 @@
 //! A problem is raised where the host finds it (capture, the encoder, the
 //! pen backend, the desktop's portal) and cleared when it is solved: the
 //! ones of a session ([`ProblemKind::per_session`]) when it ends, a missing
-//! permission once the OS grants it ([`Problems::recheck`]).
+//! permission that applies at once when the OS grants it
+//! ([`Problems::recheck`]), one that needs a restart once the work it
+//! blocked succeeds.
 
 use crate::HostStatus;
 
@@ -142,9 +144,11 @@ impl HostProblem {
     pub fn accessibility(runner: Runner) -> Self {
         Self {
             kind: ProblemKind::Accessibility,
-            summary: "The pen can't move the pointer: macOS hasn't allowed Inkbridge to control \
-                      the computer."
-                .into(),
+            summary: format!(
+                "The pen can't move the pointer: macOS hasn't allowed {} to control the \
+                 computer.",
+                runner.allowed_app()
+            ),
             fix: format!(
                 "Allow {} in System Settings > Privacy & Security > Accessibility. If the pen \
                  still does nothing afterwards, {}.",
@@ -275,7 +279,8 @@ impl Problems {
 
     /// Clears the problems `granted` says are solved now (`Some(true)`;
     /// `None`: it can't tell). For missing permissions, which the user
-    /// grants outside Inkbridge.
+    /// grants outside Inkbridge. One whose fix needs a restart
+    /// ([`ProblemKind::needs_restart`]) stays: granted isn't solved yet.
     pub fn recheck(&self, granted: impl Fn(ProblemKind) -> Option<bool>) {
         let raised: Vec<ProblemKind> = self
             .status
@@ -283,6 +288,7 @@ impl Problems {
             .problems
             .iter()
             .map(|p| p.kind)
+            .filter(|k| !k.needs_restart())
             .collect();
         for kind in raised {
             if granted(kind) == Some(true) {
@@ -327,13 +333,16 @@ impl Problems {
 }
 
 /// Whether the OS grants what a problem of `kind` lacks, where it can tell
-/// without asking the user (macOS permissions).
+/// without asking the user and the grant applies at once (macOS
+/// Accessibility).
 pub fn granted(kind: ProblemKind) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
         match kind {
-            ProblemKind::ScreenRecording => Some(ib_capture::screen_access_granted()),
             ProblemKind::Accessibility => Some(ib_inject::pen_access_granted()),
+            // A Screen Recording grant applies only to a new process, so it
+            // isn't solved before a restart even when macOS already reports
+            // it: the problem stays (with its restart) until capture works.
             _ => None,
         }
     }
@@ -403,17 +412,24 @@ mod tests {
     fn a_permission_granted_meanwhile_clears_its_problem() {
         let problems = Problems::default();
         problems.raise(HostProblem::accessibility(Runner::Cli));
-        problems.raise(HostProblem::screen_recording(Runner::Cli));
         problems.raise(HostProblem::pen_injection(Runner::Cli, "no uinput"));
         problems.recheck(|kind| match kind {
             ProblemKind::Accessibility => Some(true),
-            ProblemKind::ScreenRecording => Some(false),
             _ => None,
         });
-        assert_eq!(
-            kinds(&problems),
-            [ProblemKind::ScreenRecording, ProblemKind::PenInjection]
-        );
+        assert_eq!(kinds(&problems), [ProblemKind::PenInjection]);
+    }
+
+    /// A Screen Recording grant applies to a new process: until then the
+    /// problem, with its "Restart Inkbridge", stays even when macOS
+    /// already reports the grant. Capture that works clears it.
+    #[test]
+    fn a_grant_that_needs_a_restart_keeps_its_problem() {
+        let problems = Problems::default();
+        problems.raise(HostProblem::screen_recording(Runner::App));
+        problems.recheck(|_| Some(true));
+        assert_eq!(kinds(&problems), [ProblemKind::ScreenRecording]);
+        assert_eq!(granted(ProblemKind::ScreenRecording), None);
     }
 
     /// The app asks to allow Inkbridge; only the command line mentions the
@@ -436,6 +452,14 @@ mod tests {
                 .fix
                 .contains("quit Inkbridge and open it again")
         );
+        assert!(
+            HostProblem::accessibility(Runner::App)
+                .summary
+                .contains("allowed Inkbridge")
+        );
+        let cli = HostProblem::accessibility(Runner::Cli);
+        assert!(!cli.summary.contains("Inkbridge"), "{}", cli.summary);
+        assert!(cli.summary.contains("your terminal app"), "{}", cli.summary);
         let cli = HostProblem::screen_recording(Runner::Cli);
         assert!(cli.fix.contains("your terminal app"), "{}", cli.fix);
         assert!(

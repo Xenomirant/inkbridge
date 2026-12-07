@@ -289,8 +289,9 @@ step (see ADR-0013, Consequences).
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
   picture, the hardware encoder falling back to the CPU, a pen backend that can't be used, the
   Wayland portal, and the macOS Screen Recording and Accessibility permissions. A session's problems
-  clear when it ends, a permission's once macOS grants it (checked every 2 s), a pen backend's once
-  a sample gets through. The desktop window's status card and the tray tooltip show them; on macOS
+  clear when it ends, Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
+  once capture works (its grant applies only to a new process), a pen backend's once a sample gets
+  through. The desktop window's status card and the tray tooltip show them; on macOS
   with "Open System Settings" (the pane of the permission) and, for Screen Recording, which needs a
   new process, "Restart Inkbridge". `inkbridge-host` prints each new one; its fixes name the
   terminal app, the app's name Inkbridge.
