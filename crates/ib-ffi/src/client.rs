@@ -75,6 +75,14 @@ impl UsbLink {
     }
 }
 
+/// A USB link that can carry a session now.
+#[derive(Debug, Clone, Copy)]
+enum Cable {
+    /// Listen on the tablet's address on the tethering interface.
+    Tether(std::net::IpAddr),
+    Usbmux,
+}
+
 /// The tablet's IPv4 address on a USB tethering interface, if one is up.
 fn tether_address() -> Option<std::net::IpAddr> {
     const PREFIXES: [&str; 3] = ["rndis", "usb", "ncm"];
@@ -110,6 +118,8 @@ pub struct Client {
     hosts: Mutex<Vec<PairedHost>>,
     settings: Mutex<Settings>,
     link: UsbLink,
+    /// Finds the tethering interface ([`tether_address`]; tests replace it).
+    tether: fn() -> Option<std::net::IpAddr>,
     /// Which paired computer waiting for USB listens for next.
     turn: AtomicUsize,
 }
@@ -229,18 +239,23 @@ impl Client {
 
     /// Waits up to `timeout_ms` for a paired computer to connect over the
     /// USB cable (it dials the tablet), taking turns between them. `None`
-    /// if none did, or this platform has no USB link. Blocks.
+    /// after about `timeout_ms` if none did, there is no cable link (say,
+    /// on Wi-Fi), or this platform has no USB link. Blocks.
     pub fn wait_usb(&self, screen: ClientScreen, timeout_ms: u32) -> Option<Arc<Session>> {
         let wait = Duration::from_millis(u64::from(timeout_ms));
+        let started = std::time::Instant::now();
         let hosts = self.paired_hosts();
-        if hosts.is_empty() || self.link == UsbLink::None {
-            std::thread::sleep(wait);
-            return None;
+        if !hosts.is_empty() {
+            let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
+            if let Ok(session) = self.cable(&host.code, false, screen, wait) {
+                self.connected(&host.code, &session);
+                return Some(session);
+            }
         }
-        let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
-        let session = self.cable(&host.code, false, screen, wait).ok()?;
-        self.connected(&host.code, &session);
-        Some(session)
+        // Don't let a caller's loop spin when there is no cable link or
+        // listening fails at once.
+        std::thread::sleep(wait.saturating_sub(started.elapsed()));
+        None
     }
 
     /// Keeps a session going, called in a loop while the pad shows: if
@@ -312,6 +327,7 @@ impl Client {
             hosts: Mutex::new(hosts),
             settings: Mutex::new(settings),
             link,
+            tether: tether_address,
             turn: AtomicUsize::new(0),
         }))
     }
@@ -344,6 +360,16 @@ impl Client {
         }
     }
 
+    /// This platform's USB link, if it can carry a session now: there is
+    /// one, and on Android a tethering interface is up.
+    fn cable_link(&self) -> Option<Cable> {
+        match self.link {
+            UsbLink::None => None,
+            UsbLink::Tethering => (self.tether)().map(Cable::Tether),
+            UsbLink::Usbmux => Some(Cable::Usbmux),
+        }
+    }
+
     fn identity_for_transport(&self) -> Identity {
         let id = self.identity();
         Identity::from_der(id.cert_der, id.key_der)
@@ -360,12 +386,12 @@ impl Client {
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer =
             PairingOffer::parse(code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
+        let cable = self.cable_link();
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
-        let link = self.link;
         let (keep, connection) = runtime.block_on(async {
             let network = crate::dial_network(&offer, identity.clone());
-            let cable = listen_cable(link, &identity, offer.fingerprint, wait);
+            let cable = listen_cable(cable, &identity, offer.fingerprint, wait);
             Box::pin(first_ok(network, cable)).await
         })?;
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
@@ -379,7 +405,8 @@ impl Client {
         )
     }
 
-    /// The USB cable only.
+    /// The USB cable only. Fails at once, without starting a runtime, when
+    /// there is no cable link.
     fn cable(
         &self,
         code: &str,
@@ -389,10 +416,17 @@ impl Client {
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer =
             PairingOffer::parse(code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
+        let cable = self
+            .cable_link()
+            .ok_or_else(|| InkbridgeError::Unreachable("no USB link up".into()))?;
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
-        let (keep, connection) =
-            runtime.block_on(listen_cable(self.link, &identity, offer.fingerprint, wait))?;
+        let (keep, connection) = runtime.block_on(listen_cable(
+            Some(cable),
+            &identity,
+            offer.fingerprint,
+            wait,
+        ))?;
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
         Session::establish(
             runtime,
@@ -405,22 +439,17 @@ impl Client {
     }
 }
 
-/// Waits for the computer on this platform's USB link.
+/// Waits for the computer on the USB link ([`Client::cable_link`]).
 async fn listen_cable(
-    link: UsbLink,
+    cable: Option<Cable>,
     identity: &Identity,
     host: Fingerprint,
     wait: Duration,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
-    match link {
-        UsbLink::Usbmux => crate::listen_usbmux(identity, host, wait).await,
-        UsbLink::Tethering => match tether_address() {
-            Some(ip) => crate::listen_tether(identity, ip, host, wait).await,
-            None => Err(InkbridgeError::Unreachable("no USB tethering link".into())),
-        },
-        UsbLink::None => Err(InkbridgeError::Unreachable(
-            "no USB link on this device".into(),
-        )),
+    match cable {
+        Some(Cable::Usbmux) => crate::listen_usbmux(identity, host, wait).await,
+        Some(Cable::Tether(ip)) => crate::listen_tether(identity, ip, host, wait).await,
+        None => Err(InkbridgeError::Unreachable("no USB link up".into())),
     }
 }
 
@@ -620,6 +649,36 @@ mod tests {
             decode_long: 0,
             decode_short: 0,
         }
+    }
+
+    /// A paired computer that is never reached: a valid code only.
+    fn unreachable_code() -> String {
+        PairingOffer {
+            addrs: vec!["127.0.0.1:9".parse().unwrap()],
+            fingerprint: Identity::generate().unwrap().fingerprint(),
+            secret: PairingSecret::random(),
+        }
+        .to_uri()
+    }
+
+    #[test]
+    fn waiting_for_usb_without_a_tethering_interface_takes_the_whole_wait() {
+        let dir = temp_dir("no-tether");
+        let mut client = Client::open(dir, "Tablet".into(), UsbLink::Tethering).unwrap();
+        Arc::get_mut(&mut client).unwrap().tether = || None;
+        client
+            .import_host(unreachable_code(), "PC".into(), now_ms())
+            .unwrap();
+        assert!(client.cable_link().is_none());
+        // On Wi-Fi the app calls this in a loop: it must not return at once.
+        let started = std::time::Instant::now();
+        assert!(client.wait_usb(screen(), 200).is_none());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(180),
+            "returned after {took:?}"
+        );
+        assert!(took < Duration::from_secs(2), "took {took:?}");
     }
 
     #[test]
