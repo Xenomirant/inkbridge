@@ -189,6 +189,8 @@ pub struct FakePenSink {
     pub typed: Vec<String>,
     pub keys: Vec<(Key, Modifiers)>,
     pub releases: usize,
+    /// The displays [`PenSink::set_display`] put the pen on, in order.
+    pub displays: Vec<u64>,
 }
 
 impl PenSink for FakePenSink {
@@ -210,6 +212,10 @@ impl PenSink for FakePenSink {
     fn emit(&mut self, sample: &PenSample, at: DesktopPoint) -> Result<(), InjectError> {
         self.events.push((*sample, at));
         Ok(())
+    }
+
+    fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
+        self.displays.push(id);
     }
 
     fn release(&mut self) -> Result<(), InjectError> {
