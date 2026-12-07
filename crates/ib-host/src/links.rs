@@ -176,6 +176,23 @@ impl<K: std::hash::Hash + Eq + Copy> CableNotes<K> {
         }
     }
 
+    /// Whether dialling `device` again is news for the info log: not
+    /// while a session runs (tablets decline as busy) nor while the device
+    /// keeps failing (its failure is said instead, rate-limited).
+    pub fn dial_is_news(&self, device: K, busy: bool) -> bool {
+        !busy && !self.failing(device, Instant::now())
+    }
+
+    fn failing(&self, device: K, now: Instant) -> bool {
+        let recent =
+            |t: Option<Instant>, apart| t.is_some_and(|t| now.saturating_duration_since(t) < apart);
+        self.notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&device)
+            .is_some_and(|n| recent(n.refused, REFUSALS_APART) || recent(n.failed, FAILURES_APART))
+    }
+
     /// Whether `device` is in an episode of refusing this host.
     #[cfg(test)]
     pub(crate) fn waiting(&self, device: K) -> bool {
@@ -428,11 +445,13 @@ impl CableLink for UsbmuxLink {
                 match crate::usbmux::dial(&self.address, &device, self.port, local).await {
                     Ok(relays) => {
                         // While a session runs, an idle iPad is reached
-                        // every few seconds and declines: not news.
-                        if want.busy() {
-                            tracing::debug!(serial = %device.serial, "iPad on USB: connecting over the cable");
-                        } else {
+                        // every few seconds and declines, and one that
+                        // refuses this host is dialled at every look: not
+                        // news.
+                        if self.notes.dial_is_news(device.id, want.busy()) {
                             tracing::info!(serial = %device.serial, "iPad on USB: connecting over the cable");
+                        } else {
+                            tracing::debug!(serial = %device.serial, "iPad on USB: connecting over the cable");
                         }
                         self.live
                             .lock()
@@ -553,6 +572,35 @@ mod tests {
         );
         assert_eq!(said(3, &failed, at(30)), None);
         assert!(said(3, &failed, at(0) + FAILURES_APART).is_some());
+    }
+
+    /// An iPad that waits for another computer is dialled at every look:
+    /// "connecting over the cable" is news for the first dial only, until
+    /// a session goes through or the failures stop.
+    #[test]
+    fn dialling_a_failing_tablet_again_is_not_news() {
+        let notes = CableNotes::<u64>::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!notes.failing(1, t0), "a new device");
+        assert!(notes.dial_is_news(1, false));
+        assert!(!notes.dial_is_news(1, true), "busy");
+        notes.line(1, "X", &Outcome::Refused, at(0));
+        for s in 1..=40 {
+            notes.line(1, "X", &Outcome::Refused, at(s));
+            assert!(notes.failing(1, at(s)), "second {s}");
+        }
+        assert!(!notes.failing(2, at(40)), "another device");
+        assert!(
+            !notes.failing(1, at(40) + REFUSALS_APART),
+            "refusals stopped"
+        );
+        notes.line(1, "X", &Outcome::Through, at(41));
+        assert!(notes.dial_is_news(1, false), "a session went through");
+
+        notes.line(3, "X", &Outcome::Failed("eof".into()), at(0));
+        assert!(notes.failing(3, at(30)));
+        assert!(!notes.failing(3, at(0) + FAILURES_APART));
     }
 
     #[test]

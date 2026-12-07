@@ -300,7 +300,8 @@ step (see ADR-0013, Consequences).
   this host's certificate (`access_denied`): the log says "The iPad <serial> on USB is waiting for
   another computer" once per episode (until the refusals stop for 30 s or a session runs). Other
   handshake failures on cable links (iPad relays, Android tethering) are logged at info with the
-  reason, at most once a minute per device.
+  reason, at most once a minute per device. Meanwhile the iPad is dialled at every look, and
+  "connecting over the cable" goes to the debug log.
 - **Cancel while connecting:** both apps name the computer they connect or reconnect to and have a
   Cancel button. The core's `Attempt` stops `Client::connect` (`Cancelled`) and
   `Client::better_session` at once, the handshake included; a session that started as the cancel
