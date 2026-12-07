@@ -239,7 +239,7 @@ class PadActivity : ComponentActivity() {
         // Left on purpose: don't reconnect at the next start.
         Storage(this).openPad = null
         SessionHolder.session = null
-        reconnecting?.cancel()
+        keeper.stop()
         finish()
     }
 
@@ -380,10 +380,8 @@ class PadActivity : ComponentActivity() {
             .show()
     }
 
-    @Volatile private var keeping = false
-
-    /** The keeper's attempt: [leave] cancels it. */
-    @Volatile private var reconnecting: Attempt? = null
+    /** The keeper's attempt: [leave] and [onStop] cancel it. */
+    private val keeper = KeeperSlot<Attempt>(cancel = { it.cancel() }, isCancelled = { it.isCancelled() })
 
     /**
      * While the pad is on screen, the core keeps the session going: it
@@ -392,36 +390,33 @@ class PadActivity : ComponentActivity() {
      * computer answers there. A new session rebuilds the pad.
      */
     private fun keepSession() {
-        if (keeping) return
         val current = SessionHolder.session ?: return
+        val attempt = keeper.start(::Attempt) ?: return
         val metrics = resources.displayMetrics
         val client = Core.client(this)
-        keeping = true
-        val attempt = Attempt()
-        reconnecting = attempt
         thread(name = "inkbridge-keeper") {
             val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
             var better: org.inkbridge.core.Session? = null
             while (better == null && stillWanted(attempt, current)) {
                 better = client.betterSession(current, screen, KEEPER_WAIT_MS, attempt)
             }
-            better?.let { found ->
-                runOnUiThread {
-                    if (keeping && SessionHolder.session === current) {
-                        SessionHolder.session = found
-                        recreate()
-                    } else {
-                        SessionHolder.release(found)
-                    }
+            val found = better
+            runOnUiThread {
+                if (found != null && stillWanted(attempt, current)) {
+                    SessionHolder.session = found
+                    recreate()
+                } else {
+                    found?.let(SessionHolder::release)
                 }
+                // This keeper is done: the next start makes a new one.
+                attempt.cancel()
             }
-            keeping = false
         }
     }
 
-    /** Whether the keeper goes on looking for a better session than [current]. */
+    /** Whether the keeper of [attempt] goes on looking for a better session than [current]. */
     private fun stillWanted(attempt: Attempt, current: org.inkbridge.core.Session) =
-        keeping && !attempt.isCancelled() && SessionHolder.session === current
+        keeper.wanted(attempt) && SessionHolder.session === current
 
     override fun onDestroy() {
         super.onDestroy()
@@ -448,7 +443,9 @@ class PadActivity : ComponentActivity() {
         super.onStop()
         runCatching { wifiLock.release() }
         info.removeCallbacks(ticker)
-        keeping = false
+        // At once, so a reconnect under way doesn't go on in the background, nor beside the
+        // next keeper when the pad shows again.
+        keeper.stop()
     }
 
     private companion object {
