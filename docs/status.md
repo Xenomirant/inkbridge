@@ -1,4 +1,4 @@
-# Status (updated 2026-11-17)
+# Status (updated 2026-12-07)
 
 Where the project stands against the milestones in `docs/plan.md`. Update this file when a milestone
 moves or an open issue is found or fixed.
@@ -243,6 +243,23 @@ display choice and the extra screen are one model (`crate::displays`) over per-O
 with a fake (`platform.rs` 841 → 469 lines); tethering, `usbmuxd` and adb are cable links driven by
 one loop that decides whom to reach. Checked on the Mac: the real extra-screen test and the iPad over
 USB; Linux and Windows through CI.
+
+## Touch gestures and the ink trail (2026-12-07, Windows PC, iPad)
+First session iPad → Windows host (Wi-Fi, NVENC, reconnects by itself after a host restart). Two
+findings, fixed in the shared layers (protocol 0.5, the core, the backends), not per app:
+- **Two-finger moves zoomed maps and didn't move Krita's canvas:** they reached Windows as mouse-wheel
+  events, which web maps take as zoom and Krita doesn't pan with. Backends now say whether they inject
+  real touch (`PointerSink::native_touch`: Windows, Linux uinput, a portal that granted touch; not
+  macOS), the host tells the tablet (`TouchGestures`), and the core then sends every two-finger
+  gesture as touch: the computer pans, zooms and rotates as on a touchscreen, all at once, with no
+  scroll-or-zoom lock after the first 4 mm. macOS and pen-only sessions keep scroll and pinch.
+  One finger still does nothing (palm rejection), as in Sidecar and Astropad.
+- **The grey local ink stayed 700 ms after a stroke:** it is now a trail in the core (`InkTrail`):
+  each piece stays for the measured latency (screen + network, 30-200 ms) and fades in 40 ms, also
+  while the pen is still down. Both apps only draw what the core returns. An "Ink" switch on the pad
+  turns it off (kept by the core's `Client` in `settings.json`, the same on both apps).
+To check on devices: the Android app (builds, linters clean) and the iPad app (needs a build on the
+Mac) with the Windows host: map panning in Firefox, Krita canvas, pinch, the trail.
 
 ## Open issues
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
