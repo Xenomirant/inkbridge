@@ -1,4 +1,4 @@
-# Status (updated 2026-12-07)
+# Status (updated 2026-12-08)
 
 Where the project stands against the milestones in `docs/plan.md`. Update this file when a milestone
 moves or an open issue is found or fixed.
@@ -261,7 +261,20 @@ findings, fixed in the shared layers (protocol 0.5, the core, the backends), not
 To check on devices: the Android app (builds, linters clean) and the iPad app (needs a build on the
 Mac) with the Windows host: map panning in Firefox, Krita canvas, pinch, the trail.
 
+## Two tablets on one computer (ADR-0013, 2026-12-08)
+Protocol 0.6: the tablet whose user taps the computer (or scans its code) takes it over from the
+tablet in session, which is told by whom ("Taken over by iPad."). Connections an app makes on its
+own (home-screen USB watch, reconnects, moving onto the cable) hear "In use by Pad." at once instead
+of waiting, so the tablet that lost the computer doesn't take it back. Apps before 0.6 get Busy
+unless they pair. While a session runs the cable links dial the other tablets every 3 s, so an iPad
+on `usbmuxd` can take over too. The core's errors are now plain sentences (unreachable names every
+address tried), and VPN and tunnel addresses go last in the pairing code. Tested on loopback with
+fake tablets only. To do: the apps' side (show `Session.endReason()`, keep the pad open with it,
+the iPad's error text, see below), then two real tablets. Both tablets at once is left open.
+
 ## Open issues
+- iPad app: `AppModel.describe` prints `"\(known)"`, which for UniFFI's flat error reads
+  `Busy(message: "In use by Pad.")`. It should show the message alone.
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
 - Possible brief flicker on the tablet after switching the View (zoom) mode.
 - Wi-Fi stalls: on the campus network the link pauses for 100-230 ms every 5-10 s and loses 14-40
