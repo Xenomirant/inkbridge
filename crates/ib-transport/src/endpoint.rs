@@ -552,6 +552,21 @@ mod tests {
     use super::*;
     use ib_protocol::{ControlMessage, PenSample, PenState};
 
+    /// Generous bound on each network wait in these tests: they fail
+    /// instead of hanging, and a slow CI runner doesn't make them flaky.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// `fut`, or a panic that names the caller's line after [`TEST_TIMEOUT`].
+    #[track_caller]
+    fn within<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+        let at = std::panic::Location::caller();
+        async move {
+            tokio::time::timeout(TEST_TIMEOUT, fut)
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} at {at}"))
+        }
+    }
+
     fn pair() -> (HostEndpoint, Identity, ClientEndpoint, Identity) {
         let host_id = Identity::generate().unwrap();
         let host = HostEndpoint::bind(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -581,11 +596,13 @@ mod tests {
             (msg, batch)
         });
 
-        let conn = client.connect(addr, host_id.fingerprint()).await.unwrap();
+        let conn = within(client.connect(addr, host_id.fingerprint()))
+            .await
+            .unwrap();
         let mut ctl = conn.open_control().await.unwrap();
         ctl.send(&ControlMessage::Ping { t0_us: 1 }).await.unwrap();
         assert_eq!(
-            ctl.recv().await.unwrap(),
+            within(ctl.recv()).await.unwrap(),
             ControlMessage::Pong {
                 t0_us: 1,
                 t1_us: 2,
@@ -604,7 +621,7 @@ mod tests {
         };
         conn.pen().send(&batch).unwrap();
 
-        let (msg, got) = server.await.unwrap();
+        let (msg, got) = within(server).await.unwrap();
         assert_eq!(msg, ControlMessage::Ping { t0_us: 1 });
         assert_eq!(got, batch);
     }
@@ -651,15 +668,17 @@ mod tests {
             ctl.recv().await.unwrap()
         });
         let host = HostEndpoint::bind(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-        let conn = host
-            .dial(addr, vec![tablet_id.fingerprint()])
+        let conn = within(host.dial(addr, vec![tablet_id.fingerprint()]))
             .await
             .unwrap();
         assert_eq!(conn.peer_fingerprint(), tablet_id.fingerprint());
-        let mut ctl = conn.accept_control().await.unwrap();
-        assert_eq!(ctl.recv().await.unwrap(), ControlMessage::Ping { t0_us: 7 });
+        let mut ctl = within(conn.accept_control()).await.unwrap();
+        assert_eq!(
+            within(ctl.recv()).await.unwrap(),
+            ControlMessage::Ping { t0_us: 7 }
+        );
         ctl.send(&ControlMessage::Goodbye).await.unwrap();
-        assert_eq!(tablet.await.unwrap(), ControlMessage::Goodbye);
+        assert_eq!(within(tablet).await.unwrap(), ControlMessage::Goodbye);
     }
 
     #[tokio::test]
@@ -675,7 +694,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { while let Some(_c) = listener.accept().await {} });
         let host = HostEndpoint::bind(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
-        let err = host.dial(addr, vec![Fingerprint([1; 32])]).await;
+        let err = within(host.dial(addr, vec![Fingerprint([1; 32])])).await;
         assert!(err.is_err(), "unpaired tablet must be refused");
 
         // Tablet is paired with a different computer. In TLS 1.3 the dialler
@@ -721,8 +740,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = host.accept().await;
         });
-        let err = client
-            .connect(addr, Fingerprint([0; 32]))
+        let err = within(client.connect(addr, Fingerprint([0; 32])))
             .await
             .unwrap_err();
         assert!(matches!(err, TransportError::Connection(_)), "{err:?}");
@@ -769,18 +787,17 @@ mod tests {
             (batch, conn)
         });
 
-        let conn = client
-            .connect_tcp(addr, host_id.fingerprint())
+        let conn = within(client.connect_tcp(addr, host_id.fingerprint()))
             .await
             .unwrap();
         let mut ctl = conn.open_control().await.unwrap();
         ctl.send(&ControlMessage::Ping { t0_us: 5 }).await.unwrap();
-        let mut video = conn.accept_video().await.unwrap();
-        let chunk = video.recv().await.unwrap();
+        let mut video = within(conn.accept_video()).await.unwrap();
+        let chunk = within(video.recv()).await.unwrap();
         assert_eq!((chunk.frame_no, chunk.payload.len()), (1, 300_000));
         conn.pen().send(&sample_batch()).unwrap();
-        assert_eq!(ctl.recv().await.unwrap(), ControlMessage::Goodbye);
-        let (batch, host_conn) = server.await.unwrap();
+        assert_eq!(within(ctl.recv()).await.unwrap(), ControlMessage::Goodbye);
+        let (batch, host_conn) = within(server).await.unwrap();
         assert_eq!(batch, sample_batch());
 
         // The pen connection's pings measure the round trip.
@@ -842,14 +859,15 @@ mod tests {
             let batch = conn.pen().recv().await.unwrap();
             (batch, conn)
         });
-        let conn = tablet.accept().await.unwrap();
-        relay.await.unwrap();
+        let conn = within(tablet.accept()).await.unwrap();
+        within(relay).await.unwrap();
         let mut ctl = conn.open_control().await.unwrap();
         ctl.send(&ControlMessage::Ping { t0_us: 9 }).await.unwrap();
-        let chunk = conn.accept_video().await.unwrap().recv().await.unwrap();
+        let mut video = within(conn.accept_video()).await.unwrap();
+        let chunk = within(video.recv()).await.unwrap();
         assert_eq!(chunk.payload.len(), 100_000);
         conn.pen().send(&sample_batch()).unwrap();
-        let (batch, _host_conn) = server.await.unwrap();
+        let (batch, _host_conn) = within(server).await.unwrap();
         assert_eq!(batch, sample_batch());
     }
 
@@ -902,7 +920,10 @@ mod tests {
         assert!(started.elapsed() >= QUIC_HEAD_START);
         let mut ctl = conn.open_control().await.unwrap();
         ctl.send(&ControlMessage::Ping { t0_us: 3 }).await.unwrap();
-        assert_eq!(ctl.recv().await.unwrap(), ControlMessage::Ping { t0_us: 3 });
+        assert_eq!(
+            within(ctl.recv()).await.unwrap(),
+            ControlMessage::Ping { t0_us: 3 }
+        );
         drop(black_hole);
     }
 
@@ -914,8 +935,7 @@ mod tests {
             let conn = host.accept().await.unwrap().unwrap();
             conn.closed().await;
         });
-        let conn = client
-            .connect_any(addr, host_id.fingerprint())
+        let conn = within(client.connect_any(addr, host_id.fingerprint()))
             .await
             .unwrap();
         assert!(!conn.is_tcp());
@@ -929,8 +949,7 @@ mod tests {
             let _ = host.accept().await;
         });
         assert!(
-            client
-                .connect_tcp(addr, Fingerprint([0; 32]))
+            within(client.connect_tcp(addr, Fingerprint([0; 32])))
                 .await
                 .is_err()
         );

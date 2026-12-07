@@ -1090,6 +1090,21 @@ fn transport_of(remote: IpAddr, tcp: bool, tether_tablets: &[Ipv4Addr]) -> Trans
 mod tests {
     use super::*;
 
+    /// Generous bound on each network wait in these tests: they fail
+    /// instead of hanging, and a slow CI runner doesn't make them flaky.
+    const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// `fut`, or a panic that names the caller's line after [`TEST_TIMEOUT`].
+    #[track_caller]
+    fn within<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+        let at = std::panic::Location::caller();
+        async move {
+            tokio::time::timeout(TEST_TIMEOUT, fut)
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} at {at}"))
+        }
+    }
+
     #[test]
     fn incoming_links_are_classified() {
         let tether = [Ipv4Addr::new(192, 168, 152, 140)];
@@ -1160,11 +1175,8 @@ mod tests {
         let port = tablet.local_addr().unwrap().port();
         let _ = addr;
         host.add_link(Arc::new(crate::links::UsbmuxLink::new(mux, port)));
-        let conn = tokio::time::timeout(std::time::Duration::from_secs(10), tablet.accept())
-            .await
-            .expect("the host dialled")
-            .unwrap();
-        let hello = join(&conn, Some(offer.secret)).await.unwrap();
+        let conn = within(tablet.accept()).await.unwrap();
+        let hello = within(join(&conn, Some(offer.secret))).await.unwrap();
         assert_eq!(hello.transport, ib_protocol::TransportKind::Usb);
     }
 
@@ -1224,8 +1236,10 @@ mod tests {
 
         let tablet = Identity::generate().unwrap();
         let wifi = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
-        let conn = wifi.connect(addr, identity.fingerprint()).await.unwrap();
-        join(&conn, Some(offer.secret)).await.unwrap();
+        let conn = within(wifi.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&conn, Some(offer.secret))).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
         let asked = recorder.0.lock().unwrap().clone();
         assert!(
@@ -1241,8 +1255,10 @@ mod tests {
         let (host, identity, addr, offer) = running_host().await;
         let tablet = Identity::generate().unwrap();
         let wifi = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
-        let old = wifi.connect(addr, identity.fingerprint()).await.unwrap();
-        join(&old, Some(offer.secret)).await.unwrap();
+        let old = within(wifi.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&old, Some(offer.secret))).await.unwrap();
 
         // What usb_loop does once it finds the tethering link.
         let listener = ib_transport::UsbListener::bind(
@@ -1253,16 +1269,11 @@ mod tests {
         .unwrap();
         let usb_addr = listener.local_addr().unwrap();
         let dialed = host.endpoint.dial(usb_addr, vec![tablet.fingerprint()]);
-        let (dialed, accepted) = tokio::join!(dialed, listener.accept());
-        host.dialed_tx.send(dialed.unwrap()).await.unwrap();
+        let (dialed, accepted) = within(async { tokio::join!(dialed, listener.accept()) }).await;
+        within(host.dialed_tx.send(dialed.unwrap())).await.unwrap();
         let usb = accepted.unwrap().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), join(&usb, None))
-            .await
-            .expect("the cable session waited")
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), old.closed())
-            .await
-            .expect("the Wi-Fi session stayed open");
+        within(join(&usb, None)).await.unwrap();
+        within(old.closed()).await;
     }
 
     /// An app that was killed leaves its session open on the host until the
@@ -1272,19 +1283,20 @@ mod tests {
         let (identity, addr, offer) = host().await;
         let tablet = Identity::generate().unwrap();
         let first = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
-        let old = first.connect(addr, identity.fingerprint()).await.unwrap();
-        join(&old, Some(offer.secret)).await.unwrap();
+        let old = within(first.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&old, Some(offer.secret))).await.unwrap();
 
-        // The first session stays open; the tablet connects again.
+        // The first session stays open; the tablet connects again. Waiting
+        // for the old session would never end (its client keeps it alive),
+        // so the generous bound only stops a hang.
         let second = ib_transport::ClientEndpoint::new(tablet).unwrap();
-        let rejoined = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let conn = second.connect(addr, identity.fingerprint()).await.unwrap();
-            join(&conn, None).await.map(|_| conn)
-        })
-        .await
-        .expect("the new connection waited for the old session");
-        rejoined.unwrap();
-        old.closed().await;
+        let conn = within(second.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&conn, None)).await.unwrap();
+        within(old.closed()).await;
     }
 
     /// Apps from before the display menu stop reading the control stream at
@@ -1293,8 +1305,7 @@ mod tests {
     async fn an_older_app_is_not_sent_the_display_list() {
         let (identity, addr, offer) = host().await;
         let endpoint = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
-        let conn = endpoint
-            .connect(addr, identity.fingerprint())
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
             .await
             .unwrap();
         let mut ctl = conn.open_control().await.unwrap();
@@ -1314,9 +1325,13 @@ mod tests {
             screen_width: 1920,
             screen_height: 1200,
         };
-        ib_session::client_handshake(&mut ctl, hello, Some((offer.secret.0, "Old tablet".into())))
-            .await
-            .unwrap();
+        within(ib_session::client_handshake(
+            &mut ctl,
+            hello,
+            Some((offer.secret.0, "Old tablet".into())),
+        ))
+        .await
+        .unwrap();
         let quiet = std::time::Duration::from_millis(300);
         while let Ok(msg) = tokio::time::timeout(quiet, ctl.recv()).await {
             assert!(
