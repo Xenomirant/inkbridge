@@ -442,6 +442,8 @@ pub struct Host {
     main_stream: std::sync::Mutex<Option<SessionId>>,
     /// Capture in place of the OS's (tests).
     capture: std::sync::OnceLock<CaptureFactory>,
+    /// The display model in place of this computer's (tests).
+    displays: std::sync::OnceLock<&'static Displays>,
     /// What brings tablets on a cable here (tethering, usbmuxd, adb).
     links: std::sync::Mutex<Vec<Arc<dyn crate::links::CableLink>>>,
     /// Tablets reached by dialling over USB, handed to the accept loop,
@@ -504,6 +506,7 @@ impl Host {
             sessions: std::sync::Mutex::new(HashMap::new()),
             main_stream: std::sync::Mutex::new(None),
             capture: std::sync::OnceLock::new(),
+            displays: std::sync::OnceLock::new(),
             links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
@@ -649,6 +652,19 @@ impl Host {
     /// Captures through `factory` instead of the OS (tests); once.
     pub fn use_capture(&self, factory: CaptureFactory) {
         let _ = self.capture.set(factory);
+    }
+
+    /// Uses `displays` instead of this computer's display model (tests);
+    /// once, before the host runs.
+    #[cfg(test)]
+    fn use_displays(&self, displays: &'static Displays) {
+        let _ = self.displays.set(displays);
+    }
+
+    /// The display model the sessions share: this computer's
+    /// ([`Displays::get`]).
+    fn displays(&self) -> &'static Displays {
+        self.displays.get().copied().unwrap_or_else(Displays::get)
     }
 
     /// Ends every tablet's session (the host is stopping), so the tablets
@@ -1014,7 +1030,7 @@ impl Host {
         let owner = conn.peer_fingerprint();
         // Ends the session in the display model also when this task is
         // aborted (the host stops).
-        let (shown, in_session) = Displays::get().session_started(owner);
+        let (shown, in_session) = self.displays().session_started(owner);
         let started = Started {
             transport,
             shown,
@@ -1347,8 +1363,9 @@ impl Host {
     /// The tablet's display menu: the displays it can choose from, then the
     /// offers to become an extra screen (without a size: those displays
     /// don't exist yet).
-    fn display_menu(session: &SessionState) -> Vec<(ib_protocol::DisplayInfo, Listed)> {
-        let mut menu: Vec<(ib_protocol::DisplayInfo, Listed)> = Displays::get()
+    fn display_menu(&self, session: &SessionState) -> Vec<(ib_protocol::DisplayInfo, Listed)> {
+        let mut menu: Vec<(ib_protocol::DisplayInfo, Listed)> = self
+            .displays()
             .for_tablet(session.owner)
             .into_iter()
             .map(|d| {
@@ -1359,7 +1376,7 @@ impl Host {
                 (info, Listed::Display(d))
             })
             .collect();
-        for (name, offer) in Self::extra_offers(session) {
+        for (name, offer) in self.extra_offers(session) {
             let info = ib_protocol::DisplayInfo {
                 name,
                 bounds: Region {
@@ -1437,11 +1454,11 @@ impl Host {
         ctl: &mut ib_transport::Control,
         session: &mut SessionState,
     ) -> anyhow::Result<()> {
-        session.sent = Self::display_menu(session);
+        session.sent = self.display_menu(session);
         if !session.display_choice || session.sent.len() < 2 {
             return Ok(());
         }
-        let chosen = Displays::get().chosen(session.owner);
+        let chosen = self.displays().chosen(session.owner);
         let current = session
             .sent
             .iter()
@@ -1461,7 +1478,7 @@ impl Host {
     /// unless another tablet in session is the extra screen. Returns
     /// whether it became one.
     fn restore_extra_display(&self, session: &mut SessionState) -> bool {
-        let displays = Displays::get();
+        let displays = self.displays();
         let owner = session.owner;
         if !displays.extend_wanted(owner) {
             return false;
@@ -1476,7 +1493,7 @@ impl Host {
             .extra_screen(owner)
             .map_or(session.viewport, |e| e.viewport);
         let sharp = displays.sharp_wanted(owner);
-        match Self::extend(owner, viewport, session.client_max, sharp) {
+        match self.extend(owner, viewport, session.client_max, sharp) {
             Ok(extra) => {
                 self.show(session, &extra);
                 true
@@ -1491,6 +1508,7 @@ impl Host {
     /// What the extra display should be for tablet `owner` with this
     /// drawing area and decoder limit.
     fn extra_screen(
+        &self,
         owner: Owner,
         viewport: (u32, u32),
         client_max: (u32, u32),
@@ -1501,7 +1519,7 @@ impl Host {
         let picture = crate::video::picture_size(width, height, client_max);
         #[cfg(not(any(windows, target_os = "macos")))]
         let picture = (width.min(client_max.0), height.min(client_max.1));
-        let step = Displays::get().step_wanted(owner, sharp);
+        let step = self.displays().step_wanted(owner, sharp);
         if !sharp {
             return crate::platform::ExtraScreen {
                 viewport,
@@ -1533,13 +1551,14 @@ impl Host {
     /// Makes tablet `owner` an extra display (or changes the one it is)
     /// and selects it.
     fn extend(
+        &self,
         owner: Owner,
         viewport: (u32, u32),
         client_max: (u32, u32),
         sharp: bool,
     ) -> anyhow::Result<ib_capture::Display> {
-        let displays = Displays::get();
-        let wanted = Self::extra_screen(owner, viewport, client_max, sharp);
+        let displays = self.displays();
+        let wanted = self.extra_screen(owner, viewport, client_max, sharp);
         // The OS takes a moment to add the display; GNOME asks the user
         // the first time.
         blocking(|| displays.extend(owner, wanted)).and_then(|index| displays.switch(owner, index))
@@ -1550,12 +1569,12 @@ impl Host {
     /// take its whole drawing area, so filling the tablet and a sharp
     /// picture are different things), and while it is one, a step to
     /// larger text or more space (macOS).
-    fn extra_offers(session: &SessionState) -> Vec<(String, Offer)> {
-        let displays = Displays::get();
+    fn extra_offers(&self, session: &SessionState) -> Vec<(String, Offer)> {
+        let displays = self.displays();
         if !displays.extend_supported() {
             return Vec::new();
         }
-        let fill = Self::extra_screen(session.owner, session.viewport, session.client_max, false);
+        let fill = self.extra_screen(session.owner, session.viewport, session.client_max, false);
         let current = displays.extra_screen(session.owner);
         let mut offers = Vec::new();
         if let Some(extra) = current {
@@ -1620,7 +1639,7 @@ impl Host {
         session: &mut SessionState,
         index: usize,
     ) -> anyhow::Result<()> {
-        let displays = Displays::get();
+        let displays = self.displays();
         let owner = session.owner;
         let picked = session.sent.get(index).map(|(_, l)| l.clone());
         let offer = matches!(picked, Some(Listed::Offer(_)));
@@ -1639,7 +1658,7 @@ impl Host {
                         displays.sharp_wanted(owner)
                     }
                 };
-                Self::extend(owner, session.viewport, session.client_max, sharp)
+                self.extend(owner, session.viewport, session.client_max, sharp)
             }
             Some(Listed::Display(d)) => displays.switch_to(owner, d.id),
             None => Err(anyhow::anyhow!(
@@ -1685,10 +1704,10 @@ impl Host {
         ctl: &mut ib_transport::Control,
         session: &mut SessionState,
     ) -> anyhow::Result<()> {
-        let displays = Displays::get();
+        let displays = self.displays();
         let owner = session.owner;
         if displays.still_shows(owner, session.capture_on) {
-            let menu = Self::display_menu(session);
+            let menu = self.display_menu(session);
             let same = menu.len() == session.sent.len()
                 && menu.iter().zip(&session.sent).all(|(a, b)| a.0 == b.0);
             if !same {
@@ -1728,7 +1747,7 @@ impl Host {
     /// was rotated, or reported its real area after connecting): give the
     /// display that shape. Returns whether it changed.
     fn reshape_extra_display(&self, session: &mut SessionState) -> bool {
-        let displays = Displays::get();
+        let displays = self.displays();
         let owner = session.owner;
         let (width, height) = session.viewport;
         let Some(made_for) = displays.extra_screen(owner) else {
@@ -1741,7 +1760,7 @@ impl Host {
         {
             return false;
         }
-        match Self::extend(owner, (width, height), session.client_max, made_for.sharp) {
+        match self.extend(owner, (width, height), session.client_max, made_for.sharp) {
             Ok(extra) => {
                 tracing::info!(bounds = ?extra.bounds, "the extra display follows the tablet's shape");
                 self.show(session, &extra);
@@ -3154,6 +3173,143 @@ mod tests {
         .await;
         assert_eq!(t0, 7);
         assert_eq!(names(&host), ["Pad A"]);
+    }
+
+    /// A host of up to `max` sessions on a fake display model (a main
+    /// display of 3000x2000 and the real displays in `plugged`), streaming
+    /// a fake screen. Returns the displays plugged in, to change them.
+    fn fake_display_host(
+        max: usize,
+        plugged: &[(u64, (u32, u32))],
+    ) -> (
+        Arc<Host>,
+        Identity,
+        SocketAddr,
+        crate::displays::tests::Live,
+    ) {
+        let identity = Identity::generate().unwrap();
+        let config = HostConfig {
+            host_name: "Host".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 3000,
+                height: 2000,
+            },
+            pen_features: PenFeatures::default(),
+            keyboard: false,
+            touch: true,
+            video: true,
+            max_sessions: max,
+        };
+        let (pen, pen_rx) = std::sync::mpsc::channel();
+        std::mem::forget(pen_rx); // nobody reads the pen in these tests
+        let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
+        let (displays, plugged) = crate::displays::tests::fake(plugged);
+        host.use_displays(displays);
+        host.use_capture(Arc::new(|_| {
+            Box::new(ib_capture::FakeScreenSource::still_after(3))
+                as Box<dyn ib_capture::ScreenSource>
+        }));
+        let addr = host.local_addr().unwrap();
+        tokio::spawn(host.clone().run(|_| {}));
+        (host, identity, addr, plugged)
+    }
+
+    /// The display menu a tablet is sent, and which entry it shows.
+    fn displays_msg(m: ControlMessage) -> Option<(Vec<ib_protocol::DisplayInfo>, u8)> {
+        match m {
+            ControlMessage::Displays { displays, current } => Some((displays, current)),
+            _ => None,
+        }
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "the shape `wait_for` takes")]
+    fn set_region_msg(m: ControlMessage) -> Option<Region> {
+        match m {
+            ControlMessage::SetRegion(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The first offer to become an extra screen in `menu`.
+    fn extra_offer(menu: &[ib_protocol::DisplayInfo]) -> u8 {
+        u8::try_from(menu.iter().position(|d| d.bounds.width == 0).unwrap()).unwrap()
+    }
+
+    /// A tablet's choice points into the menu it was sent, even after the
+    /// displays changed under it (one was unplugged, and nothing told the
+    /// tablet yet): it gets the display it chose, by its id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_choice_is_resolved_against_the_menu_sent() {
+        let (host, identity, addr, plugged) =
+            fake_display_host(2, &[(3, (1280, 1024)), (2, (1920, 1080))]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let (_conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, current) = wait_for(&mut ctl, displays_msg).await;
+        assert_eq!(current, 0);
+        assert_eq!(menu[2].bounds.width, 1920, "{menu:?}");
+
+        plugged.lock().unwrap().retain(|d| d.0 != 3);
+        ctl.send(&ControlMessage::SelectDisplay { index: 2 })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl, displays_msg).await;
+        let shown = &menu[usize::from(current)];
+        assert_eq!(
+            (shown.bounds.width, shown.bounds.height),
+            (1920, 1080),
+            "{menu:?}"
+        );
+        let region = wait_for(&mut ctl, set_region_msg).await;
+        assert!(region.width <= 1920 && region.height <= 1080, "{region:?}");
+        assert_eq!(names(&host), ["Pad A"]);
+    }
+
+    /// With several tablets, one that takes the extra screen from the
+    /// other moves the other to the main display: its session goes on
+    /// there, with a new display list and region.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tablet_whose_extra_screen_is_taken_moves_to_the_main_display() {
+        let (host, identity, addr, _) = fake_display_host(2, &[]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        ctl_a
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        assert!(menu.iter().all(|d| d.name != crate::platform::EXTRA_NAME));
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        // A is told it shows the main display now, and stays in session.
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(current, 0, "{menu:?}");
+        assert!(menu.iter().all(|d| d.name != crate::platform::EXTRA_NAME));
+        let region = wait_for(&mut ctl_a, set_region_msg).await;
+        assert!(region.width <= 3000 && region.height <= 2000, "{region:?}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), conn_a.closed())
+                .await
+                .is_err()
+        );
+        assert_eq!(names(&host), ["Pad A", "Pad B"]);
     }
 
     /// Where the main display is one stream for the process (Linux), one

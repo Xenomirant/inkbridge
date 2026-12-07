@@ -959,13 +959,13 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Displays the fake OS lists besides the main one: id and size.
-    type Live = Arc<Mutex<Vec<(u64, (u32, u32))>>>;
+    pub(crate) type Live = Arc<Mutex<Vec<(u64, (u32, u32))>>>;
 
     /// One main display, the real displays in `plugged`, and virtual
     /// displays, which show up in the list at once, as the OS lists them
@@ -1066,6 +1066,23 @@ mod tests {
 
     /// A second real display, plugged in.
     const SECOND: u64 = 2;
+
+    /// The display model over a fake OS (for the server's tests): a main
+    /// display of 3000x2000, the real displays plugged in as the returned
+    /// list says (`plugged` at first), and virtual displays that show up at
+    /// once.
+    pub(crate) fn fake(plugged: &[(u64, (u32, u32))]) -> (&'static Displays, Live) {
+        let fake = Fake::default();
+        fake.plugged.lock().unwrap().extend_from_slice(plugged);
+        let handle = fake.plugged.clone();
+        (
+            Box::leak(Box::new(Displays::new(
+                Box::new(fake),
+                Duration::from_millis(50),
+            ))),
+            handle,
+        )
+    }
 
     /// The display model over a fake OS with a second display, and how
     /// many virtual displays it made.
