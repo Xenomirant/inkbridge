@@ -459,10 +459,11 @@ impl Host {
                         tracing::info!("the tablet reconnected, ending its previous session");
                         running.conn.close("replaced by a new connection");
                     }
-                    // Nothing polled by this loop locks the store (sessions
-                    // don't, authentication runs on its own tasks), so
-                    // waiting for it here can't block the lock's holder.
-                    let paired = self.store.lock().await.is_paired(peer);
+                    // Not waiting for the store: the session this loop
+                    // polls would stall meanwhile. A busy store (a tablet
+                    // being saved) counts as paired; strangers are still
+                    // bounded by MAX_AUTHENTICATING and the deadline.
+                    let paired = self.store.try_lock().map_or(true, |s| s.is_paired(peer));
                     let full = authenticating.len() >= MAX_AUTHENTICATING
                         || (!paired && unpaired >= MAX_UNPAIRED_AUTHENTICATING);
                     if full {
