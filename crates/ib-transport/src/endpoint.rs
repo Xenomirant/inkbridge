@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -457,6 +458,7 @@ impl Connection {
     pub fn pen(&self) -> PenChannel {
         PenChannel {
             inner: self.inner.clone(),
+            undecodable: Arc::default(),
         }
     }
 
@@ -515,6 +517,8 @@ impl Connection {
 #[derive(Debug, Clone)]
 pub struct PenChannel {
     inner: Inner,
+    /// Datagrams skipped because they didn't decode.
+    undecodable: Arc<AtomicU64>,
 }
 
 impl PenChannel {
@@ -528,9 +532,24 @@ impl PenChannel {
         }
     }
 
+    /// The next batch. A datagram that doesn't decode is skipped (each is
+    /// on its own, so the next one is fine); only the connection's end is
+    /// an error.
     pub async fn recv(&self) -> Result<PenBatch, TransportError> {
         match &self.inner {
-            Inner::Quic(c) => Ok(decode(&c.read_datagram().await?)?),
+            Inner::Quic(c) => loop {
+                let datagram = c.read_datagram().await?;
+                match decode(&datagram) {
+                    Ok(batch) => return Ok(batch),
+                    Err(e) => {
+                        let skipped = self.undecodable.fetch_add(1, Ordering::Relaxed) + 1;
+                        // 1st, 2nd, 4th, 8th, ...: a stream of them can't flood the log.
+                        if skipped.is_power_of_two() {
+                            tracing::debug!(skipped, "skipped an undecodable pen datagram: {e}");
+                        }
+                    }
+                }
+            },
             Inner::Tcp(s) => s.recv_pen().await,
         }
     }
@@ -624,6 +643,34 @@ mod tests {
         let (msg, got) = within(server).await.unwrap();
         assert_eq!(msg, ControlMessage::Ping { t0_us: 1 });
         assert_eq!(got, batch);
+    }
+
+    /// One datagram that doesn't decode (a bug, or a newer app's format)
+    /// must not end the pen for the session: it is skipped.
+    #[tokio::test]
+    async fn an_undecodable_pen_datagram_is_skipped() {
+        let (host, host_id, client, _) = pair();
+        let addr = host.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let conn = host.accept().await.unwrap().unwrap();
+            let batch = conn.pen().recv().await;
+            (batch, conn)
+        });
+        let conn = within(client.connect(addr, host_id.fingerprint()))
+            .await
+            .unwrap();
+        let garbage = [0xff; 16];
+        assert!(decode::<PenBatch>(&garbage).is_err());
+        let Inner::Quic(quic) = &conn.inner else {
+            unreachable!("connect is QUIC")
+        };
+        quic.send_datagram(Bytes::copy_from_slice(&garbage))
+            .unwrap();
+        // Let the garbage arrive first.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn.pen().send(&sample_batch()).unwrap();
+        let (got, _host_conn) = within(server).await.unwrap();
+        assert_eq!(got.unwrap(), sample_batch());
     }
 
     /// Regression: Windows makes `[::]` sockets IPv6-only by default, which
