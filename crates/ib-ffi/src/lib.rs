@@ -20,7 +20,7 @@ use ib_protocol::{
     Buttons, Capabilities, ClientHello, ControlMessage, PROTOCOL_VERSION, PenBatch, PenFeatures,
     PenSample, PenState, Tool, TouchContact, TouchPhase, VideoChunk, VideoCodec,
 };
-use ib_session::{SessionError, client_handshake};
+use ib_session::client_handshake;
 use ib_transport::{
     ClientEndpoint, Connection, Identity, PairingOffer, PenChannel, UsbListener, UsbmuxListener,
 };
@@ -30,36 +30,14 @@ uniffi::setup_scaffolding!();
 
 mod apple;
 mod client;
+mod errors;
 mod ink;
 mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
 pub use client::{Client, PairedHost};
+pub use errors::InkbridgeError;
 pub use ink::{InkSegment, InkTrail};
 pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt};
-
-// ----- Errors ---------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum InkbridgeError {
-    #[error("not a valid Inkbridge pairing code: {0}")]
-    InvalidCode(String),
-    #[error("could not reach the computer: {0}")]
-    Unreachable(String),
-    #[error("the computer refused the connection: {0}")]
-    Rejected(String),
-    #[error("connection problem: {0}")]
-    Transport(String),
-}
-
-impl From<SessionError> for InkbridgeError {
-    fn from(e: SessionError) -> Self {
-        match e {
-            SessionError::Rejected(r) => Self::Rejected(format!("{r:?}")),
-            other => Self::Transport(other.to_string()),
-        }
-    }
-}
 
 // ----- Records --------------------------------------------------------------
 
@@ -343,7 +321,8 @@ impl From<StylusSample> for PenSample {
 
 #[uniffi::export]
 pub fn generate_identity() -> Result<DeviceIdentity, InkbridgeError> {
-    let id = Identity::generate().map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+    let id = Identity::generate()
+        .map_err(|e| InkbridgeError::storage(format!("no identity for this tablet: {e}")))?;
     Ok(DeviceIdentity {
         cert_der: id.cert_der().to_vec(),
         key_der: id.to_pkcs8_der().to_vec(),
@@ -352,8 +331,7 @@ pub fn generate_identity() -> Result<DeviceIdentity, InkbridgeError> {
 
 #[uniffi::export]
 pub fn parse_pairing_code(code: String) -> Result<PairingInfo, InkbridgeError> {
-    let offer =
-        PairingOffer::parse(&code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
+    let offer = PairingOffer::parse(&code).map_err(|e| InkbridgeError::invalid_code(&e))?;
     Ok(PairingInfo {
         addresses: offer.addrs.iter().map(ToString::to_string).collect(),
         host_fingerprint: offer.fingerprint.to_hex(),
@@ -392,6 +370,8 @@ pub struct Session {
     /// Whether two-finger gestures go to the computer as plain touch
     /// (protocol 0.5 `TouchGestures`).
     native_touch: Arc<AtomicBool>,
+    /// The tablet that took the computer over, ending this session.
+    taken_over: Arc<Mutex<Option<String>>>,
     /// Incoming encoded video, if the session streams the screen.
     video: Option<Mutex<mpsc::Receiver<VideoChunk>>>,
     telemetry: Arc<Mutex<Telemetry>>,
@@ -450,11 +430,11 @@ impl Session {
     /// into `displays()`). The change arrives via `displays()` and
     /// `host()`. Never blocks.
     pub fn select_display(&self, index: u32) -> Result<(), InkbridgeError> {
-        let index =
-            u8::try_from(index).map_err(|_| InkbridgeError::Transport("no such display".into()))?;
+        let index = u8::try_from(index)
+            .map_err(|_| InkbridgeError::Transport("There is no such display.".into()))?;
         self.control_tx
             .send(ControlMessage::SelectDisplay { index })
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     /// Whether the computer can type for the tablet (show a keyboard).
@@ -476,7 +456,7 @@ impl Session {
         for chunk in text_chunks(&text, ib_protocol::MAX_TEXT_LEN) {
             self.control_tx
                 .send(ControlMessage::Text(chunk.to_owned()))
-                .map_err(|_| InkbridgeError::Transport("session closed".into()))?;
+                .map_err(|_| InkbridgeError::ended())?;
         }
         Ok(())
     }
@@ -503,7 +483,7 @@ impl Session {
         }
         self.control_tx
             .send(ControlMessage::Key { key, modifiers: m })
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     /// Asks the computer to show this part of its display (zoomable view),
@@ -523,7 +503,7 @@ impl Session {
                 width,
                 height,
             }))
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     /// Reports the drawing area size (after rotation or resizing). The
@@ -531,11 +511,24 @@ impl Session {
     pub fn send_viewport(&self, width: u32, height: u32) -> Result<(), InkbridgeError> {
         self.control_tx
             .send(ControlMessage::Viewport { width, height })
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     pub fn is_connected(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
+    }
+
+    /// Why the computer ended the session, as a sentence for the user,
+    /// once it has: "Taken over by iPad." when another tablet took the
+    /// computer over. `None` while the session runs, and when it just
+    /// dropped (`Client::better_session` then reconnects; after a take-over
+    /// it doesn't, the user taps the computer to get it back).
+    pub fn end_reason(&self) -> Option<String> {
+        self.taken_over
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|by| format!("Taken over by {by}."))
     }
 
     /// Sends samples as unreliable datagrams (split into protocol-sized
@@ -548,9 +541,7 @@ impl Session {
                 seq,
                 samples: chunk.iter().map(|s| PenSample::from(*s)).collect(),
             };
-            self.pen
-                .send(&batch)
-                .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+            self.pen.send(&batch).map_err(InkbridgeError::connection)?;
         }
         Ok(())
     }
@@ -560,7 +551,7 @@ impl Session {
     pub fn send_transition(&self, sample: StylusSample) -> Result<(), InkbridgeError> {
         self.control_tx
             .send(ControlMessage::PenTransition(sample.into()))
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     /// Two-finger scroll, touchpad style: centroid (`x`, `y`) and movement
@@ -585,7 +576,7 @@ impl Session {
                 t_us,
                 end,
             })
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     /// Sends one multi-finger gesture frame (all fingers of the gesture).
@@ -599,7 +590,7 @@ impl Session {
             .collect();
         self.control_tx
             .send(ControlMessage::Touch(contacts))
-            .map_err(|_| InkbridgeError::Transport("session closed".into()))
+            .map_err(|_| InkbridgeError::ended())
     }
 
     /// The computer's certificate fingerprint (hex), as in [`PairedHost`].
@@ -685,9 +676,8 @@ pub(crate) async fn dial_network(
     offer: &PairingOffer,
     identity: Identity,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
-    let endpoint =
-        ClientEndpoint::new(identity).map_err(|e| InkbridgeError::Transport(e.to_string()))?;
-    let mut last_error = String::from("no addresses in pairing code");
+    let endpoint = ClientEndpoint::new(identity).map_err(InkbridgeError::connection)?;
+    let mut tried = Vec::new();
     // A USB cable with `adb reverse` (the host's --adb option) brings the
     // computer to this tablet's own loopback, over TCP only. Nothing
     // listening there is refused at once.
@@ -704,18 +694,13 @@ pub(crate) async fn dial_network(
     }
     for addr in &offer.addrs {
         // QUIC, or TCP where UDP doesn't get through.
-        match tokio::time::timeout(
-            Duration::from_secs(3),
-            endpoint.connect_any(*addr, offer.fingerprint),
-        )
-        .await
-        {
-            Ok(Ok(c)) => return Ok((KeepAlive::Client(endpoint), c)),
-            Ok(Err(e)) => last_error = format!("{addr}: {e}"),
-            Err(_) => last_error = format!("{addr}: timed out"),
+        let attempt = endpoint.connect_any(*addr, offer.fingerprint);
+        if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(3), attempt).await {
+            return Ok((KeepAlive::Client(endpoint), c));
         }
+        tried.push(*addr);
     }
-    Err(InkbridgeError::Unreachable(last_error))
+    Err(InkbridgeError::unreachable(&tried))
 }
 
 /// USB tethering (Android): waits up to `wait` for the computer to dial
@@ -727,12 +712,11 @@ pub(crate) async fn listen_tether(
     wait: Duration,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::new(ip, ib_protocol::DEFAULT_PORT);
-    let listener = UsbListener::bind(identity, addr, host)
-        .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+    let listener = UsbListener::bind(identity, addr, host).map_err(InkbridgeError::connection)?;
     match tokio::time::timeout(wait, listener.accept()).await {
         Ok(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
-        Ok(Some(Err(e))) => Err(InkbridgeError::Transport(e.to_string())),
-        Ok(None) | Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
+        Ok(Some(Err(e))) => Err(InkbridgeError::connection(e)),
+        Ok(None) | Err(_) => Err(InkbridgeError::no_cable()),
     }
 }
 
@@ -748,8 +732,8 @@ pub(crate) async fn listen_usbmux(
     let listener = bind_usbmux_by(identity, addr, host, deadline).await?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
-        Ok(Err(e)) => Err(InkbridgeError::Transport(e.to_string())),
-        Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
+        Ok(Err(e)) => Err(InkbridgeError::connection(e)),
+        Err(_) => Err(InkbridgeError::no_cable()),
     }
 }
 
@@ -767,7 +751,7 @@ async fn bind_usbmux_by(
         match UsbmuxListener::bind(identity, addr, host) {
             Ok(listener) => return Ok(listener),
             Err(e) if tokio::time::Instant::now() + RETRY >= deadline => {
-                return Err(InkbridgeError::Transport(e.to_string()));
+                return Err(InkbridgeError::connection(e));
             }
             Err(_) => tokio::time::sleep(RETRY).await,
         }
@@ -801,13 +785,20 @@ pub(crate) fn new_runtime() -> Result<tokio::runtime::Runtime, InkbridgeError> {
         .thread_name("inkbridge-net")
         .enable_all()
         .build()
-        .map_err(|e| InkbridgeError::Transport(e.to_string()))
+        .map_err(|e| {
+            InkbridgeError::Transport(format!("Couldn't start the app's networking ({e})."))
+        })
 }
 
 impl Session {
     /// The computer's certificate fingerprint.
     pub(crate) fn host_fingerprint(&self) -> ib_transport::Fingerprint {
         self.connection.peer_fingerprint()
+    }
+
+    /// Whether another tablet took the computer over from this session.
+    pub(crate) fn taken_over(&self) -> bool {
+        self.taken_over.lock().is_ok_and(|g| g.is_some())
     }
 
     /// Whether the computer takes two-finger gestures as plain touch.
@@ -839,7 +830,7 @@ impl Session {
             let mut control = connection
                 .open_control()
                 .await
-                .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
+                .map_err(InkbridgeError::connection)?;
             let hello = ClientHello {
                 version: PROTOCOL_VERSION,
                 device_name,
@@ -905,6 +896,7 @@ impl Session {
             keyboard: tasks.keyboard,
             key_names: tasks.key_names,
             native_touch: tasks.native_touch,
+            taken_over: tasks.taken_over,
             video,
             telemetry: tasks.telemetry,
         }))
@@ -1005,6 +997,7 @@ struct SessionTasks {
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
     native_touch: Arc<AtomicBool>,
+    taken_over: Arc<Mutex<Option<String>>>,
     telemetry: Arc<Mutex<Telemetry>>,
 }
 
@@ -1018,6 +1011,9 @@ struct HostState {
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
     native_touch: Arc<AtomicBool>,
+    taken_over: Arc<Mutex<Option<String>>>,
+    /// Set when the session ends.
+    closed: Arc<AtomicBool>,
 }
 
 impl HostState {
@@ -1029,6 +1025,13 @@ impl HostState {
             }
             ControlMessage::TouchGestures { native } => {
                 self.native_touch.store(native, Ordering::Release);
+            }
+            ControlMessage::TakenOver { by } => {
+                if let Ok(mut g) = self.taken_over.lock() {
+                    *g = Some(by);
+                }
+                // The computer closes the connection next.
+                self.closed.store(true, Ordering::Release);
             }
             ControlMessage::KeyNames {
                 meta,
@@ -1110,6 +1113,8 @@ fn spawn_session_tasks(
         keyboard: Arc::new(AtomicBool::new(false)),
         key_names: Arc::new(Mutex::new(KeyNames::default())),
         native_touch: Arc::new(AtomicBool::new(false)),
+        taken_over: Arc::new(Mutex::new(None)),
+        closed: closed.clone(),
     };
     let reader = state.clone();
     runtime.spawn(async move {
@@ -1150,6 +1155,7 @@ fn spawn_session_tasks(
         keyboard: state.keyboard,
         key_names: state.key_names,
         native_touch: state.native_touch,
+        taken_over: state.taken_over,
         telemetry: state.telemetry,
     }
 }

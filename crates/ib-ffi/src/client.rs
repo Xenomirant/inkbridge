@@ -133,7 +133,7 @@ impl std::fmt::Debug for Client {
 }
 
 fn io_error(e: impl std::fmt::Display) -> InkbridgeError {
-    InkbridgeError::Transport(format!("app data: {e}"))
+    InkbridgeError::storage(e)
 }
 
 #[uniffi::export]
@@ -194,8 +194,7 @@ impl Client {
         name: String,
         last_used_ms: u64,
     ) -> Result<(), InkbridgeError> {
-        let offer =
-            PairingOffer::parse(&code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
+        let offer = PairingOffer::parse(&code).map_err(|e| InkbridgeError::invalid_code(&e))?;
         let host = PairedHost {
             code,
             name,
@@ -283,6 +282,9 @@ impl Client {
             .find(|h| h.fingerprint == fingerprint)
             .map(|h| h.code);
         let better = match code {
+            // Another tablet took the computer over: getting it back is the
+            // user's call.
+            _ if current.taken_over() => None,
             Some(code) if !current.is_connected() => self
                 .race(&code, false, screen, wait, false)
                 .ok()
@@ -391,8 +393,7 @@ impl Client {
         wait: Duration,
         take_over: bool,
     ) -> Result<Arc<Session>, InkbridgeError> {
-        let offer =
-            PairingOffer::parse(code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
+        let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
         let cable = self.cable_link();
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
@@ -423,11 +424,8 @@ impl Client {
         wait: Duration,
         take_over: bool,
     ) -> Result<Arc<Session>, InkbridgeError> {
-        let offer =
-            PairingOffer::parse(code).map_err(|e| InkbridgeError::InvalidCode(e.to_string()))?;
-        let cable = self
-            .cable_link()
-            .ok_or_else(|| InkbridgeError::Unreachable("no USB link up".into()))?;
+        let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
+        let cable = self.cable_link().ok_or_else(InkbridgeError::no_cable)?;
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
         let (keep, connection) = runtime.block_on(listen_cable(
@@ -459,7 +457,7 @@ async fn listen_cable(
     match cable {
         Some(Cable::Usbmux) => crate::listen_usbmux(identity, host, wait).await,
         Some(Cable::Tether(ip)) => crate::listen_tether(identity, ip, host, wait).await,
-        None => Err(InkbridgeError::Unreachable("no USB link up".into())),
+        None => Err(InkbridgeError::no_cable()),
     }
 }
 
@@ -615,27 +613,10 @@ mod tests {
                     let Ok(mut ctl) = conn.accept_control().await else {
                         continue;
                     };
-                    let settings = HostSettings {
-                        host_name: "Test host".into(),
-                        caps: Capabilities {
-                            video_codecs: vec![VideoCodec::H264],
-                            max_width: 1920,
-                            max_height: 1080,
-                            max_fps: 60,
-                            pen: PenFeatures::default(),
-                        },
-                        region: Region {
-                            x: 0,
-                            y: 0,
-                            width: 1920,
-                            height: 1080,
-                        },
-                        transport: TransportKind::Wifi,
-                    };
                     let _ = ib_session::host_handshake(
                         &mut ctl,
                         conn.peer_fingerprint(),
-                        &settings,
+                        &test_settings(),
                         &store,
                         Some(secret),
                     )
@@ -650,6 +631,126 @@ mod tests {
             offer.to_uri()
         });
         (code, runtime)
+    }
+
+    /// A host that says "in use by Pad" to every tablet, pairs with the
+    /// code's secret, starts a session for a tablet that takes over and
+    /// then ends it: with "taken over by iPad" if `hand_over`, otherwise as
+    /// a dropped connection. Records, per connection, whether the tablet
+    /// took over.
+    fn busy_host(hand_over: bool) -> (String, tokio::runtime::Runtime, Arc<Mutex<Vec<bool>>>) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let seen = answers.clone();
+        let code = runtime.block_on(async {
+            let identity = Identity::generate().unwrap();
+            let endpoint = HostEndpoint::bind(&identity, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let secret = PairingSecret::random();
+            let offer = PairingOffer {
+                addrs: vec![endpoint.local_addr().unwrap()],
+                fingerprint: identity.fingerprint(),
+                secret,
+            };
+            tokio::spawn(async move {
+                let store = tokio::sync::Mutex::new(PairingStore::in_memory());
+                while let Some(Ok(conn)) = endpoint.accept().await {
+                    let Ok(mut ctl) = conn.accept_control().await else {
+                        continue;
+                    };
+                    let peer = conn.peer_fingerprint();
+                    let Ok((hello, _)) = ib_session::host_authenticate(
+                        &mut ctl,
+                        peer,
+                        "Test host",
+                        &store,
+                        Some(secret),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let took = ib_session::host_ask_take_over(&mut ctl, "Pad")
+                        .await
+                        .unwrap_or(false);
+                    seen.lock().unwrap().push(took);
+                    if !took {
+                        continue;
+                    }
+                    ib_session::host_hello(&mut ctl, &hello, &test_settings())
+                        .await
+                        .unwrap();
+                    if hand_over {
+                        let by = "iPad".to_owned();
+                        let _ = ctl
+                            .send(&ib_protocol::ControlMessage::TakenOver { by })
+                            .await;
+                        ctl.close_send().await;
+                    } else {
+                        // Let the session start before it drops.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    conn.close("session over");
+                }
+            });
+            offer.to_uri()
+        });
+        (code, runtime, answers)
+    }
+
+    fn test_settings() -> HostSettings {
+        HostSettings {
+            host_name: "Test host".into(),
+            caps: Capabilities {
+                video_codecs: vec![VideoCodec::H264],
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                pen: PenFeatures::default(),
+            },
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            transport: TransportKind::Wifi,
+        }
+    }
+
+    /// A tap on the computer takes it over from another tablet; a session
+    /// that was taken over says by whom, and the core doesn't take the
+    /// computer back on its own.
+    #[test]
+    fn a_tap_takes_over_and_a_taken_over_session_stays_ended() {
+        let (code, _host, answers) = busy_host(true);
+        let client = Client::open(temp_dir("take-over"), "Tablet".into(), UsbLink::None).unwrap();
+        let session = client.connect(code.clone(), true, screen()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.end_reason().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.end_reason().as_deref(), Some("Taken over by iPad."));
+        assert!(!session.is_connected());
+        assert!(client.better_session(session, screen(), 300).is_none());
+        assert_eq!(*answers.lock().unwrap(), [true], "no automatic reconnect");
+    }
+
+    /// Reconnects are the app's own doing: they don't take the computer
+    /// from the tablet using it.
+    #[test]
+    fn a_reconnect_does_not_take_over() {
+        let (code, _host, answers) = busy_host(false);
+        let client =
+            Client::open(temp_dir("no-take-over"), "Tablet".into(), UsbLink::None).unwrap();
+        let session = client.connect(code, true, screen()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.is_connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!session.is_connected());
+        assert_eq!(session.end_reason(), None, "it just dropped");
+        assert!(client.better_session(session, screen(), 1500).is_none());
+        assert_eq!(*answers.lock().unwrap(), [true, false]);
     }
 
     fn screen() -> ClientScreen {
