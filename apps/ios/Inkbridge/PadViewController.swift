@@ -118,105 +118,6 @@ final class PadViewController: UIViewController {
         ink.frame = view.bounds
     }
 
-    // MARK: Status, displays, connection
-
-    private func tick() {
-        guard session.isConnected() else {
-            // The app's keeper reconnects and brings a new pad.
-            statusLabel.text = "Connection lost, reconnecting…"
-            return
-        }
-        let host = session.host()
-        layoutArea() // follows the computer's region
-        screenButton.isHidden = session.displays().count < 2
-        keysButton.isHidden = !session.keyboardAvailable()
-        let link = host.usb ? "USB" : "Wi-Fi"
-        if session.hasVideo() {
-            let latency = session.latency()
-            statusLabel.text = detailed
-                ? String(format: "%@ · %@ · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps",
-                         host.name, link, latency.totalMs, latency.totalP95Ms, latency.encodeMs,
-                         latency.networkMs, latency.fps)
-                : String(format: "%@ · %@ · %.0f ms", host.name, link, latency.totalMs)
-        } else {
-            statusLabel.text = String(format: "%@ · %.1f ms", host.name, Double(session.rttUs()) / 1000)
-        }
-        keyInput.names = session.keyNames()
-    }
-
-    private func setUpToolbar() {
-        func chip(_ title: String, _ action: @escaping () -> Void) -> UIButton {
-            let button = UIButton(type: .system)
-            button.setTitle(title, for: .normal)
-            button.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
-            button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-            return button
-        }
-        let back = chip("‹ Computers") { [weak self] in self?.model?.leave() }
-        screenButton.setTitle("Screen", for: .normal)
-        screenButton.showsMenuAsPrimaryAction = true
-        screenButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
-            done(self?.displayMenu() ?? [])
-        }])
-        // Local ink over the picture: the short grey trail behind the tip.
-        inkButton.setTitle("Ink", for: .normal)
-        inkButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
-        inkButton.isHidden = !session.hasVideo()
-        showInkChoice()
-        inkButton.addAction(UIAction { [weak self] _ in self?.toggleInk() }, for: .touchUpInside)
-        keysButton.setTitle("Keys", for: .normal)
-        keysButton.addAction(UIAction { [weak self] _ in self?.toggleKeyboard() }, for: .touchUpInside)
-        statusLabel.font = .preferredFont(forTextStyle: .footnote)
-        statusLabel.textColor = .secondaryLabel
-        statusLabel.isUserInteractionEnabled = true
-        statusLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleDetail)))
-        for item in [back, inkButton, screenButton, keysButton, statusLabel] as [UIView] {
-            toolbar.addArrangedSubview(item)
-        }
-        toolbar.axis = .horizontal
-        toolbar.spacing = 16
-        toolbar.layoutMargins = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
-        toolbar.isLayoutMarginsRelativeArrangement = true
-        toolbar.backgroundColor = UIColor(white: 0.08, alpha: 0.75)
-        toolbar.layer.cornerRadius = 12
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(toolbar)
-        NSLayoutConstraint.activate([
-            toolbar.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8)
-        ])
-    }
-
-    @objc private func toggleDetail() { detailed.toggle() }
-
-    private func toggleInk() {
-        guard let client = model?.client else { return }
-        let on = !client.inkPreview()
-        try? client.setInkPreview(on: on)
-        ink.setEnabled(on)
-        showInkChoice()
-    }
-
-    /// The Ink button is tinted while local ink is on (as Android's chips).
-    private func showInkChoice() {
-        let on = model?.client?.inkPreview() ?? true
-        inkButton.tintColor = on ? view.tintColor : .secondaryLabel
-    }
-
-    private func displayMenu() -> [UIMenuElement] {
-        session.displays().enumerated().map { index, display in
-            let title = display.width == 0 ? display.name : "\(display.name) · \(display.width)×\(display.height)"
-            return UIAction(title: title, state: display.current ? .on : .off) { [weak self] _ in
-                guard let self, !display.current else { return }
-                try? self.session.selectDisplay(index: UInt32(index))
-            }
-        }
-    }
-
-    private func toggleKeyboard() {
-        if keyInput.isFirstResponder { keyInput.resignFirstResponder() } else { keyInput.becomeFirstResponder() }
-    }
-
     // MARK: Apple Pencil and fingers
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -340,5 +241,106 @@ final class PadViewController: UIViewController {
 
     private static func now() -> UInt64 {
         UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000)
+    }
+}
+
+// MARK: Status, displays, connection
+
+extension PadViewController {
+    private func tick() {
+        guard session.isConnected() else {
+            // The app's keeper reconnects and brings a new pad.
+            statusLabel.text = "Connection lost, reconnecting…"
+            return
+        }
+        let host = session.host()
+        layoutArea() // follows the computer's region
+        screenButton.isHidden = session.displays().count < 2
+        keysButton.isHidden = !session.keyboardAvailable()
+        let link = host.usb ? "USB" : "Wi-Fi"
+        if session.hasVideo() {
+            let latency = session.latency()
+            statusLabel.text = detailed
+                ? String(format: "%@ · %@ · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps",
+                         host.name, link, latency.totalMs, latency.totalP95Ms, latency.encodeMs,
+                         latency.networkMs, latency.fps)
+                : String(format: "%@ · %@ · %.0f ms", host.name, link, latency.totalMs)
+        } else {
+            statusLabel.text = String(format: "%@ · %.1f ms", host.name, Double(session.rttUs()) / 1000)
+        }
+        keyInput.names = session.keyNames()
+    }
+
+    private func setUpToolbar() {
+        func chip(_ title: String, _ action: @escaping () -> Void) -> UIButton {
+            let button = UIButton(type: .system)
+            button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+            button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            return button
+        }
+        let back = chip("‹ Computers") { [weak self] in self?.model?.leave() }
+        screenButton.setTitle("Screen", for: .normal)
+        screenButton.showsMenuAsPrimaryAction = true
+        screenButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
+            done(self?.displayMenu() ?? [])
+        }])
+        // Local ink over the picture: the short grey trail behind the tip.
+        inkButton.setTitle("Ink", for: .normal)
+        inkButton.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
+        inkButton.isHidden = !session.hasVideo()
+        showInkChoice()
+        inkButton.addAction(UIAction { [weak self] _ in self?.toggleInk() }, for: .touchUpInside)
+        keysButton.setTitle("Keys", for: .normal)
+        keysButton.addAction(UIAction { [weak self] _ in self?.toggleKeyboard() }, for: .touchUpInside)
+        statusLabel.font = .preferredFont(forTextStyle: .footnote)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.isUserInteractionEnabled = true
+        statusLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleDetail)))
+        for item in [back, inkButton, screenButton, keysButton, statusLabel] as [UIView] {
+            toolbar.addArrangedSubview(item)
+        }
+        toolbar.axis = .horizontal
+        toolbar.spacing = 16
+        toolbar.layoutMargins = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
+        toolbar.isLayoutMarginsRelativeArrangement = true
+        toolbar.backgroundColor = UIColor(white: 0.08, alpha: 0.75)
+        toolbar.layer.cornerRadius = 12
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(toolbar)
+        NSLayoutConstraint.activate([
+            toolbar.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
+            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8)
+        ])
+    }
+
+    @objc private func toggleDetail() { detailed.toggle() }
+
+    private func toggleInk() {
+        guard let client = model?.client else { return }
+        let enabled = !client.inkPreview()
+        try? client.setInkPreview(on: enabled)
+        ink.setEnabled(enabled)
+        showInkChoice()
+    }
+
+    /// The Ink button is tinted while local ink is on (as Android's chips).
+    private func showInkChoice() {
+        let enabled = model?.client?.inkPreview() ?? true
+        inkButton.tintColor = enabled ? view.tintColor : .secondaryLabel
+    }
+
+    private func displayMenu() -> [UIMenuElement] {
+        session.displays().enumerated().map { index, display in
+            let title = display.width == 0 ? display.name : "\(display.name) · \(display.width)×\(display.height)"
+            return UIAction(title: title, state: display.current ? .on : .off) { [weak self] _ in
+                guard let self, !display.current else { return }
+                try? self.session.selectDisplay(index: UInt32(index))
+            }
+        }
+    }
+
+    private func toggleKeyboard() {
+        if keyInput.isFirstResponder { keyInput.resignFirstResponder() } else { keyInput.becomeFirstResponder() }
     }
 }

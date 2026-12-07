@@ -80,8 +80,8 @@ final class InkView: UIView {
     }
 
     /// Turns local ink on or off (the user's choice, kept by the core's client).
-    func setEnabled(_ on: Bool) {
-        trail.setEnabled(on: on)
+    func setEnabled(_ enabled: Bool) {
+        trail.setEnabled(on: enabled)
         refresh()
     }
 
