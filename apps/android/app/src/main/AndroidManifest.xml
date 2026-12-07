@@ -15,10 +15,12 @@
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:supportsRtl="true">
 
+        <!-- singleTop: a pairing link while the home screen shows goes to onNewIntent, not a
+             second home screen. Not singleTask: tapping the app icon would clear the open pad. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

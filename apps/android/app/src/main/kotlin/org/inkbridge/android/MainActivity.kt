@@ -54,6 +54,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // A live session whose pad is gone (nothing above this screen in the task): show it
+        // again rather than leave it running unseen. Not for a home screen opened above the
+        // pad by a pairing link: that one isn't the task's root.
+        if (isTaskRoot && !busy && SessionHolder.session != null) {
+            startActivity(Intent(this, PadActivity::class.java))
+            return
+        }
         refresh()
         startUsbWatcher()
     }
