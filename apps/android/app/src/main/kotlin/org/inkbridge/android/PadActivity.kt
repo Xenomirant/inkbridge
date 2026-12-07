@@ -292,6 +292,7 @@ class PadActivity : ComponentActivity() {
         }
         screen.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                if (isFinishing) return // a stale pad (see onStart): its session is closed
                 decoder = VideoDecoder(session, holder.surface).also { it.start() }
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
@@ -368,6 +369,11 @@ class PadActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Its session ended or was replaced while this pad was hidden: don't show it again.
+        if (PadReturn.isStale(own, SessionHolder.session)) {
+            finish()
+            return
+        }
         runCatching { wifiLock.acquire() }
         info.post(ticker)
         keepSession()

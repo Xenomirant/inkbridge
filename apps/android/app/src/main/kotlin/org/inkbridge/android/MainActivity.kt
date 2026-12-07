@@ -55,9 +55,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // A live session whose pad is gone (nothing above this screen in the task): show it
-        // again rather than leave it running unseen. Not for a home screen opened above the
-        // pad by a pairing link: that one isn't the task's root.
-        if (isTaskRoot && !busy && SessionHolder.session != null) {
+        // again rather than leave it running unseen.
+        if (PadReturn.reopenFromHome(isTaskRoot, busy, SessionHolder.session != null)) {
             startActivity(Intent(this, PadActivity::class.java))
             return
         }
@@ -282,7 +281,9 @@ class MainActivity : ComponentActivity() {
         val fingerprint = session.computerFingerprint()
         storage.openPad = Core.client(this).pairedHosts().firstOrNull { it.fingerprint == fingerprint }?.code
         status.text = "Connected to ${host.name}" + if (host.usb) " over USB" else ""
-        startActivity(Intent(this, PadActivity::class.java))
+        // CLEAR_TOP: a pad this screen was opened above (by a pairing link) ends together with
+        // its old session, instead of showing again after Back.
+        startActivity(Intent(this, PadActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
     }
 
     private fun fail(t: Throwable) {
