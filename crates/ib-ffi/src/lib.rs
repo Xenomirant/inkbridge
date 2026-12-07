@@ -744,12 +744,33 @@ pub(crate) async fn listen_usbmux(
     wait: Duration,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
-    let listener = UsbmuxListener::bind(identity, addr, host)
-        .map_err(|e| InkbridgeError::Transport(e.to_string()))?;
-    match tokio::time::timeout(wait, listener.accept()).await {
+    let deadline = tokio::time::Instant::now() + wait;
+    let listener = bind_usbmux_by(identity, addr, host, deadline).await?;
+    match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
         Ok(Err(e)) => Err(InkbridgeError::Transport(e.to_string())),
         Err(_) => Err(InkbridgeError::Unreachable("no computer on USB yet".into())),
+    }
+}
+
+/// Binds the USB listener, retrying until `deadline` while the port is
+/// taken: a USB wait the app just cancelled (the home screen's, when a
+/// computer is tapped) still holds it until its own wait ends.
+async fn bind_usbmux_by(
+    identity: &Identity,
+    addr: std::net::SocketAddr,
+    host: ib_transport::Fingerprint,
+    deadline: tokio::time::Instant,
+) -> Result<UsbmuxListener, InkbridgeError> {
+    const RETRY: Duration = Duration::from_millis(50);
+    loop {
+        match UsbmuxListener::bind(identity, addr, host) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if tokio::time::Instant::now() + RETRY >= deadline => {
+                return Err(InkbridgeError::Transport(e.to_string()));
+            }
+            Err(_) => tokio::time::sleep(RETRY).await,
+        }
     }
 }
 
@@ -1163,6 +1184,42 @@ fn spawn_video_receiver(
 
 #[cfg(test)]
 mod tests {
+
+    /// The home screen's cancelled USB wait still holds the port for a
+    /// moment: a tap's USB wait gets it once it is free.
+    #[tokio::test]
+    async fn the_usb_wait_takes_the_port_once_it_is_free() {
+        let identity = Identity::generate().unwrap();
+        let host = Identity::generate().unwrap().fingerprint();
+        let first = UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), host).unwrap();
+        let addr = first.local_addr().unwrap();
+        let freed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(first);
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let second = bind_usbmux_by(&identity, addr, host, deadline).await;
+        assert!(second.is_ok(), "{second:?}");
+        freed.await.unwrap();
+    }
+
+    /// A port that stays taken fails at the deadline, not before or long after.
+    #[tokio::test]
+    async fn a_taken_port_fails_at_the_deadline() {
+        let identity = Identity::generate().unwrap();
+        let host = Identity::generate().unwrap().fingerprint();
+        let held = UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), host).unwrap();
+        let addr = held.local_addr().unwrap();
+        let started = tokio::time::Instant::now();
+        let result =
+            bind_usbmux_by(&identity, addr, host, started + Duration::from_millis(300)).await;
+        assert!(result.is_err());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(200) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+    }
 
     #[test]
     fn long_text_is_split_on_character_boundaries() {
