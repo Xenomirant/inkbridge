@@ -279,6 +279,38 @@ fn make_encoder(
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 static VAAPI_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Why VA-API was given up for the rest of this process after it kept
+/// failing to encode: later sessions encode on the CPU and say so.
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+static VAAPI_GIVEN_UP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why the hardware encoder was given up for the rest of this process, if
+/// it was (only VA-API is).
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+fn hardware_given_up() -> Option<String> {
+    VAAPI_GIVEN_UP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(not(all(target_os = "linux", feature = "vaapi")))]
+fn hardware_given_up() -> Option<String> {
+    None
+}
+
+/// The CPU encodes because the hardware encoder was given up, for the
+/// reason `why`, earlier in this process: each session says so, not only
+/// the one it failed in.
+fn note_hardware_given_up(problems: &Problems, why: Option<&str>) {
+    if let Some(why) = why {
+        problems.raise(HostProblem::software_encoder_until_restart(
+            problems.runner(),
+            why,
+        ));
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 fn vaapi_encoder(region: Region, client_max: (u32, u32)) -> Option<Box<dyn VideoEncoder>> {
     if VAAPI_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -530,6 +562,7 @@ impl Pipeline {
         }
         match make_encoder(frame, self.region, self.client_max) {
             Ok(e) => {
+                note_hardware_given_up(&self.problems, hardware_given_up().as_deref());
                 self.encoder_max = e.config().bitrate_kbps;
                 self.rate.applied = self.encoder_max;
                 self.encoder = Some(e);
@@ -617,8 +650,11 @@ impl Pipeline {
                         // Same CPU frames, software encoder from now on.
                         VAAPI_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
                         tracing::warn!("VA-API encoding keeps failing; using the software encoder");
-                        self.problems
-                            .raise(HostProblem::software_encoder(&e.to_string()));
+                        let why = e.to_string();
+                        note_hardware_given_up(&self.problems, Some(&why));
+                        *VAAPI_GIVEN_UP
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
                         self.failures = 0;
                         return Ok(Flow::Continue);
                     }
@@ -773,6 +809,31 @@ mod tests {
             status.problems[0]
                 .summary
                 .contains("no H.264 encoder on this GPU")
+        );
+    }
+
+    /// A hardware encoder given up for the process (VA-API) is reported in
+    /// every session, with a restart as the fix, not only in the one it
+    /// failed in.
+    #[test]
+    fn a_hardware_encoder_given_up_is_reported_in_every_session() {
+        let problems = Problems::default();
+        note_hardware_given_up(&problems, None);
+        assert_eq!(problems.status().borrow().problems, []);
+        note_hardware_given_up(&problems, Some("vaEndPicture failed"));
+        problems.session_ended();
+        assert_eq!(problems.status().borrow().problems, []);
+        note_hardware_given_up(&problems, Some("vaEndPicture failed"));
+        let status = problems.status().borrow().clone();
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(status.problems[0].kind, ProblemKind::SoftwareEncoder);
+        assert!(status.problems[0].summary.contains("vaEndPicture failed"));
+        assert!(
+            status.problems[0]
+                .fix
+                .contains("start inkbridge-host again"),
+            "{}",
+            status.problems[0].fix
         );
     }
 

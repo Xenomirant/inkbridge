@@ -205,6 +205,18 @@ impl HostProblem {
                 .into(),
         }
     }
+
+    /// The hardware encoder kept failing, for the reason `detail`, and is
+    /// not tried again before the host restarts (VA-API).
+    pub fn software_encoder_until_restart(runner: Runner, detail: &str) -> Self {
+        Self {
+            fix: format!(
+                "Update the graphics driver, then {} to try the hardware encoder again.",
+                runner.restart()
+            ),
+            ..Self::software_encoder(detail)
+        }
+    }
 }
 
 /// Raises and clears the problems in the host's status. Clones share it.
