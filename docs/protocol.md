@@ -20,8 +20,16 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
    - otherwise → `Reject { reason, host_version }` and the connection closes.
 3. Both sides use the intersection of their `PenFeatures`; `codec` is the first entry in the host's preference list that the client also supports (`None` = pen-only session).
 
-The host serves one tablet at a time. A tablet that connects during another session waits for it to end, and a newer connection takes its place in the queue. The exception is an unpaired peer arriving while a paired tablet waits: the host closes it as `busy`.
-A peer that hasn't opened its control stream and passed step 2 (pairing included) within 5 s of the host taking up its connection is dropped (the time spent waiting behind another session doesn't count), so a silent connection can't keep paired tablets out.
+A peer that hasn't opened its control stream and passed step 2 (pairing included, and its answer to `InUse` below) within 5 s of connecting is dropped. Peers authenticate while a session runs, so a silent connection keeps nobody out. At most one unpaired peer is authenticated at a time: another one arriving meanwhile is closed as `busy`, and paired tablets never wait for unpaired ones.
+
+## Another tablet in session (0.6)
+The host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. When a paired tablet has passed step 2 while another tablet's session runs:
+- **The same tablet** (same certificate) replaces its own session without being asked: the app restarted, the network changed, or the session moves onto the USB cable.
+- **A client of 0.6 or later** gets `InUse { by }`, the name of the tablet in session, instead of `HostHello`. If its user asked for this connection (tapped the computer, or scanned its code), it answers `TakeOver`. The host then sends `TakenOver { by }` with the new tablet's name to the old tablet (only if it is 0.6 or later, older apps just see the session end), ends that session and continues the handshake with `HostHello`. Connections the app makes on its own (waiting for a computer on the cable, reconnecting, moving onto the cable) answer `Goodbye` and close, and the app tells its user that the computer is in use by `by`. The old tablet's reconnects are of that kind, so it doesn't take the computer back.
+- **A client before 0.6** can't say whether its user asked. It gets `Reject { Busy }` at once, unless it paired with the code on screen in this connection, which counts as asking. Treating its reconnects as asking would let two tablets take the computer from each other in a loop.
+- **Pairing** with the valid secret is asking, whatever the version: the host doesn't send `InUse` then.
+
+Older hosts send no `InUse`: a 0.6 client there waits until the other session ends, as before. Older clients never get the new messages.
 
 ## Running session
 - **Pen:** the client sends `PenBatch` datagrams as soon as samples arrive. Each `PenSample` has coordinates normalised to the streamed region (`0..=1`), pressure, tilt, rotation, state (`Hover`/`Contact`/`OutOfRange`), tool and buttons. Every change of state, tool or buttons is **also** sent as `ControlMessage::PenTransition` on the reliable stream, so a lost datagram can never leave the pen "stuck down". The host sanitises every sample before injecting it.
@@ -34,10 +42,10 @@ A peer that hasn't opened its control stream and passed step 2 (pairing included
   a keyframe. Hosts send `Displays` only to clients whose hello says 0.2 or newer. A host that
   can make the tablet an extra screen ends the list with its offers (entries without a size);
   choosing one adds a display, which then appears in the list as the current one.
-- **End:** `Goodbye`, then close. Hosts release the pen (`PenSink::release`) on any disconnect.
+- **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning
-`PROTOCOL_VERSION` (currently 0.5). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
+`PROTOCOL_VERSION` (currently 0.6). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
 
 ## Keyboard (0.3)
 A host that can type sends `Keyboard { available }` after the hello, only to clients of 0.3 or later

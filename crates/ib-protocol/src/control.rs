@@ -201,4 +201,21 @@ pub enum ControlMessage {
     TouchGestures {
         native: bool,
     },
+    /// Host → client (protocol 0.6+), in place of `HostHello`: another
+    /// tablet, `by`, is in session. The client answers `TakeOver` if its
+    /// user asked for this connection (the session then moves to it and
+    /// `HostHello` follows), or `Goodbye` and closes. Only sent to
+    /// clients of 0.6 or later; older ones get `Reject` with `Busy`.
+    InUse {
+        by: String,
+    },
+    /// Client → host (protocol 0.6+), only in answer to `InUse`: end the
+    /// other tablet's session and start this one.
+    TakeOver,
+    /// Host → client (protocol 0.6+): this session ends because `by` took
+    /// the computer over. The host closes the connection next. Only sent
+    /// to clients of 0.6 or later.
+    TakenOver {
+        by: String,
+    },
 }

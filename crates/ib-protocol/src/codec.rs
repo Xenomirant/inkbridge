@@ -150,6 +150,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn take_over_messages_round_trip() {
+        for msg in [
+            ControlMessage::InUse {
+                by: "Xiaoxin Pad".into(),
+            },
+            ControlMessage::TakeOver,
+            ControlMessage::TakenOver { by: "iPad".into() },
+        ] {
+            let bytes = encode(&msg).unwrap();
+            assert_eq!(decode::<ControlMessage>(&bytes).unwrap(), msg);
+        }
+    }
+
+    /// postcard tags enum variants by position: messages that older peers
+    /// know must keep their bytes, and new messages go after them. An
+    /// older peer then fails only on a message it was never meant to get
+    /// (each new one is sent only to peers of its version).
+    #[test]
+    fn messages_of_older_versions_keep_their_encoding() {
+        let tag = |msg: &ControlMessage| encode(msg).unwrap()[0];
+        assert_eq!(encode(&ControlMessage::Goodbye).unwrap(), [15]);
+        assert_eq!(
+            encode(&ControlMessage::TouchGestures { native: true }).unwrap(),
+            [22, 1],
+            "the last message of protocol 0.5"
+        );
+        let reject = crate::Reject {
+            reason: crate::RejectReason::Busy,
+            host_version: crate::ProtocolVersion { major: 0, minor: 6 },
+        };
+        assert_eq!(
+            encode(&ControlMessage::Reject(reject)).unwrap(),
+            [4, 3, 0, 6],
+            "Reject is unchanged, so older clients read Busy"
+        );
+        assert_eq!(tag(&ControlMessage::InUse { by: String::new() }), 23);
+        assert_eq!(tag(&ControlMessage::TakeOver), 24);
+        assert_eq!(tag(&ControlMessage::TakenOver { by: String::new() }), 25);
+    }
+
     /// A full batch must fit in a single QUIC datagram (conservative 1200 B).
     #[test]
     fn full_pen_batch_fits_in_a_datagram() {
