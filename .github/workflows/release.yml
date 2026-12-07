@@ -27,9 +27,9 @@ jobs:
             bundles: nsis
           - os: macos-latest
             bundles: app,dmg
-          # The oldest supported runner, so the AppImage runs on older
-          # distributions too (glibc).
-          - os: ubuntu-22.04
+          # The PipeWire bindings need PipeWire headers newer than Ubuntu
+          # 22.04's, so the AppImage needs a 2024 or newer distribution.
+          - os: ubuntu-24.04
             bundles: appimage,deb
     runs-on: ${{ matrix.os }}
     steps:

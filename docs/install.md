@@ -35,7 +35,8 @@ Intel Macs aren't covered by the alpha builds yet.
 
 ### Linux
 Download `Inkbridge_<version>_amd64.AppImage`, make it executable (`chmod +x`) and start it, or
-install the `.deb` package on Debian and Ubuntu.
+install the `.deb` package on Debian and Ubuntu. Both need a distribution from 2024 or newer (for
+example Ubuntu 24.04, Debian 13 or Fedora 40), with PipeWire.
 
 - On Wayland, the desktop asks once to share the screen and control the pointer: allow it.
 - Without setup, the pen works as a mouse. For pressure and tilt, run the one-time setup from the
