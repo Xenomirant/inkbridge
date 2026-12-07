@@ -94,6 +94,58 @@ fn tether_address() -> Option<std::net::IpAddr> {
         .find(std::net::IpAddr::is_ipv4)
 }
 
+/// Who listens on the USB cable. Its port can be bound once, and the home
+/// screen's wait ([`Client::wait_usb`]) holds it most of the time: a tap
+/// on a computer stops that wait first, so the tap's own listener gets the
+/// port and the computer's next dial reaches the connection that takes
+/// over, not the wait, which would decline.
+#[derive(Debug)]
+struct CableTurn {
+    slot: Mutex<()>,
+    taps: tokio::sync::watch::Sender<u64>,
+}
+
+impl CableTurn {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(()),
+            taps: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    /// For a wait the app started on its own: changes when the user taps
+    /// a computer from now on.
+    fn taps(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.taps.subscribe()
+    }
+
+    /// The cable, once whoever listens there is done.
+    fn take(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A tap: stops a wait the app started on its own, then takes the
+    /// cable.
+    fn claim(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.taps.send_modify(|n| *n = n.wrapping_add(1));
+        self.take()
+    }
+}
+
+/// Ends when `taps` sees a tap (or never, without one to watch).
+async fn tapped(taps: Option<tokio::sync::watch::Receiver<u64>>) {
+    match taps {
+        Some(mut taps) => {
+            if taps.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The app's settings, the same on every client.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -122,6 +174,7 @@ pub struct Client {
     tether: fn() -> Option<std::net::IpAddr>,
     /// Which paired computer waiting for USB listens for next.
     turn: AtomicUsize,
+    cable_turn: CableTurn,
 }
 
 impl std::fmt::Debug for Client {
@@ -234,7 +287,10 @@ impl Client {
         pair: bool,
         screen: ClientScreen,
     ) -> Result<Arc<Session>, InkbridgeError> {
-        let session = self.race(&code, pair, screen, Duration::from_secs(8), true)?;
+        let session = {
+            let _cable = self.cable_turn.claim();
+            self.race(&code, pair, screen, Duration::from_secs(8), true)?
+        };
         self.connected(&code, &session);
         Ok(session)
     }
@@ -247,14 +303,20 @@ impl Client {
     pub fn wait_usb(&self, screen: ClientScreen, timeout_ms: u32) -> Option<Arc<Session>> {
         let wait = Duration::from_millis(u64::from(timeout_ms));
         let started = std::time::Instant::now();
+        let taps = self.cable_turn.taps();
         let hosts = self.paired_hosts();
-        if !hosts.is_empty() {
+        let cable = self.cable_turn.take();
+        // A tap while this waited for the cable: it goes first.
+        let tapped = taps.has_changed().unwrap_or(true);
+        if !hosts.is_empty() && !tapped {
             let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
-            if let Ok(session) = self.cable(&host.code, false, screen, wait, false) {
+            let left = wait.saturating_sub(started.elapsed());
+            if let Ok(session) = self.cable(&host.code, false, screen, left, false, Some(taps)) {
                 self.connected(&host.code, &session);
                 return Some(session);
             }
         }
+        drop(cable);
         // Don't let a caller's loop spin when there is no cable link or
         // listening fails at once.
         std::thread::sleep(wait.saturating_sub(started.elapsed()));
@@ -285,14 +347,20 @@ impl Client {
             // Another tablet took the computer over: getting it back is the
             // user's call.
             _ if current.taken_over() => None,
-            Some(code) if !current.is_connected() => self
-                .race(&code, false, screen, wait, false)
-                .ok()
-                .map(|s| (code, s)),
-            Some(code) if !current.host().usb && self.link != UsbLink::None => self
-                .cable(&code, false, screen, wait, false)
-                .ok()
-                .map(|s| (code, s)),
+            Some(code) if !current.is_connected() => {
+                let _cable = self.cable_turn.take();
+                let left = wait.saturating_sub(started.elapsed());
+                self.race(&code, false, screen, left, false)
+                    .ok()
+                    .map(|s| (code, s))
+            }
+            Some(code) if !current.host().usb && self.link != UsbLink::None => {
+                let _cable = self.cable_turn.take();
+                let left = wait.saturating_sub(started.elapsed());
+                self.cable(&code, false, screen, left, false, None)
+                    .ok()
+                    .map(|s| (code, s))
+            }
             _ => None,
         };
         if let Some((code, session)) = better {
@@ -336,6 +404,7 @@ impl Client {
             link,
             tether: tether_address,
             turn: AtomicUsize::new(0),
+            cable_turn: CableTurn::new(),
         }))
     }
 
@@ -415,7 +484,8 @@ impl Client {
     }
 
     /// The USB cable only. Fails at once, without starting a runtime, when
-    /// there is no cable link.
+    /// there is no cable link. Stops listening when `taps` sees a tap.
+    /// The caller holds the cable ([`CableTurn`]).
     fn cable(
         &self,
         code: &str,
@@ -423,17 +493,18 @@ impl Client {
         screen: ClientScreen,
         wait: Duration,
         take_over: bool,
+        taps: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
         let cable = self.cable_link().ok_or_else(InkbridgeError::no_cable)?;
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
-        let (keep, connection) = runtime.block_on(listen_cable(
-            Some(cable),
-            &identity,
-            offer.fingerprint,
-            wait,
-        ))?;
+        let (keep, connection) = runtime.block_on(async {
+            tokio::select! {
+                listened = listen_cable(Some(cable), &identity, offer.fingerprint, wait) => listened,
+                () = tapped(taps) => Err(InkbridgeError::no_cable()),
+            }
+        })?;
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
         Session::establish(
             runtime,
@@ -773,6 +844,41 @@ mod tests {
             secret: PairingSecret::random(),
         }
         .to_uri()
+    }
+
+    /// A tap on a computer stops the home screen's wait for the cable at
+    /// once and gets the cable next; a wait that was about to listen sees
+    /// the tap and doesn't.
+    #[test]
+    fn a_tap_stops_the_wait_for_the_cable_and_goes_first() {
+        let turn = Arc::new(CableTurn::new());
+        let waiter = std::thread::spawn({
+            let turn = turn.clone();
+            move || {
+                let taps = turn.taps();
+                let _cable = turn.take();
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let started = std::time::Instant::now();
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        () = tapped(Some(taps)) => {}
+                    }
+                });
+                started.elapsed()
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let late = turn.taps();
+        let started = std::time::Instant::now();
+        let cable = turn.claim();
+        assert!(started.elapsed() < Duration::from_secs(2), "the tap waited");
+        assert!(
+            waiter.join().unwrap() < Duration::from_secs(2),
+            "the wait went on"
+        );
+        drop(cable);
+        assert!(late.has_changed().unwrap(), "a later wait sees the tap");
     }
 
     #[test]
