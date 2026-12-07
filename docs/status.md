@@ -97,6 +97,13 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   frame spends in the decoder from about 60 ms to 15 ms. It also holds a low-latency Wi-Fi lock while
   the pad is shown. `adb logcat -s Inkbridge:D InkbridgeVideo:D` prints the overlay figures and decode
   times.
+  Some decoders refuse one of these latency keys and fail to start (a Samsung Tab S9 FE+ refuses the
+  operating rate with NO_MEMORY, reported by a contributor). The app then drops one key at a time
+  (operating rate, then the Qualcomm keys, then low latency). When the same decoder needs the same
+  plainer format twice in a row, later starts begin with it. A warning under the `InkbridgeVideo`
+  tag names the decoder and the format whenever it starts without the full tuning, and another
+  when the decoder is software-only. If no format starts, the pad says so and retries after 0.5-4 s.
+  Not yet checked on a device that refuses a key.
 - **Choosing a display:** from the tablet, the "Screen" button (shown when the computer has more
   than one display) lists them and switches live: the host restarts capture on the chosen display,
   moves the pen there and sends the new region. On the host, `--list-displays` numbers the displays

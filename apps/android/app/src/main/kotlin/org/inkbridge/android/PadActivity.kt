@@ -74,14 +74,18 @@ class PadActivity : ComponentActivity() {
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
-    /** Status text in the normal colour, or as a warning. */
+    /** The warning on show, so a repeated one (every tick) doesn't undim the controls while drawing. */
+    private var shownWarning: String? = null
+
+    /** Status text in the normal colour, or as a warning that brings the controls back once. */
     private fun status(text: String, warning: Boolean = false) {
         info.text = text
         info.setTextColor(if (warning) Ui.WARNING else Ui.TEXT)
-        if (warning) {
+        if (warning && text != shownWarning) {
             info.removeCallbacks(showControls)
             showControls.run()
         }
+        shownWarning = if (warning) text else null
     }
     private var ticks = 0
 
@@ -127,12 +131,14 @@ class PadActivity : ComponentActivity() {
                 "${host.name} · ${"%.1f".format(s.rttUs().toDouble() / 1000.0)} ms"
             }
             // On screen: the short form; tap it for every figure.
+            val problem = decoder?.problem
             status(
-                if (detailed || !s.hasVideo()) {
-                    full
-                } else {
-                    "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
-                }
+                when {
+                    problem != null -> "${host.name} · $problem"
+                    detailed || !s.hasVideo() -> full
+                    else -> "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
+                },
+                warning = problem != null
             )
             lastFigures = full
             if (++ticks % 8 == 0) android.util.Log.d("Inkbridge", lastFigures.substringAfter(" · "))
