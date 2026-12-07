@@ -95,44 +95,83 @@ class VideoDecoder(private val session: Session, private val surface: Surface) {
     }
 
     private fun create(w: Int, h: Int): MediaCodec {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
-            // Some hardware decoders assume a 1920x1080 landscape limit unless
-            // told the picture size, and refuse to start for taller pictures.
-            setInteger(MediaFormat.KEY_MAX_WIDTH, w)
-            setInteger(MediaFormat.KEY_MAX_HEIGHT, h)
-            // Run the decoder at full speed instead of pacing it to the
-            // frame rate, and hand frames out in decode order at once
-            // (the stream has no reordering). The vendor keys are Qualcomm's;
-            // other decoders ignore them.
-            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-            setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-            setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
+        val name = decoderName(w, h)
+        // Hardware decoders are picky about which latency keys they accept:
+        // the same format that starts one decoder fails on another (some
+        // refuse KEY_OPERATING_RATE and fail start() with NO_MEMORY). Try
+        // the tuned formats first and fall back to plainer ones; the first
+        // start wins.
+        var failure: Exception? = null
+        for ((label, format) in formats(w, h)) {
+            val codec = if (name != null) {
+                MediaCodec.createByCodecName(name)
+            } else {
+                MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            }
+            try {
+                Log.i(TAG, "decoder ${codec.name} for ${w}x$h ($label)")
+                codec.configure(format, surface, null, 0)
+                codec.start()
+                Log.i(TAG, "started with $label")
+                return codec
+            } catch (e: MediaCodec.CodecException) {
+                failure = e
+                giveUp(codec, label, e)
+            } catch (e: IllegalStateException) {
+                failure = e
+                giveUp(codec, label, e)
+            } catch (e: IllegalArgumentException) {
+                failure = e
+                giveUp(codec, label, e)
+            }
         }
-        // Some chips have a separate low-latency decoder that the default
-        // choice skips; ask for one that supports the feature.
+        throw failure ?: error("no H.264 decoder format variant started")
+    }
+
+    /** A failed configure/start still holds a hardware instance: let it go. */
+    private fun giveUp(codec: MediaCodec, label: String, e: Exception) {
+        Log.w(TAG, "$label failed to start: ${e.javaClass.simpleName}")
+        runCatching { codec.release() }
+    }
+
+    /** Some chips have a separate low-latency decoder the default choice skips. */
+    private fun decoderName(w: Int, h: Int): String? {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         val lowLatency = runCatching {
             val wanted = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency, true)
             }
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(wanted)
+            list.findDecoderForFormat(wanted)
         }.getOrNull()
-        val decoder = if (lowLatency != null) {
-            MediaCodec.createByCodecName(lowLatency)
-        } else {
-            MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        }
-        Log.i(TAG, "decoder ${decoder.name} for ${w}x$h")
-        var started = false
-        try {
-            decoder.configure(format, surface, null, 0)
-            decoder.start()
-            started = true
-        } finally {
-            if (!started) decoder.release() // a failed decoder still holds a hardware instance
-        }
-        return decoder
+        return lowLatency ?: list.findDecoderForFormat(
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+        )
+    }
+
+    /** Format variants, latency-tuned first. */
+    private fun formats(w: Int, h: Int): List<Pair<String, MediaFormat>> {
+        fun format(lowLatency: Boolean, operatingRate: Boolean, vendor: Boolean) =
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
+                // Some hardware decoders assume a 1920x1080 landscape limit
+                // unless told the picture size, and refuse to start for
+                // taller pictures.
+                setInteger(MediaFormat.KEY_MAX_WIDTH, w)
+                setInteger(MediaFormat.KEY_MAX_HEIGHT, h)
+                if (lowLatency) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                if (operatingRate) setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                // Vendor extension keys; other decoders ignore them.
+                if (vendor) {
+                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
+                }
+            }
+        return listOf(
+            "latency-tuned" to format(true, true, true),
+            "no-vendor-keys" to format(true, true, false),
+            "no-operating-rate" to format(true, false, false),
+            "plain" to format(false, false, false)
+        )
     }
 
     /** Hands data to the decoder; false if it had no room. */
