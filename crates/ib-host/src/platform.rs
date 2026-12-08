@@ -130,7 +130,8 @@ pub fn raise_thread_priority() {
 
 /// The screen capture backend for a new tablet session showing `display`
 /// (`None`: the main one): on Wayland the extra screen's own stream, or the
-/// portal stream granted at startup, otherwise the OS default.
+/// portal stream granted at startup, which every session on the main
+/// display shares; otherwise the OS default.
 pub fn capture_source(
     display: Option<u64>,
 ) -> Result<Box<dyn ib_capture::ScreenSource>, ib_capture::CaptureError> {
