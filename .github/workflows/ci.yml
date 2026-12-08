@@ -162,7 +162,11 @@ jobs:
           xcodegen
           xcodebuild -project Inkbridge.xcodeproj -scheme Inkbridge \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
-      # In the first iPad simulator of the newest iOS on the runner.
+      - name: Simulator choice tests
+        working-directory: apps/ios
+        run: ./pick-simulator-test.sh
+      # In the first iPad simulator of the newest iOS that the runner's
+      # default Xcode can run.
       - name: Unit tests
         working-directory: apps/ios
         run: ./test.sh

@@ -27,3 +27,7 @@ Unit tests for the app's pure parts (`InkbridgeTests`) run in an iPad simulator,
 ./test.sh                                    # the first iPad simulator of the newest iOS
 INKBRIDGE_SIMULATOR="iPad (A16)" ./test.sh   # or a name or UDID from `xcrun simctl list`
 ```
+
+`simctl` also lists simulator runtimes that came with other installed Xcodes, so `./test.sh` skips
+runtimes newer than the selected Xcode's iOS Simulator SDK. `./pick-simulator-test.sh` checks that
+choice (it needs only `jq`).
