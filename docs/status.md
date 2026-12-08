@@ -381,17 +381,16 @@ ADR-0013, as before. On, the limit is 2 unless set.
   A host stop also drops a screen still being made. Tested on the fake backend with a create that
   waits. One whose display was taken (its extra
   screen) or is gone moves to the main display, restarts its capture there and sends the new list.
-  It is never closed for this. One without a picture tries again (the main display's one stream may
-  be free now) and sets up touch for the picture. Nothing watches for displays plugged in or out:
+  It is never closed for this. One without a picture tries again (its capture may work now) and
+  sets up touch for the picture. Nothing watches for displays plugged in or out:
   an unplugged display is noticed at the next change by another session, or when the tablet
   chooses again.
 - Without a hardware encoder, while two software encoders run, the one that started later gets a
   1280×720 pixel budget and 30 fps (decision 6). A pipeline keeps its place when it rebuilds its
   encoder for a new region, and a reduced one goes back to the full size and 60 fps within a second
   once it runs alone. Hardware encoders are not limited.
-- Linux on Wayland: one session at a time captures the main portal stream. A second session on the
-  main display has no picture until it chooses another display (the extra screen) or the first
-  leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
+- Linux on Wayland: every session may show the main display (step 6, below). On X11 each session
+  captures on its own.
 - Session problems (screen capture, software encoder) are kept per session: the status shows one
   while any session has it, and a session clears only its own, when its capture works again or it
   ends.
@@ -413,12 +412,38 @@ defaults; a session whose capture takes long to open while another tablet connec
 Ping; a message that arrives in two parts with a display change in between; on a fake display
 model, a choice resolved by id after a display was unplugged, a taken extra screen moving the
 other tablet to the main display (also when making the new one fails, and before the taker's
-capture opens), and on a main display of one stream, touch and the picture following when the
-first tablet leaves or chooses another display; a reduced software encoder full again once alone;
+capture opens), and touch following the picture when a tablet without one chooses another display
+or tries again after another tablet left; a reduced software encoder full again once alone;
 one tablet's capture problem listed while the other has a picture, until its own session ends.
 Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
+
+Step 6 done: the Wayland main display is shared (ADR-0014 decision 9). The portal gives the host
+one stream of it. Every session showing the main display reads it through one
+`ib_capture::SharedSource` (`ib-capture/src/shared.rs`), which wraps any `ScreenSource`:
+- One capture, opened when the first session starts and dropped with the last. It captures the
+  rectangle around every session's region, so a session alone gets exactly its own region, as
+  before.
+- The newest frame is kept behind an `Arc`, with no queue. Each session cuts its own region out of
+  it on its own video thread, at its own pace. A session busy encoding misses frames and then gets
+  the newest one, and holds up no other.
+- No thread of its own: the session that waits for a frame while no other reads pulls it for all.
+  A frame passes no extra thread. A session alone takes the frame without a copy. With two, each
+  copies its region (one more copy per frame and session, not measured yet).
+- A session that starts while two others read gets the newest frame at once, also on a still
+  screen. One that joins a single session waits for the next change (moving the pen moves the
+  cursor, which is drawn into the frames).
+- The portal stream itself stays granted for the whole run (it also carries the no-setup pointer).
+  While no session shows the main display, PipeWire's thread copies nothing out of it.
+X11 is unchanged: each session captures on its own. Tested with fake and pattern screens: two
+consumers each get their own region, a consumer alone gets the frames without a copy, a slow
+consumer gets the newest frame, a long wait holds up no one, a consumer that moves, the source
+closing with the last consumer and opening again, and on loopback two tablets on one shared fake
+capture (both get frames, one capture open at a time, closed after both left). Not compiled here
+(macOS): the PipeWire and Wayland glue (`ib-capture/src/pipewire.rs`, `ib-host/src/wayland.rs`),
+which CI builds. Not checked on a real GNOME desktop yet: run `--self-test` (its capture now goes
+through the shared source) and two tablets on the main display.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with

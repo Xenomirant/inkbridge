@@ -53,7 +53,7 @@ inkbridge/
 │   ├── ib-protocol/           # wire types, versioning, codecs (no I/O)
 │   ├── ib-transport/          # QUIC endpoints, discovery (mDNS), pairing, link selection
 │   ├── ib-session/            # session state machine; glues streams together; platform-agnostic
-│   ├── ib-capture/            # trait ScreenSource + backends (cfg-gated)
+│   ├── ib-capture/            # trait ScreenSource + backends (cfg-gated), SharedSource fan-out
 │   ├── ib-encode/             # trait VideoEncoder + backends (MF / VideoToolbox / VA-API / software)
 │   ├── ib-inject/             # trait PenSink + backends (Windows / macOS / Linux tiers)
 │   ├── ib-geometry/           # coordinate mapping, multi-monitor, rotation, aspect fitting
@@ -117,8 +117,12 @@ inkbridge/
 - Each session runs on a task of its own, with its own capture and encoder. Without a hardware
   encoder, while two software encoders run, the one that started later gets a 1280×720 pixel budget
   and 30 fps ([ADR-0014](adr/0014-several-tablets.md), decision 6), and the full ones again once it
-  runs alone. On Linux with Wayland one session at a time captures the main display, as the portal
-  gives one stream of it.
+  runs alone. On Linux with Wayland the portal gives one stream of the main display, and every
+  session showing it reads that stream through one `ib_capture::SharedSource` (ADR-0014 step 6): one
+  capture, opened with the first session and dropped with the last, capturing the rectangle around
+  the sessions' regions. The newest frame is shared by `Arc`, with no queue, and each session cuts
+  its own region at its own pace. The session waiting for a frame while no other reads pulls it for
+  all, so a frame passes no extra thread, and a session alone gets it without a copy.
 
 ### 5.4 Tablet client (`apps/android`)
 - Kotlin + Jetpack Compose UI; **SurfaceView** with `MediaCodec` low-latency decode (`KEY_LOW_LATENCY`), presented as soon as decoded.

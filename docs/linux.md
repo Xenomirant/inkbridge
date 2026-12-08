@@ -78,15 +78,14 @@ other tablets' sessions and the pen go on. Needs no driver and no private interf
 ## Several tablets at once
 
 With the host setting "Several tablets at once" (ADR-0014), each tablet has its own session. On
-Wayland the portal gives the host one stream of the main display, which one capture reads at a time,
-so one session at a time shows the main display. On X11 every session captures the main display on
-its own, as on macOS and Windows, and the rest of this section doesn't apply. A second tablet whose
-session starts there gets no picture (its pen still works) until it chooses "Use this tablet as an
-extra screen", or the first tablet leaves or chooses another display. There is one extra screen: a tablet that asks for it
-takes it, and the tablet that had it moves to the main display (without a picture there while
-another tablet shows it). Sharing the main display's frames between sessions comes later (ADR-0014
-step 6), as do a portal token per tablet and a uinput pair per extra screen for two extra screens
-(step 7).
+Wayland the portal gives the host one stream of the main display. Every tablet that shows the main
+display reads that one stream: one capture, opened when the first tablet starts there and dropped
+with the last, keeps the newest frame, and each tablet cuts its own part out of it at its own pace
+(`ib-capture/src/shared.rs`). A tablet alone there costs what it did before. With two, each copies
+its part of every frame it takes. On X11 every session captures the main display on its own, as on
+macOS and Windows. There is one extra screen: a tablet that asks for it takes it, and the tablet
+that had it moves to the main display. A portal token per tablet and a uinput pair per extra screen
+for two extra screens come later (ADR-0014 step 7).
 
 ## Hardware encoding (VA-API)
 
