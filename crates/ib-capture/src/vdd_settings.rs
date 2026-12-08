@@ -221,8 +221,7 @@ pub fn strays(monitors: &[Monitor], own: Option<u32>) -> Vec<u32> {
 /// desktop by moving monitors, and the pen and capture of the other tablet
 /// would then point at the old place). Further places, which [`MONITORS`]
 /// doesn't use, go right of everything (`real` and the other extra
-/// screens, `virtual_`). Provisional: the maintainer has not chosen the
-/// placement yet.
+/// screens, `virtual_`). ADR-0014 decision 10.
 pub fn place(index: usize, real: &[Region], virtual_: &[Region], width: u32) -> (i32, i32) {
     let right = |all: &mut dyn Iterator<Item = &Region>| {
         all.map(|r| i64::from(r.x) + i64::from(r.width))

@@ -1368,8 +1368,9 @@ mod mac {
     /// An extra screen per tablet, each with its tablet's own serial
     /// ([`mac_serial`]), so macOS keeps each tablet's arrangement.
     ///
-    /// No guard against FB17797423 (ADR-0014 step 7): whether to build one,
-    /// and how, is open for the maintainer.
+    /// No guard against FB17797423 (ADR-0014 decision 10): the ignored
+    /// test `each_of_two_virtual_displays_shows_its_own_after_one_comes_back`
+    /// in `ib-capture` checks for it on a real Mac.
     pub struct Backend;
 
     struct Screen {

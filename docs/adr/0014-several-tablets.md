@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8, decision 8, the shared part of step 7, its Windows part and macOS serials done, step 7 on Linux built but not yet compiled or tried on GNOME, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8, decision 8, and step 7 on macOS and Windows done, step 7 on Linux built but not yet compiled or tried on GNOME, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -176,25 +176,21 @@ Steps, each one approvable on its own:
 7. **Two extra screens.** Shared part done: the display model keeps an extra screen per tablet, up
    to `DisplayBackend::max_screens` and the session limit, and makes each for a `Slot` (place and
    tablet). A place has one screen at a time: a new one there waits until the last one is gone from
-   the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use (built
-   for now: it takes that of a tablet not in session, else the one held longest). Windows done:
+   the OS. Which screen a tablet takes when every one is in use follows decision 10. Windows done:
    two VDD monitors, one per tablet, placed right and left of the computer's monitors, held by the
    host's extra screens rather than judged by being on the desktop, and an older install moved over
-   by one reload (not yet checked on the PC). Per OS still to
-   do: macOS: serial per tablet (done: from the fingerprint, one per tablet and kind), and a guard
-   against FB17797423 (restart the other capture after a virtual display comes or goes, check the
-   first frame size). The guard is not built. The forum thread says the bug hits a stream started
-   after the change, so a restart may cause it, and the frame keeps the size the stream was set
-   to, so the size can't show it. Open for the maintainer. Linux built, not yet
-   compiled or tried on GNOME (CI and a GNOME run confirm it): a token file per tablet, a portal
-   session per extra screen, and a uinput pen and touchscreen per extra screen with product ids
-   per place (`494b:0005`/`0006`, then `0007`/`0008`, …), freed when the screen goes and on exit,
-   each mapped to its own monitor once when a tablet shows it, on a thread of its own. Hand-over
-   only switches pairs. Remapping one pair at each hand-over would start `gdbus` and `gsettings`
-   on the pen thread and, since GNOME applies the setting later, put the start of a stroke on the
-   other display. Open on Linux, for the maintainer (built for now as said): at most 8 extra
-   screens, a screen's devices freed at the next display change after it goes, and an older
-   host's shared token moved to the first tablet that asks.
+   by one reload (not yet checked on the PC). macOS done: a serial per tablet (from the
+   fingerprint, one per tablet and kind). There is no guard against FB17797423 (decision 10). The
+   forum thread says the bug hits a stream started after the change, so restarting the other
+   capture may cause it, and the frame keeps the size the stream was set to, so the size can't
+   show it. An ignored hardware test checks for it. Linux built, not yet compiled or tried on GNOME
+   (CI and a GNOME run confirm it): a token file per tablet, a portal session per extra screen, and
+   a uinput pen and touchscreen per extra screen with product ids per place (`494b:0005`/`0006`,
+   then `0007`/`0008`, …), freed at the next display change after the screen goes and on exit, each
+   mapped to its own monitor once when a tablet shows it, on a thread of its own. Hand-over only
+   switches pairs. Remapping one pair at each hand-over would start `gdbus` and `gsettings` on the
+   pen thread and, since GNOME applies the setting later, put the start of a stroke on the other
+   display.
 8. **Optional, later minor:** tell the tablet without the pen that the pen is on the other tablet,
    so it hides its local ink and shows a hint. Only to clients that speak that minor. Done:
    protocol 0.7 `PenElsewhere`, sent at hand-over (`docs/protocol.md`).
@@ -225,20 +221,24 @@ Consequences if accepted:
 8. **An idle tablet:** a tablet whose pen hasn't touched or hovered for a few seconds streams at a
    lower frame rate while another tablet's pen is in use, and goes back to full rate at its first
    touch or hover. The tablet being drawn on keeps the encoder nearly to itself. Built
-   (`ib-host/src/idle.rs`): idle after 3 s, then 30 fps, full rate again from the next frame.
-   Provisional, for the maintainer: the 3 s, the 30 fps, and that a hover counts as use also when
-   that tablet doesn't get the pen, while finger gestures don't.
+   (`ib-host/src/idle.rs`): idle after 3 s, then 30 fps, full rate again from the next frame. A
+   hover counts as use also when that tablet doesn't get the pen. Finger gestures don't count.
 9. **Linux main display (step 6):** built. One portal stream, shared by every tablet that mirrors
    the main display, each with its own crop.
 10. **An extra screen per tablet (step 7):** built on macOS, Windows and Linux (Linux not yet
-    compiled or tried on GNOME, see step 7). Windows: the virtual
-    display driver is installed with two monitors, and an existing install is moved over with one
-    driver reload, which Windows logs once as a user-mode driver crash. Linux: one consent dialog
-    per tablet the first time, each tablet with its own restore token.
+    compiled or tried on GNOME, see step 7). When every extra screen is in use, a tablet that asks
+    takes that of a tablet not in session first, else that of the tablet whose pen was used
+    longest ago, in the order of decision 2. macOS: two screens with no guard against FB17797423.
+    Windows: the virtual display driver is installed with two monitors, and an existing install is
+    moved over with one driver reload, which Windows logs once as a user-mode driver crash. The
+    first extra screen goes right of the computer's monitors, the second left of them. Linux: one
+    consent dialog per tablet the first time, each tablet with its own restore token. An older
+    host's shared token goes to the first tablet that asks. Up to 8 extra screens. A gone screen's
+    uinput pen and touchscreen are freed at the next display change. Two virtual monitors on GNOME
+    50 are checked after merging, while the setting stays off by default (decision 7).
 11. **The tablet without the pen (step 8):** told, in a later protocol minor, that the pen is on the
-    other tablet, so it hides its local ink. Built with "elsewhere" meaning that another tablet holds
-    the pen, also after its pen lifted, not only while its stroke runs. That meaning is provisional,
-    for the maintainer.
+    other tablet, so it hides its local ink. "Elsewhere" means that another tablet holds the pen,
+    also after its pen lifted, not only while its stroke runs.
 
 ## Claims to verify before building
 
@@ -257,7 +257,9 @@ Claims in the three studies to verify before building, weakest first:
   more virtual displays, after one is removed and added again, a *new* `SCStream` may show another
   virtual display, although its filter names the right one, and the picture is clipped to the
   filter's size. Only removing every virtual display and adding them again cleared it.
-  Nothing there says whether a stream that keeps running is hit.
+  Nothing there says whether a stream that keeps running is hit. The ignored test
+  `each_of_two_virtual_displays_shows_its_own_after_one_comes_back` (`ib-capture`) checks it: two
+  displays, one removed and added again, then a new capture of each. Not run yet.
 - **NVENC session cap.** The studies give "well above 2", "8, I believe" and "12 (SDK 13.1)". All
   exceed 2, but check two concurrent sessions on the RTX 5060 with the installed driver.
 - **Mirroring the same display twice.** Two ScreenCaptureKit streams were confirmed for *different*
@@ -271,8 +273,9 @@ Claims in the three studies to verify before building, weakest first:
 - **Portal path "the arbiter switches the target stream" (input study).** On virtual streams the
   portal refuses every absolute position today (#2077, `docs/linux.md`). This only works for real
   monitors.
-- **GNOME with two virtual-monitor sessions.** Unverified on GNOME 50. A test item before step 7.
-  Step 7 on Linux was built before this check, so it is still to do before that step counts as done.
+- **GNOME with two virtual-monitor sessions.** Unverified on GNOME 50. Step 7 on Linux was built
+  before this check. It is checked after merging (decision 10), and step 7 on Linux counts as done
+  only then.
 - **VDD monitor count.** "No hard cap" rests on reading `Driver.cpp` at 25.7.23 and a third-party
   "1–5". Also unchecked: whether two monitors with one shared EDID and mode list keep both tablets'
   shapes, and how the reload affects an existing arrangement.

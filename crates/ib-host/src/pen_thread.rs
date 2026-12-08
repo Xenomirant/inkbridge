@@ -458,8 +458,8 @@ impl PenThread {
     /// Tells each watching session whether another session holds the pen.
     ///
     /// "Elsewhere" means another session holds the pen, also after its pen
-    /// lifted or left range, not only while its stroke runs. That meaning
-    /// is provisional: the maintainer has not chosen between the two yet.
+    /// lifted or left range, not only while its stroke runs (ADR-0014
+    /// decision 11).
     fn tell_where_the_pen_is(&mut self) {
         let held = self.holder.is_some();
         if let Some((_, src)) = &mut self.holder {

@@ -41,8 +41,7 @@ the tablet holding it leaves. It is sent at hand-over, never with a sample. A se
 `false`, and a tablet that starts while another holds the pen is told at once. While `elsewhere`,
 the tablet draws no local ink (it keeps the points, so a stroke that takes the pen back shows its
 trail once `false` arrives) and may say so in its status line. Only sent to clients of 0.7 or
-later; older ones keep drawing their ink, as before. When it is sent is provisional (ADR-0014,
-decision 11): it may change to only while another tablet's stroke runs.
+later; older ones keep drawing their ink, as before.
 
 ## Running session
 - **Pen:** the client sends `PenBatch` datagrams as soon as samples arrive. Each `PenSample` has coordinates normalised to the streamed region (`0..=1`), pressure, tilt, rotation, state (`Hover`/`Contact`/`OutOfRange`), tool and buttons. Every change of state, tool or buttons is **also** sent as `ControlMessage::PenTransition` on the reliable stream, so a lost datagram can never leave the pen "stuck down". The host sanitises every sample before injecting it.

@@ -441,8 +441,8 @@ reads them before each frame (the same pacing as the reduced software encoder). 
 delivers every frame; only encoding and sending are halved. Finger gestures don't count as use.
 Tested on fake time (30 fps measured on the frames' encode times, every frame again from the
 first hover, a single tablet never held back) and on loopback with two fake tablets. Not checked
-on devices yet. The 3 s, the 30 fps and what counts as use are provisional and await the
-maintainer's choice (`IDLE_AFTER`, `IDLE_FPS` and `counts_as_use` in `idle.rs`).
+on devices yet. The 3 s, the 30 fps and what counts as use (`IDLE_AFTER`, `IDLE_FPS` and
+`counts_as_use` in `idle.rs`) are the maintainer's choice (2026-12-08).
 
 Step 8 done (decision 11): protocol 0.7 adds `PenElsewhere`. The pen thread tells each session of a
 0.7 tablet whether another session holds the pen, after the input that moved it, and only when that
@@ -456,9 +456,8 @@ release on the MacBook. Tested with simulated tablets in the pen thread (told on
 holder first, after the taking sample is injected, a tablet starting while another holds the pen
 told at once), on loopback (two 0.7 tablets told at hand-over, a 0.6 app never), in the core (a fake
 computer saying the pen is elsewhere and back), and the apps' rules in unit tests. Not checked yet
-on two real tablets. What "elsewhere" means (another tablet holds the pen, not only while its
-stroke runs) is provisional and awaits the maintainer's choice (`tell_where_the_pen_is` in
-`pen_thread.rs`).
+on two real tablets. "Elsewhere" means that another tablet holds the pen, not only while its
+stroke runs (`tell_where_the_pen_is` in `pen_thread.rs`), as the maintainer chose (2026-12-08).
 
 Step 6 done: the Wayland main display is shared (ADR-0014 decision 9). The portal gives the host
 one stream of it. Every session showing the main display reads it through one
@@ -514,8 +513,11 @@ tablet and kind, taken from the fingerprint (`mac_serial`), so macOS keeps each 
 arrangement, and the second one is named "Inkbridge tablet 2". A screen can't be reshaped for
 another tablet, as its serial is the old tablet's: the tablet taking it gets a new one, made once
 the old one is gone. The old shared serials (1 and 2) are no longer used, so each tablet's first
-extra screen after the update starts at macOS's default place. Not built: the guard against
-FB17797423 (see ADR-0014, step 7). Whether to build it awaits the maintainer's choice. Tested on the fake backend: two tablets with an extra screen
+extra screen after the update starts at macOS's default place. Two screens with no guard against
+FB17797423, as the maintainer chose (ADR-0014 decision 10). The ignored test
+`each_of_two_virtual_displays_shows_its_own_after_one_comes_back` (`ib-capture`) makes two virtual
+displays, removes and adds one again, captures each anew and moves the pointer onto each in turn:
+each capture must change only with the pointer on its own display. Not run yet. Tested on the fake backend: two tablets with an extra screen
 each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
 flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
 renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use (the pen used longest ago losing its screen), the session limit capping the screens, routes per screen
@@ -525,8 +527,8 @@ Step 7 on Windows (2026-12-08): the backend makes two extra screens (`max_screen
 monitor of the Virtual Display Driver, which is installed with two monitors. The slot's place picks
 a free monitor (its own by number first) and where it goes: the first right of the computer's
 monitors, the second left of them. Each touches only the computer's monitors, so one coming, going
-or turning never moves the other, as Windows closes gaps in the desktop by moving monitors. This
-placement (`vdd_settings::place`) is provisional and awaits the maintainer's choice.
+or turning never moves the other, as Windows closes gaps in the desktop by moving monitors
+(`vdd_settings::place`, ADR-0014 decision 10).
 Dropping a screen detaches only its own monitor. The host keeps the monitors its screens hold under
 one lock, so two screens made at once can't pick the same monitor, and a monitor Windows put on the
 desktop by itself counts as free. If showing a monitor fails, it is detached again. An older
@@ -550,7 +552,9 @@ the connector each one adds (`gnome::added_virtual`, one monitor added at a time
 dialog), and the mapper thread maps each place's pair onto its monitor and the main pair onto the
 primary one, never on the pen thread. A place whose screen is gone is not mapped again. Off GNOME
 (no Mutter display config) the host doesn't wait for a connector. The cap of 8, freeing at the next
-display change and where the old token goes are provisional and await the maintainer's choice.
+display change and where the old token goes are the maintainer's choice (ADR-0014 decision 10).
+Two virtual-monitor sessions on GNOME 50 are checked after merging, while "Several tablets at once"
+stays off by default.
 Tested with fakes on every OS: token files per tablet and the old token's hand-over, product ids per
 place, routing per screen in the Linux sink (pen and fingers to the place's devices, keys and
 scrolling to the main ones), reuse and freeing per place, devices that can't be made, the mapping
