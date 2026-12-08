@@ -112,7 +112,9 @@ inkbridge/
   (removing it can take a while, and another thread may do it), and a new screen goes to a free
   place whose last screen is gone first. Within that number no tablet's screen is taken by another.
   When every one is in use, a tablet that asks takes one: that of a tablet not in session first,
-  else the one held longest. It changes hands once it was reshaped or made for that tablet. The
+  else that of the tablet whose pen touched its screen longest ago (ADR-0014 decision 2's order).
+  The model reads each session's last touch, the one admission reads, only then and never on the
+  pen path. It changes hands once it was reshaped or made for that tablet. The
   Windows backend makes two, one per monitor of the Virtual Display Driver: the place picks a
   monitor that no other extra screen holds and where it goes, the first right of the computer's
   monitors and the second left of them, so one coming, going or turning never moves the other. The

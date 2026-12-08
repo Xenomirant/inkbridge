@@ -501,9 +501,11 @@ is gone comes first.
 Within that number one tablet's screen is never taken by another. Each screen has its own grace,
 remembered choice and request: of two requests from the same tablet the newer wins, other tablets'
 screens are not touched, and a host stop drops every screen, also one being made. When every
-screen is in use, a tablet that asks takes one (that of a tablet not in session first, else the one
-held longest), and the tablet that had it is told and moves to the main display, as in step 4. This
-rule is provisional: the ADR does not decide it, and it awaits the maintainer's choice.
+screen is in use, a tablet that asks takes one (that of a tablet not in session first, else that
+of the tablet whose pen touched its screen longest ago, as decision 2 orders sessions), and the
+tablet that had it is told and moves to the main display, as in step 4. Each session gives the
+display model its last pen touch (`InSession::pen_used_by`, the time admission reads), which the
+model reads only when a screen is taken.
 Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
 The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
 sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
@@ -516,7 +518,7 @@ extra screen after the update starts at macOS's default place. Not built: the gu
 FB17797423 (see ADR-0014, step 7). Whether to build it awaits the maintainer's choice. Tested on the fake backend: two tablets with an extra screen
 each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
 flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
-renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use, the session limit capping the screens, routes per screen
+renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use (the pen used longest ago losing its screen), the session limit capping the screens, routes per screen
 id, a screen that stays its tablet's made anew for the tablet taking it, and the macOS serials; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
 
 Step 7 on Windows (2026-12-08): the backend makes two extra screens (`max_screens` 2), one per

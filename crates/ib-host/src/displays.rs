@@ -17,8 +17,9 @@
 //! host serves tablets ([`Displays::set_session_limit`]). Within that, one
 //! tablet's extra screen is never taken by another. Only when every one is
 //! in use does a tablet that asks take one: that of a tablet not in
-//! session first, else the one held longest, and the tablet that had it
-//! shows the main display. That rule is provisional (see `State::to_take`).
+//! session first, else that of the tablet whose pen was used longest ago
+//! (ADR-0014 decision 2's order), and the tablet that had it shows the main
+//! display.
 
 mod memory;
 
@@ -212,10 +213,27 @@ impl Choice {
     }
 }
 
+/// When a tablet's pen last touched its screen, `None` if not yet: read
+/// by the display model only when an extra screen is taken, never on the
+/// pen path. The session's [`InSession::pen_used_by`] gives it.
+pub type LastPenUse = Arc<dyn Fn() -> Option<std::time::Instant> + Send + Sync>;
+
+/// A [`LastPenUse`] kept per tablet.
+#[derive(Clone)]
+struct PenReader(LastPenUse);
+
+impl std::fmt::Debug for PenReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PenReader").field(&(self.0)()).finish()
+    }
+}
+
 /// A tablet the display model knows.
 #[derive(Debug, Default)]
 struct Tablet {
     choice: Choice,
+    /// When its pen was last used, as its newest session reads it.
+    pen: Option<PenReader>,
     /// Its sessions running now.
     active: usize,
     /// Its sessions so far, so an old session's clean-up can't undo a
@@ -458,16 +476,26 @@ impl State {
 
     /// When every one of the first `capacity` slots is in use, the one a
     /// tablet that asks takes, and the tablet that has it: of a tablet not
-    /// in session first, else the one held longest.
-    ///
-    /// Provisional: ADR-0014 doesn't decide this rule, and the maintainer
-    /// has not chosen it yet (taking by decision 2's "pen used longest
-    /// ago", or not taking at all, are the alternatives).
+    /// in session first, else of the tablet whose pen was used longest ago
+    /// (a pen not used yet before any), as ADR-0014 decision 2 orders the
+    /// sessions. Ties go to the screen held longest.
     fn to_take(&self, capacity: usize) -> (usize, Option<Owner>) {
         (0..capacity)
             .filter_map(|s| self.holder(s).map(|(o, since)| (s, o, since)))
-            .min_by_key(|&(_, o, since)| (self.in_session(o), since))
+            .min_by_key(|&(_, o, since)| {
+                let in_session = self.in_session(o);
+                let pen = if in_session { self.last_pen(o) } else { None };
+                (in_session, pen, since)
+            })
             .map_or((0, None), |(s, o, _)| (s, Some(o)))
+    }
+
+    /// When `owner`'s pen was last used, `None` if not yet or unknown.
+    fn last_pen(&self, owner: Owner) -> Option<std::time::Instant> {
+        self.tablets
+            .get(&owner)
+            .and_then(|t| t.pen.as_ref())
+            .and_then(|p| (p.0)())
     }
 
     /// Removes the extra screen in `slot`; its tablet no longer shows it.
@@ -1272,6 +1300,14 @@ impl std::fmt::Debug for InSession {
         f.debug_struct("InSession")
             .field("run", &self.run)
             .finish_non_exhaustive()
+    }
+}
+
+impl InSession {
+    /// The session reads its pen's last use with `last`, for the rule that
+    /// takes the extra screen of the tablet whose pen was used longest ago.
+    pub fn pen_used_by(&self, last: LastPenUse) {
+        self.displays.state().tablet(self.owner).pen = Some(PenReader(last));
     }
 }
 
@@ -2812,6 +2848,42 @@ pub(crate) mod tests {
         assert_eq!(d.extra_screen(A), None);
         assert!(!d.still_shows(A, Some(a)) && d.still_shows(A, None));
         assert!(d.still_shows(B, Some(b)) && d.still_shows(C, Some(c)));
+    }
+
+    /// Every extra screen is in use by tablets in session: a tablet that
+    /// asks takes that of the tablet whose pen was used longest ago, not
+    /// the screen held longest.
+    #[test]
+    fn with_every_extra_screen_in_use_the_pen_used_longest_ago_loses_it() {
+        let (d, _os) = several(2, Duration::from_secs(60), false);
+        d.set_session_limit(3);
+        let t0 = std::time::Instant::now();
+        let pen_at = |s: Option<u64>| -> LastPenUse {
+            Arc::new(move || s.map(|s| t0 + Duration::from_secs(s)))
+        };
+        let (_, a) = d.session_started(A);
+        let (_, b) = d.session_started(B);
+        let (_, c) = d.session_started(C);
+        // A's screen is held longest, but A's pen was used last.
+        a.pen_used_by(pen_at(Some(20)));
+        b.pen_used_by(pen_at(Some(10)));
+        c.pen_used_by(pen_at(None));
+        let (told, taken) = counter();
+        let a_screen = extra_for(d, A, (1920, 1200), &taken);
+        extra_for(d, B, (2560, 1600), &taken);
+        assert!(d.extra_taken(C));
+
+        let c_screen = extra_for(d, C, (1280, 800), &taken);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        assert_eq!(d.extra_screen(B), None, "B's pen was used longest ago");
+        assert!(d.still_shows(A, Some(a_screen)) && d.still_shows(C, Some(c_screen)));
+
+        // B draws and asks again: C's pen was never used, so C's goes.
+        b.pen_used_by(pen_at(Some(30)));
+        extra_for(d, B, (2560, 1600), &taken);
+        assert_eq!(told.load(Ordering::SeqCst), 2);
+        assert_eq!(d.extra_screen(C), None, "a pen not used yet goes first");
+        assert!(d.still_shows(A, Some(a_screen)));
     }
 
     /// A host that serves one tablet at a time has one extra screen,

@@ -164,7 +164,8 @@ enum Command {
 }
 
 /// When a session's pen last touched its screen, for the rule "the pen used
-/// longest ago goes" ([`admission::admit`]). The session's datagram task
+/// longest ago goes" ([`admission::admit`], and the extra screen taken when
+/// every one is in use, [`crate::displays`]). The session's datagram task
 /// writes it, one store per batch that touches.
 #[derive(Debug)]
 struct PenUse {
@@ -1096,6 +1097,8 @@ impl Host {
         // Ends the session in the display model also when this task is
         // aborted (the host stops).
         let (shown, in_session) = self.displays().session_started(owner);
+        let pen_use = Arc::clone(&last_pen);
+        in_session.pen_used_by(Arc::new(move || pen_use.last()));
         if admitted.hello.version.minor >= ib_protocol::PEN_ELSEWHERE_MINOR {
             self.watch_pen(owner, pen);
         }
