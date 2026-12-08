@@ -79,6 +79,28 @@ pub struct Slot {
     pub owner: Owner,
 }
 
+/// The serial of `owner`'s extra screen of kind `sharp` on macOS. macOS
+/// keeps a display's arrangement by its serial, so it is the same for a
+/// tablet every time and differs between tablets and between kinds. It
+/// comes from the fingerprint, a SHA-256, whose bytes are already evenly
+/// spread: two tablets share one with a chance of 1 in 2^31. Never 0.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_serial(owner: Owner, sharp: bool) -> u32 {
+    let [a, b, c, d, ..] = owner.0;
+    let even = (u32::from_be_bytes([a, b, c, d]) & !1).max(2);
+    even | u32::from(sharp)
+}
+
+/// The name of the extra screen at place `index` on macOS, as System
+/// Settings shows it: the second one is told apart by its number.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_name(index: usize) -> String {
+    match index {
+        0 => "Inkbridge tablet".into(),
+        i => format!("Inkbridge tablet {}", i + 1),
+    }
+}
+
 /// A virtual display made for a tablet; it goes away when dropped.
 pub trait VirtualScreen: Send {
     /// Its id in [`DisplayBackend::list`] (or the id it is listed under).
@@ -1274,21 +1296,29 @@ fn platform_backend() -> Box<dyn DisplayBackend> {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{Display, DisplayBackend, ExtraScreen, Slot, VirtualScreen};
+    use super::{Display, DisplayBackend, ExtraScreen, Slot, VirtualScreen, mac_name, mac_serial};
 
-    /// One extra screen at a time so far (the default `max_screens`): each
-    /// uses the same serial, so the slot is not needed yet.
+    /// An extra screen per tablet, each with its tablet's own serial
+    /// ([`mac_serial`]), so macOS keeps each tablet's arrangement.
     pub struct Backend;
 
-    struct Screen(ib_capture::MacVirtualDisplay);
+    struct Screen {
+        display: ib_capture::MacVirtualDisplay,
+        serial: u32,
+    }
 
     impl VirtualScreen for Screen {
         fn id(&self) -> u64 {
-            u64::from(self.0.id())
+            u64::from(self.display.id())
         }
 
-        fn reshape(&mut self, wanted: &ExtraScreen, _slot: Slot) -> anyhow::Result<bool> {
-            self.0.resize(wanted.area.0, wanted.area.1, wanted.step)?;
+        /// Another tablet's screen needs that tablet's serial: a new one.
+        fn reshape(&mut self, wanted: &ExtraScreen, slot: Slot) -> anyhow::Result<bool> {
+            if mac_serial(slot.owner, wanted.sharp) != self.serial {
+                return Ok(false);
+            }
+            self.display
+                .resize(wanted.area.0, wanted.area.1, wanted.step)?;
             Ok(true)
         }
     }
@@ -1310,19 +1340,27 @@ mod mac {
             ib_capture::SIZE_STEPS.len()
         }
 
+        /// No fixed number: the host's session limit bounds it.
+        fn max_screens(&self) -> usize {
+            usize::MAX
+        }
+
         fn create(
             &self,
             wanted: &ExtraScreen,
-            _slot: Slot,
+            slot: Slot,
         ) -> anyhow::Result<Box<dyn VirtualScreen>> {
             let (w, h) = wanted.area;
-            Ok(Box::new(Screen(ib_capture::MacVirtualDisplay::new(
-                "Inkbridge tablet",
+            let serial = mac_serial(slot.owner, wanted.sharp);
+            let display = ib_capture::MacVirtualDisplay::new(
+                &mac_name(slot.index),
                 w,
                 h,
                 wanted.step,
                 wanted.sharp,
-            )?)))
+                serial,
+            )?;
+            Ok(Box::new(Screen { display, serial }))
         }
     }
 }
@@ -1507,6 +1545,9 @@ pub(crate) mod tests {
         /// takes the OS a while.
         hold_drop: Hold,
         places: OsPlaces,
+        /// Set: a screen can't be reshaped for another tablet, as on macOS,
+        /// where it has its tablet's serial.
+        per_owner: Arc<AtomicBool>,
     }
 
     /// The places ([`Slot::index`]) with a virtual display being made or
@@ -1601,6 +1642,10 @@ pub(crate) mod tests {
         index: usize,
         places: OsPlaces,
         hold_drop: Hold,
+        /// The tablet it was made for, and whether it stays that tablet's
+        /// ([`Fake::per_owner`]).
+        owner: Owner,
+        per_owner: bool,
     }
 
     impl VirtualScreen for FakeScreen {
@@ -1609,6 +1654,9 @@ pub(crate) mod tests {
         }
         fn reshape(&mut self, wanted: &ExtraScreen, slot: Slot) -> anyhow::Result<bool> {
             self.slots.lock().unwrap().push(slot);
+            if self.per_owner && slot.owner != self.owner {
+                return Ok(false);
+            }
             wait_on(&self.hold);
             anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = if self.renumber.load(Ordering::SeqCst) {
@@ -1712,6 +1760,8 @@ pub(crate) mod tests {
                 index: slot.index,
                 places: self.places.clone(),
                 hold_drop: self.hold_drop.clone(),
+                owner: slot.owner,
+                per_owner: self.per_owner.load(Ordering::SeqCst),
             }))
         }
     }
@@ -2094,6 +2144,74 @@ pub(crate) mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1, "reshaped for B");
         d.extend(A, wanted((1920, 1200), false), &taken).unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 2, "a new kind for A");
+    }
+
+    /// On macOS a screen keeps its tablet's serial, so it can't be
+    /// reshaped for another tablet. B taking A's screen gets a new one,
+    /// made for B once A's is gone, and A is told once.
+    #[test]
+    fn a_screen_kept_per_tablet_is_made_anew_for_the_tablet_taking_it() {
+        let fake = Fake::default();
+        fake.per_owner.store(true, Ordering::SeqCst);
+        let (made, slots, twice) = (
+            fake.made.clone(),
+            fake.slots.clone(),
+            fake.places.twice.clone(),
+        );
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let old = d.switch(A, index).unwrap().id;
+        d.extend(A, wanted((1200, 1920), false), &|| {}).unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "A rotating keeps it");
+
+        let told = AtomicUsize::new(0);
+        let index = d
+            .extend(B, wanted((2560, 1600), false), &|| {
+                told.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        let taken = d.switch(B, index).unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 2, "a new screen for B");
+        assert_eq!(
+            slots.lock().unwrap().last(),
+            Some(&Slot { index: 0, owner: B })
+        );
+        assert_ne!(taken.id, old);
+        assert_eq!(taken.name, EXTRA_NAME);
+        assert!(!d.is_extra(old));
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        assert!(!d.still_shows(A, Some(old)) && d.still_shows(A, None));
+        assert!(!d.extend_wanted(A));
+        assert_eq!(twice.load(Ordering::SeqCst), 0, "A's went before B's");
+    }
+
+    #[test]
+    fn each_tablet_and_kind_has_a_mac_serial_of_its_own() {
+        let serials: HashSet<u32> = [(A, false), (A, true), (B, false), (B, true)]
+            .into_iter()
+            .map(|(o, sharp)| mac_serial(o, sharp))
+            .collect();
+        assert_eq!(serials.len(), 4);
+        // From the fingerprint's first bytes, so the same in every run and
+        // build, and macOS finds the arrangement it kept.
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x79]);
+        let fp = ib_transport::Fingerprint(bytes);
+        assert_eq!(mac_serial(fp, false), 0x1234_5678);
+        assert_eq!(mac_serial(fp, true), 0x1234_5679);
+        let zero = ib_transport::Fingerprint([0; 32]);
+        assert_eq!((mac_serial(zero, false), mac_serial(zero, true)), (2, 3));
+    }
+
+    #[test]
+    fn a_second_mac_screen_is_told_apart_by_its_name() {
+        assert_eq!(mac_name(0), "Inkbridge tablet");
+        assert_eq!(mac_name(1), "Inkbridge tablet 2");
     }
 
     /// B asks for A's extra screen as the other kind: A's screen goes
