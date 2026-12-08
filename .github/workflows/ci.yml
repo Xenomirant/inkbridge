@@ -162,6 +162,10 @@ jobs:
           xcodegen
           xcodebuild -project Inkbridge.xcodeproj -scheme Inkbridge \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      # In the first iPad simulator of the newest iOS on the runner.
+      - name: Unit tests
+        working-directory: apps/ios
+        run: ./test.sh
       - name: SwiftLint
         if: ${{ !cancelled() }}
         working-directory: apps/ios
