@@ -112,8 +112,9 @@ inkbridge/
   (removing it can take a while, and another thread may do it), and a new screen goes to a free
   place whose last screen is gone first. Within that number no tablet's screen is taken by another.
   When every one is in use, a tablet that asks takes one: that of a tablet not in session first,
-  else the one held longest. It changes hands once it was reshaped or made for that tablet. The
-  per-OS backends make one screen so far, so there the newer request takes it. A reshape may give
+  else the one held longest. It changes hands once it was reshaped or made for that tablet. GNOME
+  makes one per tablet (a portal session and restore token each). The macOS and Windows backends
+  make one screen so far, so there the newer request takes it. A reshape may give
   a screen another id (Windows' driver restarts for a new shape), and the model takes that id. A
   new kind needs a new screen, so the old one goes first, and if making the new one fails, the
   tablet has none. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
@@ -161,8 +162,9 @@ Hand-over takes the old holder's pen out of proximity, puts the sink on the new 
 differs, and then injects the new sample. A session tells the sink what its display is (which
 extra screen, with its own input on Linux) when it starts showing it, so hand-over looks nothing up
 and starts no process. The sink keeps what it was told per extra screen, so each tablet's pen
-reaches its own. On Linux with uinput the extra screen has its own pen and touchscreen devices,
-mapped once by GNOME, so switching displays is switching devices. A session that leaves releases the sink only if it held the
+reaches its own. On Linux with uinput each extra screen has its own pen and touchscreen devices
+(product ids per place, freed once the screen is gone), mapped once by GNOME off the pen thread,
+so switching displays is switching devices. A session that leaves releases the sink only if it held the
 pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
 
 ### 5.6 Geometry (`ib-geometry`)

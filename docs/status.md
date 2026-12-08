@@ -438,12 +438,29 @@ rule is provisional: the ADR does not decide it, and it awaits the maintainer's 
 Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
 The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
 sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
-The macOS, Windows and Linux backends still make one screen (`max_screens` 1), so nothing changes
-on a real host until they make more. Tested on the fake backend: two tablets with an extra screen
+The macOS and Windows backends still make one screen (`max_screens` 1), so nothing changes there
+until they make more. Tested on the fake backend: two tablets with an extra screen
 each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
 flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
 renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use, the session limit capping the screens, routes per screen
 id; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
+
+Step 7 on Linux (GNOME) done: an extra screen per tablet, up to 8 (`max_screens`), each a virtual
+monitor in a portal session of its own, listed as display `1 + place`. Each tablet has its own
+restore token file (`ib-host/src/extra_tokens.rs`), so GNOME asks once per tablet. An older host's
+one token goes to the first tablet that asks. With uinput each place has its own pen and
+touchscreen (`uinput_ids::extra_pair`: `0005`/`0006`, `0007`/`0008`, …), made on the pen thread
+when a screen there is first shown (as before), reused by the next screen at that place, and freed
+once the pen sink learns the screen is gone (`DisplayRoute::alive`, at the next display a session
+describes) or the host exits. The host tells the virtual monitors apart by the connector each one
+adds (`gnome::added_virtual`, one monitor added at a time, not during the dialog), and the mapper
+thread maps each place's pair onto its monitor and the main pair onto the primary one, never on the
+pen thread. Tested with fakes on every OS: token files per tablet and the old token's hand-over,
+product ids per place, routing per screen in the Linux sink (pen and fingers to the place's
+devices, keys and scrolling to the main ones), reuse and freeing per place, devices that can't be
+made, the mapping plan per place and the connector of a new monitor. Not compiled here (CI builds
+it) and not checked on a real GNOME desktop: two virtual-monitor sessions at once on GNOME 50, the
+connector found for each, and two pens mapped to their own monitors.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with

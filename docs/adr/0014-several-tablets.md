@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4 and the shared part of step 7 done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4, the shared part of step 7 and step 7 on Linux done, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -180,14 +180,13 @@ Steps, each one approvable on its own:
    for now: it takes that of a tablet not in session, else the one held longest). Per OS still to
    do: macOS: serial per tablet, and a guard against FB17797423 (restart the other capture after a
    virtual display comes or goes, check the first frame size). Windows: VDD count 2 at install, a
-   monitor per tablet, migration for existing installs. Linux: a token file per
-   tablet, and a uinput pen and touchscreen per extra screen with distinct product ids, cleaned up on
-   exit. With step 4's one extra screen, Linux already has two pairs: the main one, mapped to the
-   primary monitor, and one for the extra screen (`494b:0005`, `494b:0006`), made on its first use
-   and mapped once when a tablet shows it, on a thread of its own. Hand-over between the main
-   display and the extra screen only switches pairs. Remapping one pair at each hand-over would
-   start `gdbus` and `gsettings` on the pen thread and, since GNOME applies the setting later, put
-   the start of a stroke on the other display. Step 7 adds a pair per further extra screen.
+   monitor per tablet, migration for existing installs. Linux done: a token file per tablet, a
+   portal session per extra screen, and a uinput pen and touchscreen per extra screen with product
+   ids per place (`494b:0005`/`0006`, then `0007`/`0008`, …), freed when the screen goes and on
+   exit, each mapped to its own monitor once when a tablet shows it, on a thread of its own.
+   Hand-over only switches pairs. Remapping one pair at each hand-over would start `gdbus` and
+   `gsettings` on the pen thread and, since GNOME applies the setting later, put the start of a
+   stroke on the other display.
 8. **Optional, later minor:** tell the tablet without the pen that the pen is on the other tablet,
    so it hides its local ink and shows a hint. Only to clients that speak that minor.
 
