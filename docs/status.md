@@ -230,7 +230,7 @@ runs, the tablet's display choice and keyboard state in the window, a first-run 
 `apps/ios` (Swift, XcodeGen project; the Rust core as an XCFramework, `apps/ios/build-core.sh`).
 Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:
 - Pairing by QR (VisionKit scanner) or a pasted code; paired over Wi-Fi on 2026-12-04. Connecting
-  tries Wi-Fi and the USB cable at once (`Session.acceptUsbmux`, which can also pair).
+  tries Wi-Fi and the USB cable at once, the cable preferred once the computer has dialled it there.
 - Video: H.264 through `AVSampleBufferDisplayLayer` with "display immediately"; the core splits
   frames for VideoToolbox (`avcFrame`). **19 ms** capture-to-screen over home Wi-Fi in the first
   session.
@@ -448,6 +448,33 @@ latency with two pipelines (step 5).
   host that picks its own port (its preferred one taken) picks one whose TCP side is free too, so
   the TCP fallback always listens beside QUIC.
 
+## One session when Wi-Fi and the cable both answer (2026-12-08)
+Seen with an iPad on a cable whose Wi-Fi also reaches the computer: a tap started a session over
+Wi-Fi (the host built an encoder for it), and about 1 s later the cable session replaced it ("the
+tablet reconnected, ending its previous session"). With one tablet at a time, the Wi-Fi session
+first took the computer over from the other tablet. The core raced Wi-Fi and the cable and took
+whichever connected first, which is nearly always Wi-Fi, since the computer dials the cable only
+at its next look. Now, when the cable is likely there, the core holds the network's connection
+unused (no handshake, so no session on the host) for up to 2 s from the start and takes the
+cable if the computer dials it by then (`prefer_cable` in `ib-ffi/src/client.rs`). Likely means
+the computer reached this tablet over the cable last time (per computer, while the app runs), or,
+never heard either way, an Android tethering interface is up. Without a cable link, and on an iPad
+before the computer has dialled it on the cable, Wi-Fi is not held at all. A cable that stays
+silent through the head start costs that wait once, then none until the computer dials it again.
+Cancel works during the wait. Tested in the core with fake cables and a host on two links: cable
+answering gives one session, over the cable; no cable means no wait; a silent cable means
+2 s once. Not yet tried on the devices.
+A host busy with another tablet dials a tablet on the cable at most every 3 s, so the head start
+caught only about half of the take-overs. Now the host's cable links look at once, unpaced, when a
+paired tablet connects over the network (`CableLink::hurry`), so the held Wi-Fi connection loses
+to the cable also on a busy host (in the test, the cable is dialled within milliseconds:
+`a_tablet_connecting_over_wifi_is_dialled_on_its_cable_at_once`). The head start is now 2 s, not
+1.5 s: on Android, with the pad left, nothing listens on the tethering address, so the host's dial
+there runs to its 1.5 s timeout before the next one, and the cable may answer up to about a second
+after the tap. Not yet measured on the TB331FC (tap to cable with the cable paused). The Wi-Fi
+connection the tablet held and closed is logged at debug level, not as a "connection not
+admitted" warning.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
@@ -461,9 +488,9 @@ latency with two pipelines (step 5).
   pipeline skips frames, and the worst p95 in a 60 s test was 227 ms. Not tried: turning AirDrop and
   Handoff off on the Mac (they make the Wi-Fi radio leave the channel), and a quiet network.
 - Reconnecting: the pad reconnects by itself when the connection drops (host restarted, Wi-Fi
-  blinked), and the host lets a reconnecting tablet replace its dead session at once. With the USB
-  cable link up the pad first waits for the computer to dial, then tries Wi-Fi (not yet tried on a
-  real USB link: the Mac has none). A stroke in progress ends at the drop; the next stroke works
+  blinked), and the host lets a reconnecting tablet replace its dead session at once. With the cable
+  likely there, Wi-Fi waits up to 2 s for the computer to dial the cable (see "One session when
+  Wi-Fi and the cable both answer"). A stroke in progress ends at the drop; the next stroke works
   (checked by restarting the host during a 9 s stylus stroke).
 - macOS: a monitor plugged in while the host runs is not offered until the host restarts (Core
   Graphics reads display modes once per process, ADR-0008).

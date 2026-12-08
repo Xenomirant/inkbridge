@@ -87,6 +87,7 @@ inkbridge/
 - **Discovery:** mDNS/DNS-SD `_inkbridge._udp`; manual IP entry as fallback (some campus/corporate Wi-Fi blocks multicast or client-to-client traffic — the app must detect and explain this).
 - **Pairing:** host shows a **QR code** containing host address(es), port, host certificate fingerprint and a one-time pairing secret. The tablet scans it, connects, and both sides authenticate (pinned self-signed certificates + SPAKE2/secret confirmation). Paired devices are remembered; nothing connects without pairing.
 - **USB** (ADR-0002): the user enables Android's built-in **USB tethering**; the tablet and PC then share a private IP link over the cable with OS-built-in drivers (RNDIS/NCM). The transport sees it as just another interface and **prefers it automatically** when present (lower latency, no Wi-Fi interference). Caveat to handle in UX: some OSes may route internet through the tethered link — we document the toggle (Android “share connection” off / data saver) and detect the situation.
+- **Connecting (tablet, `ib-ffi` `Client`):** the tablet dials the network (QUIC, TCP, `adb reverse`) and listens on its USB link (tethering, or `usbmuxd` on iPad, where the computer dials) at once. The handshake runs only on the link used, so the computer starts one session. When the cable is likely there, the network's connection is held unused for up to 2 s from the start, and the cable is used if the computer dials it by then. Likely means the computer reached the tablet over the cable last time, or an Android tethering interface is up and the computer has not been heard either way. A cable that stays silent through the head start gets none until the computer dials it again. Without a cable link, and on an iPad that has not yet heard the computer on the cable (it can't tell a cable is plugged in), the network is used at once. A session that starts over Wi-Fi moves onto the cable when the computer dials there.
 
 ### 5.3 Screen capture + encoding (`ib-capture`, `ib-encode`)
 
@@ -177,7 +178,10 @@ the user's answer to its dialog), and of two requests at once the newer one wins
 (`server/admission.rs`), places an authenticated tablet: it starts beside the others while there is
 room, replaces its own session, takes over the session whose pen touched its screen longest ago if
 its user asked, and is told who is in session (`InUse`) or `Busy` otherwise. The cable links ask for
-the paired tablets not in session and for the tablets in session over Wi-Fi. `HostStatus::tablets`
+the paired tablets not in session and for the tablets in session over Wi-Fi. While sessions run
+they dial each device at most every 3 s, but when a paired tablet connects over the network they
+look at once and dial every device on the cable, so a tablet that holds that connection for its
+cable (§5.2) gets the cable within its head start. `HostStatus::tablets`
 lists the tablets in session, which the tray and the window show.
 
 ## 6. Permissions matrix (the "no scary setup" promise)
