@@ -207,9 +207,19 @@ Consequences if accepted:
 5. **Other input:** touch and scroll from a tablet without the pen are dropped while another
    tablet's stroke runs. Keys always go to the focused window.
 6. **Software encoder only:** a second tablet gets a lower size and frame rate, not a refusal.
-7. **The "Several tablets at once" setting:** its default follows the measurements in step 5.
-8. Still open, asked at step 7: reinstalling the Windows virtual display driver with two monitors,
-   and one Linux consent dialog per tablet.
+7. **The "Several tablets at once" setting:** its default follows the measurements in step 5. It
+   stays off until a clean A/B (one tablet, then two) is measured on macOS and on Windows (NVENC).
+8. **An idle tablet:** a tablet whose pen hasn't touched or hovered for a few seconds streams at a
+   lower frame rate while another tablet's pen is in use, and goes back to full rate at its first
+   touch or hover. The tablet being drawn on keeps the encoder nearly to itself.
+9. **Linux main display (step 6):** built. One portal stream, shared by every tablet that mirrors
+   the main display, each with its own crop.
+10. **An extra screen per tablet (step 7):** built on macOS, Windows and Linux. Windows: the virtual
+    display driver is installed with two monitors, and an existing install is moved over with one
+    driver reload, which Windows logs once as a user-mode driver crash. Linux: one consent dialog
+    per tablet the first time, each tablet with its own restore token.
+11. **The tablet without the pen (step 8):** told, in a later protocol minor, that the pen is on the
+    other tablet, so it hides its local ink.
 
 ## Claims to verify before building
 
