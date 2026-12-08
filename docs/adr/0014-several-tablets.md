@@ -176,7 +176,13 @@ Steps, each one approvable on its own:
 7. **Two extra screens.** macOS: serial per tablet, and a guard against FB17797423 (restart the
    other capture after a virtual display comes or goes, check the first frame size). Windows: VDD
    count 2 at install, a monitor per tablet, migration for existing installs. Linux: a token file per
-   tablet, and per-tablet uinput devices with distinct product ids, cleaned up on exit.
+   tablet, and a uinput pen and touchscreen per extra screen with distinct product ids, cleaned up on
+   exit. With step 4's one extra screen, Linux already has two pairs: the main one, mapped to the
+   primary monitor, and one for the extra screen (`494b:0005`, `494b:0006`), made on its first use
+   and mapped once when a tablet shows it, on a thread of its own. Hand-over between the main
+   display and the extra screen only switches pairs. Remapping one pair at each hand-over would
+   start `gdbus` and `gsettings` on the pen thread and, since GNOME applies the setting later, put
+   the start of a stroke on the other display. Step 7 adds a pair per further extra screen.
 8. **Optional, later minor:** tell the tablet without the pen that the pen is on the other tablet,
    so it hides its local ink and shows a hint. Only to clients that speak that minor.
 
@@ -227,8 +233,8 @@ Claims in the three studies to verify before building, weakest first:
 - **Two-stream latency.** "Same median, slightly worse p95" on macOS and "negligible" on Windows
   are estimates. Nothing was measured, the MacBook's encode-engine count is unknown, and the effect
   on the already stalling campus Wi-Fi is open.
-- **Linux `gsettings` remapping "tens of ms".** This is an estimate. It decides whether Linux needs
-  per-tablet uinput devices even when both tablets take turns on different monitors.
+- **Linux `gsettings` remapping "tens of ms".** This is an estimate. It no longer decides anything:
+  each display has its own uinput pair (step 7), so hand-over remaps nothing.
 - **Portal path "the arbiter switches the target stream" (input study).** On virtual streams the
   portal refuses every absolute position today (#2077, `docs/linux.md`). This only works for real
   monitors.

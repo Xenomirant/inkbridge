@@ -147,7 +147,10 @@ computer has one pen, so one session holds it and only its input reaches the sin
 - Keys and text always go through.
 
 Hand-over takes the old holder's pen out of proximity, puts the sink on the new holder's display if it
-differs, and then injects the new sample. A session that leaves releases the sink only if it held the
+differs, and then injects the new sample. A session tells the sink what its display is (the extra
+screen, with its own input on Linux) when it starts showing it, so hand-over looks nothing up and
+starts no process. On Linux with uinput the extra screen has its own pen and touchscreen devices,
+mapped once by GNOME, so switching displays is switching devices. A session that leaves releases the sink only if it held the
 pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
 
 ### 5.6 Geometry (`ib-geometry`)

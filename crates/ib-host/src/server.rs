@@ -1651,7 +1651,11 @@ impl Host {
     fn show(&self, session: &mut SessionState, display: &ib_capture::Display) {
         session.display = display.bounds;
         session.capture_on = (!display.primary).then_some(display.id);
-        self.to_pen(session.pen, Input::SetDisplay(display.id, display.bounds));
+        let route = display_route(self.displays(), display.id);
+        self.to_pen(
+            session.pen,
+            Input::SetDisplay(display.id, display.bounds, route),
+        );
     }
 
     /// Tells the other sessions that `by`'s session changed the displays.
@@ -1975,6 +1979,21 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
             tokio::task::block_in_place(work)
         }
         _ => work(),
+    }
+}
+
+/// How the pen reaches display `id`: whether it is the extra screen, and
+/// that screen's own input session (Linux portal). Looked up by the
+/// session, so the pen thread never waits for the display model.
+fn display_route(displays: &Displays, id: u64) -> ib_inject::DisplayRoute {
+    let extra_screen = displays.is_extra(id);
+    ib_inject::DisplayRoute {
+        extra_screen,
+        own_input: if extra_screen {
+            displays.extra_input_sink()
+        } else {
+            None
+        },
     }
 }
 
@@ -3805,7 +3824,7 @@ mod tests {
         assert_eq!(listed.len(), real.len() + 4, "{listed:?}");
         assert!(
             pen_rx.try_iter().any(
-                |i| matches!(i, PenInput::Session(_, Input::SetDisplay(id, _)) if !real.iter().any(|d| d.id == id))
+                |i| matches!(i, PenInput::Session(_, Input::SetDisplay(id, ..)) if !real.iter().any(|d| d.id == id))
             )
         );
         let frame = loop {
@@ -3984,7 +4003,7 @@ mod tests {
             );
             // The pen follows, and the picture restarts with a keyframe.
             assert!(pen_rx.try_iter().any(
-                |i| matches!(i, PenInput::Session(_, Input::SetDisplay(id, _)) if id == display.id)
+                |i| matches!(i, PenInput::Session(_, Input::SetDisplay(id, ..)) if id == display.id)
             ));
             let key = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {

@@ -377,6 +377,14 @@ ADR-0013, as before. On, the limit is 2 unless set.
   leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
 - Session problems (screen capture, software encoder) clear when the last session ends, not when
   any one does.
+- The pen moving between tablets on different displays waits for nothing. A session tells the pen
+  thread what its display is (the extra screen, and on Linux its own portal input) when it shows
+  it, so hand-over doesn't lock the display model. On Linux with uinput the extra screen has its own
+  pen and touchscreen devices, mapped by GNOME once when a tablet shows it, on a thread of its own
+  (`docs/linux.md`). Hand-over switches devices and starts no `gdbus` or `gsettings`. Tested with
+  fakes: two tablets taking turns between the main display and the extra screen map once, and a
+  slow mapping doesn't hold up the caller. Not checked on a real GNOME desktop yet, nor how long a
+  new device takes before GNOME uses it (the first samples on a just-made extra screen may be lost).
 Tested on loopback with fake tablets: two tablets in session at once, both with a picture from a
 fake screen and both pens injected through the real pen thread in turn; one more tablet whose user
 asks takes over the session whose pen touched longest ago, and an automatic connection is told

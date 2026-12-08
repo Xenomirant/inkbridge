@@ -233,7 +233,15 @@ pub fn pen_sink(
         };
         // Pen, touch and keys follow the display shown (the extra screen).
         sink.map(|s| {
-            Box::new(crate::linux_sink::DisplaySink::new(s)) as Box<dyn ib_inject::PenSink>
+            use crate::linux_sink::{DisplaySink, GnomeMapper, Uinput};
+            let uinput = (s.name() == "linux-uinput").then(|| Uinput {
+                make_extra: Box::new(move || {
+                    ib_inject::UinputPenSink::for_extra_screen(desktop)
+                        .map(|d| Box::new(d) as Box<dyn ib_inject::PenSink>)
+                }),
+                mapper: Box::new(GnomeMapper::default()),
+            });
+            Box::new(DisplaySink::new(s, uinput)) as Box<dyn ib_inject::PenSink>
         })
     }
     #[cfg(not(all(target_os = "linux", feature = "wayland")))]
@@ -255,16 +263,6 @@ pub fn displays() -> Vec<ib_capture::Display> {
 /// The main display, unless the OS lists none.
 pub fn main_display() -> Option<ib_capture::Display> {
     Displays::get().all().into_iter().next()
-}
-
-/// Whether `id` is the extra screen.
-pub fn is_extra_display(id: u64) -> bool {
-    Displays::get().is_extra(id)
-}
-
-/// Input that must go through the extra screen's own session (Linux).
-pub fn extra_input_sink() -> Option<Box<dyn ib_inject::PenSink>> {
-    Displays::get().extra_input_sink()
 }
 
 /// Whether this computer can make the tablet an extra display.

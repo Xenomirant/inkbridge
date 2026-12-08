@@ -59,10 +59,15 @@ it when the host leaves it (15 s after the tablet disconnects, as on the other h
 asks once; the token in `wayland-extra-screen-token` skips the dialog later. While the dialog waits,
 other tablets' sessions and the pen go on. Needs no driver and no private interface; desktops whose portal lacks virtual sources don't offer the menu entry.
 
-- **With the uinput option** the pen keeps its pressure there: the host points GNOME's mapping of its
-  virtual pen and touchscreen (`org.gnome.desktop.peripherals.tablet` / `.touchscreen`, at
-  `…/tablets/494b:0001/` and `…/touchscreens/494b:0002/`) at the virtual monitor, and back at the
-  primary monitor when the main display is shown again; it resets them when it exits.
+- **With the uinput option** the pen keeps its pressure there. The extra screen gets a second virtual
+  pen and touchscreen ("Inkbridge Pen (extra screen)", product ids `0005` and `0006`), made the first
+  time a tablet shows it. When a tablet shows the extra screen, the host points GNOME's mapping
+  (`org.gnome.desktop.peripherals.tablet` / `.touchscreen`) of that pair at the virtual monitor
+  (`…/tablets/494b:0005/`, `…/touchscreens/494b:0006/`) and of the main pair at the primary monitor
+  (`…/tablets/494b:0001/`, `…/touchscreens/494b:0002/`). This runs `gdbus` and `gsettings` on a
+  thread of its own, never on the pen thread. Moving the pen between the displays then only switches
+  the pair, with no new mapping, so two tablets can take turns without a delay. The host resets the
+  mappings when it exits.
 - **Without it**, input goes to the extra session, but xdg-desktop-portal (1.21 and, as of
   2026-11, upstream) refuses every absolute position on a virtual stream with "Invalid position":
   `check_position()` compares against the stream's size, which backends don't report for virtual
@@ -80,7 +85,7 @@ session starts there gets no picture (its pen still works) until it chooses "Use
 extra screen", or the first tablet leaves or chooses another display. There is one extra screen: a tablet that asks for it
 takes it, and the tablet that had it moves to the main display (without a picture there while
 another tablet shows it). Sharing the main display's frames between sessions comes later (ADR-0014
-step 6), as do per-tablet uinput devices and a portal token per tablet for two extra screens
+step 6), as do a portal token per tablet and a uinput pair per extra screen for two extra screens
 (step 7).
 
 ## Hardware encoding (VA-API)

@@ -17,7 +17,8 @@
 //!
 //! Hand-over takes the old holder's pen out of range (`release`), moves the
 //! sink to the new holder's display if it differs, and then injects the new
-//! sample.
+//! sample. What a display is (the extra screen, its own input) reaches the
+//! sink when a session says it shows it, so hand-over looks nothing up.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -25,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ib_geometry::{DesktopPoint, Region, Rotation, to_desktop};
-use ib_inject::{InjectError, PenSink, TouchPoint};
+use ib_inject::{DisplayRoute, InjectError, PenSink, TouchPoint};
 use ib_protocol::{PenBatch, PenSample, PenState, TouchContact, TouchPhase};
 use ib_session::PenStream;
 
@@ -63,8 +64,10 @@ pub enum Input {
     Batch(PenBatch),
     Transition(PenSample),
     SetRegion(Region),
-    /// The tablet now shows another display (the capture backend's id).
-    SetDisplay(u64, Region),
+    /// The tablet now shows another display (the capture backend's id),
+    /// and how input reaches it. The sink learns the route at once, so
+    /// moving the pen there later is quick.
+    SetDisplay(u64, Region, DisplayRoute),
     /// Multi-finger gesture frame.
     Touch(Vec<TouchContact>),
     /// How finger gestures map to the desktop (per session: absolute when the
@@ -412,7 +415,10 @@ impl PenThread {
                 }
             }
             Input::SetRegion(r) => self.source(id).region = r,
-            Input::SetDisplay(display, bounds) => self.set_display(id, display, bounds),
+            Input::SetDisplay(display, bounds, route) => {
+                self.sink.describe_display(display, route);
+                self.set_display(id, display, bounds);
+            }
             Input::SetTouchMapping(m) => {
                 let src = source_in(&mut self.holder, &mut self.others, self.region, id);
                 src.cancel_gestures(&mut *self.sink);
@@ -480,8 +486,8 @@ impl PenThread {
     /// Session `id` now shows `display`: the sink follows at once if the
     /// session holds the pen or nobody does, and at hand-over otherwise.
     /// A session's first display, the one it starts on, leaves a sink that
-    /// is there already alone: moving it there again can be slow (GNOME's
-    /// tablet mapping on Linux). Later ones always put the sink there, as
+    /// is there already alone: moving it there again would lift the pen
+    /// for nothing. Later ones always put the sink there, as
     /// the display may have been made again under the same id.
     fn set_display(&mut self, id: SessionId, display: u64, bounds: Region) {
         let free = self.holder.is_none();
@@ -1423,6 +1429,10 @@ mod tests {
             self.0.lock().unwrap().push(format!("display {id}"));
         }
 
+        fn describe_display(&mut self, id: u64, _: DisplayRoute) {
+            self.0.lock().unwrap().push(format!("describe {id}"));
+        }
+
         fn release(&mut self) -> Result<(), InjectError> {
             self.0.lock().unwrap().push("release".into());
             Ok(())
@@ -1431,7 +1441,9 @@ mod tests {
 
     /// The pen follows the display of the tablet that holds it. Another
     /// tablet's display is used once that tablet takes the pen: its old
-    /// holder's pen leaves first, and then the new sample is drawn.
+    /// holder's pen leaves first, and then the new sample is drawn. The
+    /// sink learns what a display is when a session says it shows it,
+    /// never at hand-over.
     #[test]
     fn the_pen_moves_to_the_display_of_the_tablet_taking_it() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1444,25 +1456,30 @@ mod tests {
         let mut t = PenThread::new(Box::new(Logging(log.clone())), region, Problems::default());
         let take = || std::mem::take(&mut *log.lock().unwrap());
 
-        t.handle(A, Input::SetDisplay(1, region), 0);
+        t.handle(A, Input::SetDisplay(1, region, DisplayRoute::default()), 0);
         assert_eq!(
             take(),
-            ["release", "display 1"],
+            ["describe 1", "release", "display 1"],
             "a free pen follows at once"
         );
         t.handle(A, hover(1, 1), 0);
         assert_eq!(take(), ["Hover"]);
-        t.handle(B, Input::SetDisplay(2, region), 0);
-        assert!(
-            take().is_empty(),
+        t.handle(B, Input::SetDisplay(2, region, DisplayRoute::default()), 0);
+        assert_eq!(
+            take(),
+            ["describe 2"],
             "A holds the pen: it stays on A's display"
         );
         t.handle(B, hover(1, 2), 0);
         assert!(take().is_empty(), "a hovering pen doesn't take a held pen");
         t.handle(B, pen(2, 3, 0.5, PenState::Contact), 0);
         assert_eq!(take(), ["release", "display 2", "Contact"]);
-        t.handle(B, Input::SetDisplay(3, region), 0);
-        assert_eq!(take(), ["release", "display 3"], "the holder moves the pen");
+        t.handle(B, Input::SetDisplay(3, region, DisplayRoute::default()), 0);
+        assert_eq!(
+            take(),
+            ["describe 3", "release", "display 3"],
+            "the holder moves the pen"
+        );
         t.handle(B, pen(3, 4, 0.5, PenState::OutOfRange), 0);
         t.handle(A, pen(2, 5, 0.5, PenState::Contact), 0);
         assert_eq!(
@@ -1470,12 +1487,12 @@ mod tests {
             ["OutOfRange", "display 1", "Contact"],
             "B's pen had left: nothing to release"
         );
-        t.handle(B, Input::SetDisplay(1, region), 0);
+        t.handle(B, Input::SetDisplay(1, region, DisplayRoute::default()), 0);
         t.handle(A, pen(3, 6, 0.5, PenState::OutOfRange), 0);
         t.handle(B, pen(4, 7, 0.5, PenState::Contact), 0);
         assert_eq!(
             take(),
-            ["OutOfRange", "Contact"],
+            ["describe 1", "OutOfRange", "Contact"],
             "the same display: the pen stays"
         );
     }
@@ -1497,12 +1514,97 @@ mod tests {
         t.sink_display = Some((1, region));
         let take = || std::mem::take(&mut *log.lock().unwrap());
 
-        t.handle(A, Input::SetDisplay(1, region), 0);
-        assert!(take().is_empty(), "the sink is on A's display already");
-        t.handle(A, Input::SetDisplay(1, region), 0);
-        assert_eq!(take(), ["release", "display 1"], "set again: made again");
+        t.handle(A, Input::SetDisplay(1, region, DisplayRoute::default()), 0);
+        assert_eq!(take(), ["describe 1"], "the sink is on A's display already");
+        t.handle(A, Input::SetDisplay(1, region, DisplayRoute::default()), 0);
+        assert_eq!(
+            take(),
+            ["describe 1", "release", "display 1"],
+            "set again: made again"
+        );
         t.handle(A, Input::Disconnected, 0);
-        t.handle(B, Input::SetDisplay(2, region), 0);
-        assert_eq!(take(), ["release", "display 2"], "B starts elsewhere");
+        t.handle(B, Input::SetDisplay(2, region, DisplayRoute::default()), 0);
+        assert_eq!(
+            take(),
+            ["describe 2", "release", "display 2"],
+            "B starts elsewhere"
+        );
+    }
+
+    /// Counts the times the desktop was asked to map the devices.
+    struct CountingMapper(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::linux_sink::Mapper for CountingMapper {
+        fn extra_screen_shown(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Linux with uinput: two tablets taking turns, one on the main display
+    /// and one on the extra screen. The extra screen's devices are made and
+    /// mapped once, when its session shows it. Hand-over then only switches
+    /// devices: no mapping (process spawns) and no display model lookup, and
+    /// every sample lands on the devices of its tablet's display.
+    #[test]
+    fn hand_over_between_main_and_extra_screen_maps_nothing() {
+        use crate::linux_sink::{DisplaySink, Uinput};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let main = Arc::new(Mutex::new(FakePenSink::default()));
+        let extra = Arc::new(Mutex::new(FakePenSink::default()));
+        let (mapped, made) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let sink = DisplaySink::new(
+            Box::new(Shared(main.clone())),
+            Some(Uinput {
+                make_extra: Box::new({
+                    let (extra, made) = (extra.clone(), made.clone());
+                    move || {
+                        made.fetch_add(1, Ordering::SeqCst);
+                        Ok(Box::new(Shared(extra)) as Box<dyn PenSink>)
+                    }
+                }),
+                mapper: Box::new(CountingMapper(mapped.clone())),
+            }),
+        );
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut t = PenThread::new(Box::new(sink), region, Problems::default());
+        t.handle(A, Input::SetDisplay(1, region, DisplayRoute::default()), 0);
+        t.handle(A, hover(1, 1), 0);
+        let extra_screen = DisplayRoute {
+            extra_screen: true,
+            own_input: None,
+        };
+        t.handle(B, Input::SetDisplay(7, region, extra_screen), 0);
+        assert_eq!(made.load(Ordering::SeqCst), 1, "made when B shows it");
+        assert_eq!(mapped.load(Ordering::SeqCst), 1, "mapped when B shows it");
+
+        let mut seq = 1;
+        for round in 0..3u64 {
+            seq += 2;
+            let at = 10 + round * 10;
+            t.handle(B, pen(seq, at, 0.5, PenState::Contact), 0);
+            t.handle(B, pen(seq + 1, at + 1, 0.5, PenState::OutOfRange), 0);
+            t.handle(A, pen(seq, at + 2, 0.5, PenState::Contact), 0);
+            t.handle(A, pen(seq + 1, at + 3, 0.5, PenState::OutOfRange), 0);
+        }
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        assert_eq!(mapped.load(Ordering::SeqCst), 1, "hand-over maps nothing");
+        let states = |fake: &Arc<Mutex<FakePenSink>>| -> Vec<PenState> {
+            let f = fake.lock().unwrap();
+            f.events.iter().map(|(s, _)| s.state).collect()
+        };
+        assert_eq!(
+            states(&extra),
+            [PenState::Contact, PenState::OutOfRange].repeat(3)
+        );
+        let mut on_main = vec![PenState::Hover];
+        on_main.extend([PenState::Contact, PenState::OutOfRange].repeat(3));
+        assert_eq!(states(&main), on_main);
+        assert_eq!(extra.lock().unwrap().displays, [7, 7, 7]);
     }
 }

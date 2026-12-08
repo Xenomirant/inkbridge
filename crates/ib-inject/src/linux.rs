@@ -20,7 +20,7 @@ use ib_geometry::{DesktopPoint, Region};
 use ib_protocol::{Buttons, Key, Modifiers, PenFeatures, PenSample, Tool, TouchPhase};
 
 use crate::tracker::{PenTracker, Step};
-use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
+use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint, uinput_ids};
 
 /// Pressure resolution reported to applications.
 const MAX_PRESSURE: i32 = 4096;
@@ -28,24 +28,36 @@ const MAX_PRESSURE: i32 = 4096;
 const WHEEL_HI_RES_PER_NOTCH: f64 = 120.0;
 /// Wheel units per pixel of content movement (~100 px per notch).
 const WHEEL_PER_PX: f64 = WHEEL_HI_RES_PER_NOTCH / 100.0;
-/// Vendor id of the virtual devices (on the virtual bus): desktops keep
-/// per-device settings by vendor and product (GNOME maps a pen tablet or a
-/// touchscreen to a monitor that way), so ours must be fixed and distinct.
-pub const DEVICE_VENDOR: u16 = 0x494b;
-/// Product ids of the virtual pen and touchscreen (see [`DEVICE_VENDOR`]).
-pub const PEN_PRODUCT: u16 = 0x0001;
-pub const TOUCH_PRODUCT: u16 = 0x0002;
-const KEYBOARD_PRODUCT: u16 = 0x0003;
-const SCROLL_PRODUCT: u16 = 0x0004;
-
 fn device_id(product: u16) -> InputId {
-    InputId::new(BusType::BUS_VIRTUAL, DEVICE_VENDOR, product, 1)
+    InputId::new(BusType::BUS_VIRTUAL, uinput_ids::VENDOR, product, 1)
 }
+
+/// One set of pen and touchscreen devices: names and product ids.
+#[derive(Debug)]
+struct DeviceSet {
+    pen: (&'static str, u16),
+    touch: (&'static str, u16),
+    /// The main set also has the keyboard.
+    keyboard: bool,
+}
+
+const MAIN_SET: DeviceSet = DeviceSet {
+    pen: ("Inkbridge Pen", uinput_ids::PEN),
+    touch: ("Inkbridge Touch", uinput_ids::TOUCH),
+    keyboard: true,
+};
+
+const EXTRA_SET: DeviceSet = DeviceSet {
+    pen: ("Inkbridge Pen (extra screen)", uinput_ids::EXTRA_PEN),
+    touch: ("Inkbridge Touch (extra screen)", uinput_ids::EXTRA_TOUCH),
+    keyboard: false,
+};
 
 /// Fingers the virtual touchscreen tracks at once (multitouch slots).
 const TOUCH_SLOTS: u8 = 10;
 
 pub struct UinputPenSink {
+    set: &'static DeviceSet,
     pen: VirtualDevice,
     wheel: Option<VirtualDevice>,
     desktop: Region,
@@ -88,6 +100,18 @@ impl UinputPenSink {
     /// Creates the virtual tablet covering `desktop` (the bounding box of all
     /// monitors, in physical pixels).
     pub fn new(desktop: Region) -> Result<Self, InjectError> {
+        Self::with_set(desktop, &MAIN_SET)
+    }
+
+    /// A second pen and touchscreen for the extra screen, with product ids
+    /// of their own, so the desktop maps them to that monitor while the
+    /// main ones stay on the primary monitor. Keys and scrolling go
+    /// through the main set: this one has no keyboard.
+    pub fn for_extra_screen(desktop: Region) -> Result<Self, InjectError> {
+        Self::with_set(desktop, &EXTRA_SET)
+    }
+
+    fn with_set(desktop: Region, set: &'static DeviceSet) -> Result<Self, InjectError> {
         let axis = |code, min: i32, max: i32, res: i32| {
             UinputAbsSetup::new(code, AbsInfo::new(0, min, max, 0, 0, res))
         };
@@ -106,8 +130,8 @@ impl UinputPenSink {
         props.insert(PropType::DIRECT); // a display tablet: positions are on the screen
         let pen = VirtualDevice::builder()
             .map_err(|e| unavailable(&e))?
-            .name("Inkbridge Pen")
-            .input_id(device_id(PEN_PRODUCT))
+            .name(set.pen.0)
+            .input_id(device_id(set.pen.1))
             .with_keys(&keys)
             .and_then(|b| b.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X, 0, w - 1, 10)))
             .and_then(|b| b.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y, 0, h - 1, 10)))
@@ -119,7 +143,13 @@ impl UinputPenSink {
             .and_then(|b| b.with_properties(&props))
             .and_then(evdev::uinput::VirtualDeviceBuilder::build)
             .map_err(|e| unavailable(&e))?;
+        let keyboard = if set.keyboard {
+            keyboard_device().map_err(|e| e.to_string())
+        } else {
+            Err("keys go through the main display's devices".into())
+        };
         Ok(Self {
+            set,
             pen,
             wheel: None,
             desktop,
@@ -130,7 +160,7 @@ impl UinputPenSink {
             wheel_rest: (0.0, 0.0),
             touch: None,
             fingers: Fingers::default(),
-            keyboard: keyboard_device().map_err(|e| e.to_string()),
+            keyboard,
         })
     }
 
@@ -198,7 +228,7 @@ impl UinputPenSink {
             let dev = VirtualDevice::builder()
                 .map_err(|e| unavailable(&e))?
                 .name("Inkbridge Scroll")
-                .input_id(device_id(SCROLL_PRODUCT))
+                .input_id(device_id(uinput_ids::SCROLL))
                 .with_relative_axes(&rel)
                 .and_then(|b| b.with_keys(&keys))
                 .and_then(evdev::uinput::VirtualDeviceBuilder::build)
@@ -220,8 +250,8 @@ impl UinputPenSink {
             props.insert(PropType::DIRECT);
             let dev = VirtualDevice::builder()
                 .map_err(|e| unavailable(&e))?
-                .name("Inkbridge Touch")
-                .input_id(device_id(TOUCH_PRODUCT))
+                .name(self.set.touch.0)
+                .input_id(device_id(self.set.touch.1))
                 .with_keys(&keys)
                 .and_then(|b| b.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X, w)))
                 .and_then(|b| b.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y, h)))
@@ -254,7 +284,7 @@ fn keyboard_device() -> Result<VirtualDevice, InjectError> {
     VirtualDevice::builder()
         .map_err(|e| unavailable(&e))?
         .name("Inkbridge Keyboard")
-        .input_id(device_id(KEYBOARD_PRODUCT))
+        .input_id(device_id(uinput_ids::KEYBOARD))
         .with_keys(&keys)
         .and_then(evdev::uinput::VirtualDeviceBuilder::build)
         .map_err(|e| unavailable(&e))

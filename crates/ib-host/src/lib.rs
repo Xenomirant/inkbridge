@@ -8,7 +8,8 @@ pub mod adb;
 pub mod clock;
 pub mod displays;
 pub mod links;
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+// Built for tests everywhere: its routing runs on fakes.
+#[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
 pub mod linux_sink;
 pub mod pairing_page;
 pub mod pen_thread;
