@@ -113,10 +113,15 @@ inkbridge/
   place whose last screen is gone first. Within that number no tablet's screen is taken by another.
   When every one is in use, a tablet that asks takes one: that of a tablet not in session first,
   else the one held longest. It changes hands once it was reshaped or made for that tablet. The
-  Windows and Linux backends make one screen so far, so there the newer request takes it. macOS
-  makes one per tablet, each `CGVirtualDisplay` with a serial of its tablet and kind, from the
-  fingerprint, as macOS keeps a display's arrangement by its serial. So a macOS screen is never
-  reshaped for another tablet: the tablet taking it gets a new one. A reshape may give
+  Windows backend makes two, one per monitor of the Virtual Display Driver: the place picks a
+  monitor that no other extra screen holds and where it goes, the first right of the computer's
+  monitors and the second left of them, so one coming, going or turning never moves the other. The
+  host keeps track of which monitors its extra screens hold, as Windows may put one on the desktop
+  by itself, and takes such monitors off the desktop. macOS makes one per tablet, each
+  `CGVirtualDisplay` with a serial of its tablet and kind, from the fingerprint, as macOS keeps a
+  display's arrangement by its serial. So a macOS screen is never reshaped for another tablet: the
+  tablet taking it gets a new one. The Linux backend makes one so far, so there the newer request
+  takes it. A reshape may give
   a screen another id (Windows' driver restarts for a new shape), and the model takes that id. A
   new kind needs a new screen, so the old one goes first, and if making the new one fails, the
   tablet has none. A session passes its display to capture and to the pen thread. Nothing reads a host-wide

@@ -1369,8 +1369,8 @@ mod mac {
 mod windows {
     use super::{Display, DisplayBackend, ExtraScreen, Slot, VirtualScreen};
 
-    /// One extra screen at a time so far (the default `max_screens`): the
-    /// driver is installed with one monitor, so the slot is not needed yet.
+    /// An extra screen per monitor of the Virtual Display Driver: the
+    /// slot's place picks the monitor and where it goes on the desktop.
     pub struct Backend;
 
     struct Screen(ib_capture::WindowsVirtualDisplay);
@@ -1407,14 +1407,21 @@ mod windows {
             ib_capture::WindowsVirtualDisplay::supported()
         }
 
+        /// The driver's monitors. An install by an older version has one
+        /// until the first extra screen reloads the driver; until then a
+        /// second tablet's extra screen fails and it shows a real display.
+        fn max_screens(&self) -> usize {
+            usize::try_from(ib_capture::VDD_MONITORS).unwrap_or(1)
+        }
+
         fn create(
             &self,
             wanted: &ExtraScreen,
-            _slot: Slot,
+            slot: Slot,
         ) -> anyhow::Result<Box<dyn VirtualScreen>> {
             let (w, h) = wanted.area;
             Ok(Box::new(Screen(ib_capture::WindowsVirtualDisplay::new(
-                "Inkbridge tablet",
+                slot.index,
                 w,
                 h,
                 wanted.picture,

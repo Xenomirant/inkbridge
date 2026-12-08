@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8, decision 8, the shared part of step 7 and macOS serials done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8, decision 8, the shared part of step 7, its Windows part and macOS serials done, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -177,13 +177,15 @@ Steps, each one approvable on its own:
    to `DisplayBackend::max_screens` and the session limit, and makes each for a `Slot` (place and
    tablet). A place has one screen at a time: a new one there waits until the last one is gone from
    the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use (built
-   for now: it takes that of a tablet not in session, else the one held longest). Per OS still to
+   for now: it takes that of a tablet not in session, else the one held longest). Windows done:
+   two VDD monitors, one per tablet, placed right and left of the computer's monitors, held by the
+   host's extra screens rather than judged by being on the desktop, and an older install moved over
+   by one reload (not yet checked on the PC). Per OS still to
    do: macOS: serial per tablet (done: from the fingerprint, one per tablet and kind), and a guard
    against FB17797423 (restart the other capture after a virtual display comes or goes, check the
    first frame size). The guard is not built. The forum thread says the bug hits a stream started
    after the change, so a restart may cause it, and the frame keeps the size the stream was set
-   to, so the size can't show it. Open for the maintainer. Windows: VDD count 2 at install, a
-   monitor per tablet, migration for existing installs. Linux: a token file per
+   to, so the size can't show it. Open for the maintainer. Linux: a token file per
    tablet, and a uinput pen and touchscreen per extra screen with distinct product ids, cleaned up on
    exit. With step 4's one extra screen, Linux already has two pairs: the main one, mapped to the
    primary monitor, and one for the extra screen (`494b:0005`, `494b:0006`), made on its first use
