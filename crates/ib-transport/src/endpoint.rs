@@ -67,6 +67,37 @@ fn bind_udp_as_is(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
+/// Binds UDP on `addr` and, with `bind_tcp`, TCP on the same port. A
+/// port the OS chose (`addr` has port 0) whose TCP side is taken is given
+/// up for another, so the fallback listens wherever QUIC does. A port
+/// asked for is kept: without TCP if TCP can't have it.
+fn bind_both<T>(
+    addr: SocketAddr,
+    mut bind_tcp: impl FnMut(SocketAddr) -> Result<T, TransportError>,
+) -> Result<(std::net::UdpSocket, Option<T>), TransportError> {
+    // Held until the end, so the OS doesn't hand out a port given up again.
+    let mut given_up = Vec::new();
+    loop {
+        let udp = bind_udp(addr)?;
+        let port = udp.local_addr()?.port();
+        match bind_tcp(SocketAddr::new(addr.ip(), port)) {
+            Ok(tcp) => return Ok((udp, Some(tcp))),
+            Err(TransportError::Io(e))
+                if addr.port() == 0
+                    && e.kind() == std::io::ErrorKind::AddrInUse
+                    && given_up.len() + 1 < BIND_ATTEMPTS =>
+            {
+                tracing::debug!("TCP port {port} taken, trying another port");
+                given_up.push(udp);
+            }
+            Err(e) => {
+                tracing::warn!("TCP fallback unavailable on port {port}: {e}");
+                return Ok((udp, None));
+            }
+        }
+    }
+}
+
 /// Stream bytes that may be buffered or in flight, unacknowledged: about
 /// 40 ms of video at the highest bitrate.
 const SEND_WINDOW: u64 = 128 * 1024;
@@ -154,29 +185,21 @@ pub struct HostEndpoint {
 
 impl HostEndpoint {
     /// Binds QUIC on `addr`, and TCP on the same port if it is free (the
-    /// host works without the fallback otherwise).
+    /// host works without the fallback otherwise). On port 0, a port is
+    /// found that is free for both.
     pub fn bind(identity: &Identity, addr: SocketAddr) -> Result<Self, TransportError> {
         let verifier = Arc::new(AnyClientCert {
             provider: provider(),
         });
         let cfg = server_config(identity, verifier.clone())?;
+        let tls = Arc::new(tls_server_config(identity, verifier)?);
+        let (udp, tcp) = bind_both(addr, |at| TcpAcceptor::bind(at, tls.clone()))?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(cfg),
-            bind_udp(addr)?,
+            udp,
             Arc::new(quinn::TokioRuntime),
         )?;
-        let port = endpoint.local_addr()?.port();
-        let tcp = match TcpAcceptor::bind(
-            SocketAddr::new(addr.ip(), port),
-            Arc::new(tls_server_config(identity, verifier)?),
-        ) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                tracing::warn!("TCP fallback unavailable on port {port}: {e}");
-                None
-            }
-        };
         Ok(Self {
             endpoint,
             tcp,
@@ -628,6 +651,56 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} at {at}"))
         }
+    }
+
+    /// On port 0, a port whose TCP side is taken is given up for another:
+    /// the TCP fallback always listens beside QUIC.
+    #[test]
+    fn any_port_is_one_free_for_tcp_too() {
+        let mut tried = Vec::new();
+        let (udp, tcp) = bind_both("127.0.0.1:0".parse().unwrap(), |at| {
+            tried.push(at.port());
+            if tried.len() < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into())
+            } else {
+                Ok(at)
+            }
+        })
+        .unwrap();
+        assert_eq!(tried.len(), 3);
+        assert!(tried[0] != tried[1] && tried[1] != tried[2] && tried[0] != tried[2]);
+        assert_eq!(tcp.unwrap().port(), udp.local_addr().unwrap().port());
+        assert_eq!(tried[2], udp.local_addr().unwrap().port());
+    }
+
+    /// A port asked for stays the host's port even when TCP can't have it,
+    /// and a port 0 whose TCP side never comes free ends without TCP.
+    #[test]
+    fn a_port_asked_for_is_kept_without_tcp() {
+        let taken = || -> Result<(), TransportError> {
+            Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into())
+        };
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut tries = 0;
+        let (udp, tcp) = bind_both(SocketAddr::from(([127, 0, 0, 1], port)), |_| {
+            tries += 1;
+            taken()
+        })
+        .unwrap();
+        assert_eq!(
+            (udp.local_addr().unwrap().port(), tcp, tries),
+            (port, None, 1)
+        );
+
+        let mut tries = 0;
+        let (_, tcp) = bind_both("127.0.0.1:0".parse().unwrap(), |_| {
+            tries += 1;
+            taken()
+        })
+        .unwrap();
+        assert_eq!((tcp, tries), (None, BIND_ATTEMPTS));
     }
 
     /// A dual-stack socket on any port never gets one an IPv4 socket

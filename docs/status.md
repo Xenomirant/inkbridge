@@ -438,7 +438,9 @@ latency with two pipelines (step 5).
 - **Ports on macOS:** macOS can give a dual-stack UDP socket on port 0 a port that an IPv4 socket
   already holds, and lets one bind a port held on `0.0.0.0`. IPv4 datagrams to that port then reach
   the other socket: a QUIC handshake over it times out after 5 s (seen as loopback tests failing now
-  and then). Dual-stack sockets now take their port over IPv4 first, where the kernel checks.
+  and then). Dual-stack sockets now take their port over IPv4 first, where the kernel checks. A
+  host that picks its own port (its preferred one taken) picks one whose TCP side is free too, so
+  the TCP fallback always listens beside QUIC.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

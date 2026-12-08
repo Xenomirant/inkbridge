@@ -81,9 +81,9 @@ moves its canvas). Otherwise (macOS, pen-only sessions, older hosts) the client 
 `Scroll` for fingers moving together, pinch `Touch` frames for fingers spreading.
 
 ## TCP fallback (ADR-0009)
-Same port number as QUIC, TLS 1.3 with the same certificates, pinning and ALPN. A session is **three
-TCP connections**, all opened by the tablet, so pen samples never queue behind video inside one TCP
-stream:
+Same port number as QUIC (a host that picks its own port picks one free for both), TLS 1.3 with the
+same certificates, pinning and ALPN. A session is **three TCP connections**, all opened by the
+tablet, so pen samples never queue behind video inside one TCP stream:
 
 | Preamble channel byte | Carries |
 |---|---|
