@@ -126,15 +126,18 @@ impl MacVirtualDisplay {
     /// Adds a display named `name` for a tablet area of `width × height`
     /// pixels, at size step `step` of [`SIZE_STEPS`].
     ///
-    /// `sharp` tells the two kinds of extra screen apart (the whole drawing
-    /// area, or what the decoder takes pixel for pixel): the system
-    /// remembers the arrangement of each separately.
+    /// `sharp` is the kind of extra screen (the whole drawing area, or
+    /// what the decoder takes pixel for pixel). The system remembers a
+    /// display's arrangement by its `serial`: give each kind of each tablet
+    /// a serial of its own, the same every time, so that two displays that
+    /// exist at once differ.
     pub fn new(
         name: &str,
         width: u32,
         height: u32,
         step: usize,
         sharp: bool,
+        serial: u32,
     ) -> Result<Self, CaptureError> {
         let classes = Classes::find()?;
         let queue = DispatchQueue::new("org.inkbridge.virtual-display", None);
@@ -155,10 +158,11 @@ impl MacVirtualDisplay {
             let _: () = msg_send![&*descriptor, setMaxPixelsWide: max];
             let _: () = msg_send![&*descriptor, setMaxPixelsHigh: max];
             let _: () = msg_send![&*descriptor, setSizeInMillimeters: size];
-            // Any fixed ids: the system remembers arrangement and scale by them.
+            // Fixed vendor and product, the caller's serial: the system
+            // remembers arrangement and scale by them.
             let _: () = msg_send![&*descriptor, setVendorID: 0x1b1b_u32];
             let _: () = msg_send![&*descriptor, setProductID: 0x1b01_u32];
-            let _: () = msg_send![&*descriptor, setSerialNum: 1 + u32::from(sharp)];
+            let _: () = msg_send![&*descriptor, setSerialNum: serial];
             let alloc: objc2::rc::Allocated<AnyObject> = msg_send![classes.display, alloc];
             msg_send![alloc, initWithDescriptor: &*descriptor]
         };
@@ -346,7 +350,8 @@ mod tests {
         };
         // As in the host: the process has looked at the displays before.
         let before = crate::mac_displays().len();
-        let mut display = MacVirtualDisplay::new("Inkbridge test", 1920, 1200, 2, false).unwrap();
+        let mut display =
+            MacVirtualDisplay::new("Inkbridge test", 1920, 1200, 2, false, 1).unwrap();
         let id = display.id();
         std::thread::sleep(std::time::Duration::from_secs(1));
         let seen = listed(id).expect("the display is listed");

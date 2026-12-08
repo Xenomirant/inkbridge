@@ -474,6 +474,37 @@ capture (both get frames, one capture open at a time, closed after both left). N
 which CI builds. Not checked on a real GNOME desktop yet: run `--self-test` (its capture now goes
 through the shared source) and two tablets on the main display.
 
+Step 7, the shared part done (decision 10): an extra screen per tablet in the display model
+(`ib-host/src/displays.rs`). Each tablet that asks gets its own, up to as many as the backend can
+make at once (`DisplayBackend::max_screens`, 1 by default) and the host serves tablets
+(`Displays::set_session_limit`, set from `max_sessions` when the host runs). The backend makes and
+reshapes each screen for a `Slot`: a place below `max_screens`, and the tablet's fingerprint, so a
+backend can pick a monitor, serial or restore token per screen. A place has one screen at a time:
+a new one there is made only once the last one is gone from the OS, also when a grace, a stopped
+extra screen or an overtaken request drops it on another thread, and a free place whose last screen
+is gone comes first.
+Within that number one tablet's screen is never taken by another. Each screen has its own grace,
+remembered choice and request: of two requests from the same tablet the newer wins, other tablets'
+screens are not touched, and a host stop drops every screen, also one being made. When every
+screen is in use, a tablet that asks takes one (that of a tablet not in session first, else the one
+held longest), and the tablet that had it is told and moves to the main display, as in step 4. This
+rule is provisional: the ADR does not decide it, and it awaits the maintainer's choice.
+Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
+The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
+sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
+The Windows and Linux backends still make one screen (`max_screens` 1).
+macOS makes one per tablet (step 7, macOS part): each `CGVirtualDisplay` has a serial of its own
+tablet and kind, taken from the fingerprint (`mac_serial`), so macOS keeps each tablet's
+arrangement, and the second one is named "Inkbridge tablet 2". A screen can't be reshaped for
+another tablet, as its serial is the old tablet's: the tablet taking it gets a new one, made once
+the old one is gone. The old shared serials (1 and 2) are no longer used, so each tablet's first
+extra screen after the update starts at macOS's default place. Not built: the guard against
+FB17797423 (see ADR-0014, step 7). Tested on the fake backend: two tablets with an extra screen
+each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
+flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
+renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use, the session limit capping the screens, routes per screen
+id, a screen that stays its tablet's made anew for the tablet taking it, and the macOS serials; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
+
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test

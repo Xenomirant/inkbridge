@@ -83,9 +83,11 @@ display reads that one stream: one capture, opened when the first tablet starts 
 with the last, keeps the newest frame, and each tablet cuts its own part out of it at its own pace
 (`ib-capture/src/shared.rs`). A tablet alone there costs what it did before. With two, each copies
 its part of every frame it takes. On X11 every session captures the main display on its own, as on
-macOS and Windows. There is one extra screen: a tablet that asks for it takes it, and the tablet
-that had it moves to the main display. A portal token per tablet and a uinput pair per extra screen
-for two extra screens come later (ADR-0014 step 7).
+macOS and Windows. The host's display model gives each tablet an extra screen of its own, but the
+GNOME backend makes one so far: a tablet that asks for it takes it, and the tablet that had it moves
+to the main display. A portal token per tablet and a uinput pair per extra screen for two extra
+screens come later (ADR-0014 step 7). The pen's route to an extra screen already says which one it
+is (`DisplayRoute::extra_screen`), so a pair can be picked per screen.
 
 ## Hardware encoding (VA-API)
 

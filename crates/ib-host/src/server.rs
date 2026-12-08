@@ -731,6 +731,8 @@ impl Host {
     /// Wi-Fi, and tablets on a cable, which this host dials. `on_paired`
     /// runs when a tablet has paired, e.g. to show a new QR code.
     pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync + 'static) {
+        // An extra screen per tablet in session, as many as the OS can make.
+        self.displays().set_session_limit(self.max_sessions());
         let on_paired: OnPaired = Arc::new(on_paired);
         tokio::join!(self.accept_loop(&on_paired), self.links_loop());
     }
@@ -1540,8 +1542,8 @@ impl Host {
 
     /// A session starts while the tablet should be an extra display
     /// (`--extend`, or it was one in its last session): make it one again,
-    /// unless another tablet in session is the extra screen. Returns
-    /// whether it became one.
+    /// unless that takes an extra screen from another tablet in session.
+    /// Returns whether it became one.
     fn restore_extra_display(&self, session: &mut SessionState) -> bool {
         let displays = self.displays();
         let owner = session.owner;
@@ -1549,7 +1551,9 @@ impl Host {
             return false;
         }
         if displays.extra_taken(owner) {
-            tracing::info!("another tablet is the extra screen, this one shows a display");
+            tracing::info!(
+                "every extra screen is another tablet's in session, this one shows a display"
+            );
             return false;
         }
         // One left from the last session keeps its shape: the drawing
@@ -2053,19 +2057,16 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// How the pen reaches display `id`: whether it is the extra screen, and
-/// that screen's own input session (Linux portal). Looked up by the
-/// session, so the pen thread never waits for the display model. Waits for
-/// no reshape of the extra screen (see [`Displays::extra_input_sink`]).
+/// How the pen reaches display `id`: whether it is an extra screen (and
+/// which), and that screen's own input session (Linux portal). Looked up
+/// by the session, so the pen thread never waits for the display model.
+/// Waits for no reshape of an extra screen (see
+/// [`Displays::extra_input_sink`]).
 fn display_route(displays: &Displays, id: u64) -> ib_inject::DisplayRoute {
-    let extra_screen = displays.is_extra(id);
+    let extra_screen = displays.extra_index(id);
     ib_inject::DisplayRoute {
         extra_screen,
-        own_input: if extra_screen {
-            displays.extra_input_sink()
-        } else {
-            None
-        },
+        own_input: extra_screen.and_then(|_| displays.extra_input_sink(id)),
     }
 }
 
@@ -3849,6 +3850,8 @@ mod tests {
         renumber: crate::displays::tests::Renumber,
         /// Set: the next virtual display made waits.
         hold_create: crate::displays::tests::Hold,
+        /// How many virtual displays it can have at once (0: one).
+        screens: crate::displays::tests::Screens,
         /// While set, opening capture waits.
         hold_capture: Arc<std::sync::atomic::AtomicBool>,
         /// Set: the main display can't be captured.
@@ -3905,6 +3908,7 @@ mod tests {
             refuse: switches.refuse,
             renumber: switches.renumber,
             hold_create: switches.hold,
+            screens: switches.screens,
             hold_capture,
             main_broken,
         };
@@ -4203,6 +4207,99 @@ mod tests {
         let region = wait_for(&mut ctl_a, set_region_msg).await;
         assert!(region.width <= 3000 && region.height <= 2000, "{region:?}");
         assert_eq!(names(&host), ["Pad A", "Pad B"]);
+    }
+
+    /// With an OS that makes two extra screens, two tablets are extra
+    /// screens at once: neither is moved for the other, each lists only
+    /// its own, and the one that leaves removes only its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tablets_are_extra_screens_at_once() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        os.screens.store(2, std::sync::atomic::Ordering::SeqCst);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        ctl_a
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        assert!(menu.iter().all(|d| d.name != crate::platform::EXTRA_NAME));
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+        let extras = menu
+            .iter()
+            .filter(|d| d.name == crate::platform::EXTRA_NAME)
+            .count();
+        assert_eq!(extras, 1, "B lists its own only: {menu:?}");
+
+        // A keeps its own: it is not moved.
+        let moved = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            wait_for(&mut ctl_a, displays_msg),
+        )
+        .await;
+        assert!(moved.is_err(), "{moved:?}");
+        let displays = host.displays();
+        let (fa, fb) = (a.fingerprint(), b.fingerprint());
+        let shown = (displays.chosen(fa), displays.chosen(fb));
+        assert!(shown.0.is_some_and(|id| displays.is_extra(id)));
+        assert!(shown.1.is_some_and(|id| displays.is_extra(id)));
+        assert_ne!(shown.0, shown.1);
+
+        ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
+        until(|| displays.extra_screen(fb).is_none()).await;
+        assert!(displays.extra_screen(fa).is_some());
+        assert!(displays.still_shows(fa, shown.0));
+        assert_eq!(names(&host), ["Pad A"]);
+    }
+
+    /// The pen's route to each extra screen is that screen's own: its
+    /// place, and its own input (Linux).
+    #[test]
+    fn each_extra_screen_has_its_own_pen_route() {
+        use std::sync::atomic::Ordering;
+        let (displays, os) = crate::displays::tests::fake(&[]);
+        os.screens.store(2, Ordering::SeqCst);
+        os.own_input.store(true, Ordering::SeqCst);
+        displays.set_session_limit(2);
+        let wanted = crate::platform::ExtraScreen {
+            viewport: (1920, 1200),
+            area: (1920, 1200),
+            picture: (1920, 1200),
+            sharp: false,
+            step: 0,
+        };
+        let extra_for = |owner| {
+            let index = displays.extend(owner, wanted, &|| {}).unwrap();
+            displays.switch(owner, index).unwrap().id
+        };
+        let a = extra_for(ib_transport::Fingerprint([1; 32]));
+        let b = extra_for(ib_transport::Fingerprint([2; 32]));
+
+        let at = ib_geometry::DesktopPoint { x: 1.0, y: 1.0 };
+        let sample = ib_protocol::PenSample::default();
+        for (id, place) in [(b, 1), (a, 0)] {
+            let route = display_route(displays, id);
+            assert_eq!(route.extra_screen, Some(place));
+            route.own_input.unwrap().emit(&sample, at).unwrap();
+        }
+        assert_eq!(*os.inputs.lock().unwrap(), [b, a]);
+        let main = display_route(displays, displays.all()[0].id);
+        assert!(main.extra_screen.is_none() && main.own_input.is_none());
     }
 
     #[expect(clippy::needless_pass_by_value, reason = "the shape `wait_for` takes")]

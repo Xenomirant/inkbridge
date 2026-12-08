@@ -104,11 +104,22 @@ inkbridge/
 - Displays per tablet (`ib-host/src/displays.rs`): each tablet, by its fingerprint, has its own shown
   display, extra-screen kind and size step, and extra-screen grace. It starts on the display it
   showed last (kept in `displays.txt` in the config folder), or on the main display if that one is
-  gone or another tablet in session shows it. There is one extra screen, and the tablet that asked
-  for it last has it. It changes hands once it was reshaped or made for that tablet. A reshape may
-  give it another id (Windows' driver restarts for a new shape), and the model takes that id. A new kind
-  needs a new screen, so the old one goes first, and if making the new one fails, neither tablet
-  has it. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
+  gone or another tablet in session shows it. Each tablet that asks gets an extra screen of its
+  own, up to as many as the backend can make at once (`DisplayBackend::max_screens`) and the host
+  serves tablets (`max_sessions`). The backend makes each one for a `Slot`: a place below that
+  number, and the tablet, so it can pick a monitor, serial or restore token per screen. A place
+  has one screen at a time: a new one there is made only once the last one is gone from the OS
+  (removing it can take a while, and another thread may do it), and a new screen goes to a free
+  place whose last screen is gone first. Within that number no tablet's screen is taken by another.
+  When every one is in use, a tablet that asks takes one: that of a tablet not in session first,
+  else the one held longest. It changes hands once it was reshaped or made for that tablet. The
+  Windows and Linux backends make one screen so far, so there the newer request takes it. macOS
+  makes one per tablet, each `CGVirtualDisplay` with a serial of its tablet and kind, from the
+  fingerprint, as macOS keeps a display's arrangement by its serial. So a macOS screen is never
+  reshaped for another tablet: the tablet taking it gets a new one. A reshape may give
+  a screen another id (Windows' driver restarts for a new shape), and the model takes that id. A
+  new kind needs a new screen, so the old one goes first, and if making the new one fails, the
+  tablet has none. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
   choice. When one session changes the displays (right after the model changed, also when taking
   the extra screen failed, and before the OS makes a new extra screen when another tablet's was
   removed for it) or ends it tells the others, and a session whose display was taken or is
@@ -159,9 +170,10 @@ computer has one pen, so one session holds it and only its input reaches the sin
 - Keys and text always go through.
 
 Hand-over takes the old holder's pen out of proximity, puts the sink on the new holder's display if it
-differs, and then injects the new sample. A session tells the sink what its display is (the extra
-screen, with its own input on Linux) when it starts showing it, so hand-over looks nothing up and
-starts no process. On Linux with uinput the extra screen has its own pen and touchscreen devices,
+differs, and then injects the new sample. A session tells the sink what its display is (which
+extra screen, with its own input on Linux) when it starts showing it, so hand-over looks nothing up
+and starts no process. The sink keeps what it was told per extra screen, so each tablet's pen
+reaches its own. On Linux with uinput the extra screen has its own pen and touchscreen devices,
 mapped once by GNOME, so switching displays is switching devices. A session that leaves releases the sink only if it held the
 pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
 A session of a tablet of protocol 0.7 or later watches the pen: after the input that moved the pen
@@ -186,8 +198,9 @@ message or a command from another session (`DisplaysChanged`, `Stop`). Reading t
 is cancel-safe (the receiver keeps the bytes of a frame read so far), so a command that comes while
 a message is half there loses nothing of it. Shared: the pen thread with its arbiter (§5.5), the
 display model (§5.3), the pairing store and the cable links. The display model is locked only to
-decide and to record: the OS makes or reshapes the extra screen without the lock (GNOME waits for
-the user's answer to its dialog), and of two requests at once the newer one wins. One function, `admit`
+decide and to record: the OS makes or reshapes an extra screen without the lock (GNOME waits for
+the user's answer to its dialog), and of two requests at once for the same screen the newer one
+wins. One function, `admit`
 (`server/admission.rs`), places an authenticated tablet: it starts beside the others while there is
 room, replaces its own session, takes over the session whose pen touched its screen longest ago if
 its user asked, and is told who is in session (`InUse`) or `Busy` otherwise. The cable links ask for
