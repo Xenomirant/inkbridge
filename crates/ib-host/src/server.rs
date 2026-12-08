@@ -1590,8 +1590,10 @@ impl Host {
         let displays = self.displays();
         let wanted = self.extra_screen(owner, viewport, client_max, sharp);
         // The OS takes a moment to add the display; GNOME asks the user
-        // the first time.
-        blocking(|| displays.extend(owner, wanted)).and_then(|index| displays.switch(owner, index))
+        // the first time. A tablet that loses its extra screen meanwhile is
+        // told at once, so it stops using it.
+        blocking(|| displays.extend(owner, wanted, &|| self.displays_changed(owner)))
+            .and_then(|index| displays.switch(owner, index))
     }
 
     /// What the tablet's menu offers besides the displays: the kinds of
@@ -3292,6 +3294,8 @@ mod tests {
         refuse: crate::displays::tests::Refuse,
         /// Set: a reshaped virtual display gets a new id.
         renumber: crate::displays::tests::Renumber,
+        /// Set: the next virtual display made waits.
+        hold_create: crate::displays::tests::Hold,
         /// While set, opening capture waits.
         hold_capture: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -3339,6 +3343,7 @@ mod tests {
             plugged: switches.plugged,
             refuse: switches.refuse,
             renumber: switches.renumber,
+            hold_create: switches.hold,
             hold_capture,
         };
         (host, identity, addr, os)
@@ -3503,6 +3508,50 @@ mod tests {
         assert_eq!(current, 0, "{menu:?}");
         os.hold_capture
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+    }
+
+    /// B asks for A's extra screen as the other kind and the OS takes its
+    /// time to make it (GNOME's dialog): A is told once its screen is gone,
+    /// not after B's is made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tablet_losing_the_extra_screen_is_told_before_a_new_one_is_made() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        let fill = menu.iter().position(|d| d.name.contains("fill")).unwrap();
+        ctl_a
+            .send(&ControlMessage::SelectDisplay {
+                index: u8::try_from(fill).unwrap(),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        let sharp = menu
+            .iter()
+            .position(|d| d.name.contains("sharpest"))
+            .unwrap();
+        let (asked_tx, _asked) = std::sync::mpsc::channel();
+        let (answer, answer_rx) = std::sync::mpsc::channel();
+        *os.hold_create.lock().unwrap() = Some((asked_tx, answer_rx));
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: u8::try_from(sharp).unwrap(),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(current, 0, "{menu:?}");
+        assert!(menu.iter().all(|d| d.name != crate::platform::EXTRA_NAME));
+
+        answer.send(()).unwrap();
         let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
         assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
     }

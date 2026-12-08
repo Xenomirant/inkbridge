@@ -611,21 +611,27 @@ impl Displays {
     /// a new one (also if making that one fails). If the reshape fails, it
     /// keeps its screen. Its running session learns it from
     /// [`still_shows`](Self::still_shows) once the server tells it the
-    /// displays changed, and restarts its capture there. Returns its
-    /// position in [`for_tablet`](Self::for_tablet); the caller switches
-    /// to it.
+    /// displays changed, and restarts its capture there: `taken` runs, without
+    /// the state lock, as soon as that tablet lost the screen in this model,
+    /// before the OS makes a new one. Returns its position in
+    /// [`for_tablet`](Self::for_tablet); the caller switches to it.
     ///
     /// The OS makes or reshapes the screen without the state lock (GNOME
     /// asks the user first), so other sessions go on meanwhile. Of two
     /// requests at once the newer one wins: the older one fails.
-    pub fn extend(&self, owner: Owner, wanted: ExtraScreen) -> anyhow::Result<usize> {
+    pub fn extend(
+        &self,
+        owner: Owner,
+        wanted: ExtraScreen,
+        taken: &dyn Fn(),
+    ) -> anyhow::Result<usize> {
         let (width, height) = wanted.area;
         anyhow::ensure!(width > 0 && height > 0, "the tablet's size isn't known yet");
         anyhow::ensure!(
             self.backend.virtual_supported(),
             "using the tablet as an extra screen isn't available on this computer"
         );
-        let id = self.make_extra(owner, wanted)?;
+        let id = self.make_extra(owner, wanted, taken)?;
         // The OS adds the display, and changes its shape, a moment later.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
@@ -645,8 +651,22 @@ impl Displays {
 
     /// Reshapes the extra screen for `owner`, or makes a new one, and
     /// returns its id. The state lock is held only to decide and to put
-    /// the result in place, never while the OS works.
-    fn make_extra(&self, owner: Owner, wanted: ExtraScreen) -> anyhow::Result<u64> {
+    /// the result in place, never while the OS works. `taken` runs when
+    /// another tablet lost its screen, as [`extend`](Self::extend) says.
+    fn make_extra(
+        &self,
+        owner: Owner,
+        wanted: ExtraScreen,
+        taken: &dyn Fn(),
+    ) -> anyhow::Result<u64> {
+        // A screen removed for `owner`'s: the tablet that had it is told
+        // before it goes from the OS (which can take a while).
+        let drop_told = |gone: Option<Extra>| {
+            if gone.as_ref().is_some_and(|g| g.owner != owner) {
+                taken();
+            }
+            drop(gone);
+        };
         let (request, same_kind, gone) = {
             let mut state = self.state();
             state.request += 1;
@@ -660,9 +680,9 @@ impl Displays {
                 _ => (request, None, state.clear_for(owner)),
             }
         };
-        drop(gone);
+        drop_told(gone);
         if let Some(screen) = same_kind {
-            if let Some(id) = self.reshape_extra(owner, &screen, wanted, request)? {
+            if let Some(id) = self.reshape_extra(owner, &screen, wanted, request, taken)? {
                 return Ok(id);
             }
             // A shape the display can't take means a new one, again the
@@ -676,7 +696,7 @@ impl Displays {
                     .is_some_and(|e| Arc::ptr_eq(&e.screen, &screen));
                 if still { state.clear_for(owner) } else { None }
             };
-            drop(gone);
+            drop_told(gone);
             drop(screen);
         }
         let made = self.backend.create(&wanted)?;
@@ -697,18 +717,20 @@ impl Displays {
             owner,
         });
         drop(state);
-        drop(gone);
+        drop_told(gone);
         Ok(id)
     }
 
     /// Reshapes `screen`, the extra screen when `request` came, for
-    /// `owner` and hands it over. `None`: it can't take that shape.
+    /// `owner` and hands it over (`taken` runs if another tablet had it).
+    /// `None`: it can't take that shape.
     fn reshape_extra(
         &self,
         owner: Owner,
         screen: &Shared,
         wanted: ExtraScreen,
         request: u64,
+        taken: &dyn Fn(),
     ) -> anyhow::Result<Option<u64>> {
         let mut locked = lock(screen);
         // Checked with the screen locked: a newer request reshapes it
@@ -720,8 +742,10 @@ impl Displays {
         let (id, listing, own_input) = (locked.id(), locked.own_listing(), locked.has_input_sink());
         let mut state = self.state();
         state.ensure_newest(request)?;
+        let mut handed = false;
         let gone = match state.extra.as_mut() {
             Some(e) if Arc::ptr_eq(&e.screen, screen) => {
+                handed = e.owner != owner;
                 e.listing = listing;
                 e.made_for = wanted;
                 // Handed over while the old id is kept: the tablet losing
@@ -756,6 +780,9 @@ impl Displays {
         };
         drop(state);
         drop(locked);
+        if handed || gone.as_ref().is_some_and(|g| g.owner != owner) {
+            taken();
+        }
         drop(gone);
         Ok(Some(id))
     }
@@ -1157,7 +1184,7 @@ pub(crate) mod tests {
     /// Set: the next virtual display the fake OS makes waits, as GNOME's
     /// dialog does. It says so on the first channel and goes on when the
     /// second one gets a message (or closes).
-    type Hold = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+    pub(crate) type Hold = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
 
     /// Set: the fake OS refuses to make or reshape a virtual display.
     pub(crate) type Refuse = Arc<AtomicBool>;
@@ -1299,6 +1326,8 @@ pub(crate) mod tests {
         pub(crate) refuse: Refuse,
         /// Set: a reshaped virtual display gets a new id.
         pub(crate) renumber: Renumber,
+        /// Set: the next virtual display made waits.
+        pub(crate) hold: Hold,
     }
 
     /// The display model over a fake OS (for the server's tests): a main
@@ -1312,6 +1341,7 @@ pub(crate) mod tests {
             plugged: fake.plugged.clone(),
             refuse: fake.refuse.clone(),
             renumber: fake.renumber.clone(),
+            hold: fake.hold.clone(),
         };
         (
             Box::leak(Box::new(Displays::new(
@@ -1389,7 +1419,7 @@ pub(crate) mod tests {
         let (_, a) = d.session_started(A);
         let (_, b) = d.session_started(B);
         d.switch(B, 1).unwrap();
-        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false)));
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
         h.asked.recv().unwrap();
 
         promptly(move || {
@@ -1422,10 +1452,10 @@ pub(crate) mod tests {
             Box::new(fake),
             Duration::from_secs(60),
         )));
-        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         let extra = d.switch(A, index).unwrap().id;
         *hold.lock().unwrap() = Some((asked_tx, answer_rx));
-        let taking = std::thread::spawn(move || d.extend(B, wanted((2560, 1600), false)));
+        let taking = std::thread::spawn(move || d.extend(B, wanted((2560, 1600), false), &|| {}));
         asked.recv().unwrap();
 
         promptly(move || {
@@ -1447,10 +1477,10 @@ pub(crate) mod tests {
             Duration::from_secs(60),
         )));
         assert!(d.extra_input_sink().is_none(), "no extra screen yet");
-        d.extend(A, wanted((1920, 1200), false)).unwrap();
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         assert!(d.extra_input_sink().is_some());
         // Reshaped in place, it keeps it.
-        d.extend(A, wanted((1200, 1920), false)).unwrap();
+        d.extend(A, wanted((1200, 1920), false), &|| {}).unwrap();
         assert!(d.extra_input_sink().is_some());
     }
 
@@ -1463,10 +1493,10 @@ pub(crate) mod tests {
         let d = h.d;
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
-        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false)));
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
         h.asked.recv().unwrap();
 
-        let index = d.extend(B, wanted((2560, 1600), false)).unwrap();
+        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
         let extra = d.switch(B, index).unwrap().id;
         h.answer.send(()).unwrap();
         making.join().unwrap().unwrap_err();
@@ -1485,7 +1515,7 @@ pub(crate) mod tests {
     fn a_host_stop_drops_an_extra_screen_still_being_made() {
         let h = held();
         let d = h.d;
-        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false)));
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
         h.asked.recv().unwrap();
         d.stop_all();
         h.answer.send(()).unwrap();
@@ -1505,15 +1535,15 @@ pub(crate) mod tests {
     #[test]
     fn the_extra_screen_is_listed_under_its_name_and_reshaped_in_place() {
         let (d, made, _) = displays(Duration::from_secs(60));
-        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         let shown = d.switch(A, index).unwrap();
         assert_eq!(shown.name, EXTRA_NAME);
         // Rotated: the same display takes the new shape.
-        let index = d.extend(A, wanted((1200, 1920), false)).unwrap();
+        let index = d.extend(A, wanted((1200, 1920), false), &|| {}).unwrap();
         assert_eq!(d.for_tablet(A)[index].bounds.height, 1920);
         assert_eq!(made.load(Ordering::SeqCst), 1);
         // The other kind is a new display; the old one is no longer shown.
-        d.extend(A, wanted((1920, 1088), true)).unwrap();
+        d.extend(A, wanted((1920, 1088), true), &|| {}).unwrap();
         assert_eq!(made.load(Ordering::SeqCst), 2);
         assert_eq!(d.chosen(A), None);
     }
@@ -1536,7 +1566,7 @@ pub(crate) mod tests {
         let (d, _, _) = displays(Duration::from_secs(60));
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
-        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         d.switch(A, index).unwrap();
         assert_eq!(d.for_tablet(A).len(), 3);
         assert_eq!(d.for_tablet(B).len(), 2);
@@ -1553,7 +1583,7 @@ pub(crate) mod tests {
         let (d, made, _) = displays(Duration::from_secs(60));
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
-        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         let extra = d.switch(A, index).unwrap().id;
         d.set_extend_wanted(A, true);
         assert!(
@@ -1562,7 +1592,7 @@ pub(crate) mod tests {
         );
         assert!(d.still_shows(A, Some(extra)));
 
-        let index = d.extend(B, wanted((2560, 1600), false)).unwrap();
+        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
         d.switch(B, index).unwrap();
         assert_eq!(made.load(Ordering::SeqCst), 1, "one extra screen, reshaped");
         assert_eq!(d.extra_screen(B).map(|e| e.area), Some((2560, 1600)));
@@ -1592,11 +1622,11 @@ pub(crate) mod tests {
         )));
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
-        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         let old = d.switch(A, index).unwrap().id;
         renumber.store(true, Ordering::SeqCst);
 
-        let index = d.extend(B, wanted((2560, 1600), false)).unwrap();
+        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
         let taken = d.switch(B, index).unwrap();
         assert_ne!(taken.id, old);
         assert_eq!(taken.name, EXTRA_NAME);
@@ -1605,12 +1635,68 @@ pub(crate) mod tests {
         assert!(!d.still_shows(A, Some(old)) && d.still_shows(A, None));
 
         // B rotates: its choice follows the new number at once.
-        let index = d.extend(B, wanted((1600, 2560), false)).unwrap();
+        let index = d.extend(B, wanted((1600, 2560), false), &|| {}).unwrap();
         let rotated = &d.for_tablet(B)[index];
         assert_ne!(rotated.id, taken.id);
         assert_eq!(rotated.name, EXTRA_NAME);
         assert_eq!(d.chosen(B), Some(rotated.id));
         assert!(d.still_shows(B, Some(rotated.id)));
+    }
+
+    /// B takes A's extra screen: `taken` runs once, when A has lost it in
+    /// the model. A reshaping its own screen runs it not.
+    #[test]
+    fn taken_runs_when_another_tablet_loses_the_extra_screen() {
+        let (d, _, _) = displays(Duration::from_secs(60));
+        let count = AtomicUsize::new(0);
+        let taken = || {
+            count.fetch_add(1, Ordering::SeqCst);
+        };
+        d.extend(A, wanted((1920, 1200), false), &taken).unwrap();
+        d.extend(A, wanted((1200, 1920), false), &taken).unwrap();
+        d.extend(A, wanted((1920, 1088), true), &taken).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0, "A's own screen");
+        d.extend(B, wanted((2560, 1600), true), &taken).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "reshaped for B");
+        d.extend(A, wanted((1920, 1200), false), &taken).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2, "a new kind for A");
+    }
+
+    /// B asks for A's extra screen as the other kind: A's screen goes
+    /// first, and A is told before the OS has made B's (GNOME's dialog
+    /// may wait for the user).
+    #[test]
+    fn the_tablet_losing_the_extra_screen_is_told_before_a_new_one_is_made() {
+        let fake = Fake::default();
+        let hold = fake.hold.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let old = d.switch(A, index).unwrap().id;
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        *hold.lock().unwrap() = Some((asked_tx, answer_rx));
+        let (told_tx, told) = mpsc::channel();
+        let taking = std::thread::spawn(move || {
+            d.extend(B, wanted((2560, 1600), true), &|| {
+                told_tx.send(()).unwrap();
+            })
+        });
+
+        told.recv_timeout(Duration::from_secs(2))
+            .expect("A not told");
+        asked.recv().unwrap();
+        assert!(!d.still_shows(A, Some(old)) && d.still_shows(A, None));
+        assert!(!d.is_extra(old));
+
+        answer.send(()).unwrap();
+        let index = taking.join().unwrap().unwrap();
+        assert_eq!(d.switch(B, index).unwrap().name, EXTRA_NAME);
+        assert!(told.try_recv().is_err(), "told once");
     }
 
     /// B asks for A's extra screen and the OS refuses. A reshape that
@@ -1622,18 +1708,19 @@ pub(crate) mod tests {
         let (d, made, refuse) = displays(Duration::from_secs(60));
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
-        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         let extra = d.switch(A, index).unwrap().id;
         d.set_extend_wanted(A, true);
         refuse.store(true, Ordering::SeqCst);
 
-        d.extend(B, wanted((2560, 1600), false)).unwrap_err();
+        d.extend(B, wanted((2560, 1600), false), &|| {})
+            .unwrap_err();
         assert_eq!(d.extra_screen(A).map(|e| e.area), Some((1920, 1200)));
         assert_eq!(d.extra_screen(B), None);
         assert!(d.extend_wanted(A));
         assert!(d.still_shows(A, Some(extra)), "A keeps its screen");
 
-        d.extend(B, wanted((2560, 1600), true)).unwrap_err();
+        d.extend(B, wanted((2560, 1600), true), &|| {}).unwrap_err();
         assert_eq!(made.load(Ordering::SeqCst), 1, "no new screen");
         assert_eq!((d.extra_screen(A), d.extra_screen(B)), (None, None));
         assert!(!d.extend_wanted(A));
@@ -1696,7 +1783,7 @@ pub(crate) mod tests {
     fn a_session_starting_within_the_grace_keeps_the_extra_screen() {
         let (d, _, _) = displays(Duration::from_millis(100));
         let (_, a) = d.session_started(A);
-        d.extend(A, wanted((1920, 1200), false)).unwrap();
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         drop(a);
         let (_, a) = d.session_started(A); // the tablet came back
         std::thread::sleep(Duration::from_millis(250));
@@ -1712,7 +1799,7 @@ pub(crate) mod tests {
     fn another_tablet_coming_does_not_keep_the_extra_screen() {
         let (d, _, _) = displays(Duration::from_millis(100));
         let (_, a) = d.session_started(A);
-        d.extend(A, wanted((1920, 1200), false)).unwrap();
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         drop(a);
         let (b, _b) = d.session_started(B);
         assert!(b.unwrap().primary, "B shows the main display");
@@ -1742,7 +1829,7 @@ pub(crate) mod tests {
         // A comes back and is the extra screen. The old session ending
         // late changes nothing.
         let (_, a) = d.session_started(A);
-        d.extend(A, wanted((1920, 1200), false)).unwrap();
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
         drop(cut_off);
         assert!(d.extra_taken(B));
         drop(a);
@@ -1763,7 +1850,7 @@ pub(crate) mod tests {
         rt.block_on(async {
             let task = tokio::spawn(async move {
                 let (_, _in_session) = d.session_started(A);
-                d.extend(A, wanted((1920, 1200), false)).unwrap();
+                d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
                 std::future::pending::<()>().await;
             });
             tokio::task::yield_now().await;
@@ -1823,7 +1910,7 @@ pub(crate) mod tests {
         let (_, b) = d.session_started(B);
         d.set_sharp_wanted(B, true);
         d.set_step_wanted(B, Some(3));
-        let index = d.extend(B, wanted((1920, 1088), true)).unwrap();
+        let index = d.extend(B, wanted((1920, 1088), true), &|| {}).unwrap();
         d.switch(B, index).unwrap();
         d.set_extend_wanted(B, true);
         drop(b);

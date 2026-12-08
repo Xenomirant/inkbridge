@@ -109,7 +109,8 @@ inkbridge/
   needs a new screen, so the old one goes first, and if making the new one fails, neither tablet
   has it. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
   choice. When one session changes the displays (right after the model changed, also when taking
-  the extra screen failed) or ends it tells the others, and a session whose display was taken or is
+  the extra screen failed, and before the OS makes a new extra screen when another tablet's was
+  removed for it) or ends it tells the others, and a session whose display was taken or is
   gone moves to the main display and goes on; one without a picture tries again. Displays plugged in or out are not watched, so an unplugged display is noticed
   at the next such change.
 - Each session runs on a task of its own, with its own capture and encoder. Without a hardware

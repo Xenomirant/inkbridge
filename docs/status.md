@@ -358,7 +358,9 @@ ADR-0013, as before. On, the limit is 2 unless set.
   may come while a message from the tablet is half there: reading the control stream keeps what it
   read, so the message is read whole after the command. A session tells the others right after
   the display model changed, before its own capture opens again, and also when taking the extra
-  screen failed (the other tablet's screen may be gone by then). The extra screen changes hands
+  screen failed (the other tablet's screen may be gone by then). The tablet losing the extra
+  screen is told as soon as the model took it away: after the reshape, or before the OS makes a
+  new one of another kind (GNOME's dialog may wait for the user). The extra screen changes hands
   only once it was reshaped or made for the new tablet. The display model is not locked while the
   OS makes or reshapes the extra screen (GNOME waits for its dialog), so other sessions and the pen
   go on. Of two requests at once the newer one wins, the older one fails and its screen is dropped.
