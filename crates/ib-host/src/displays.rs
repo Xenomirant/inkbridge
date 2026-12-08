@@ -75,6 +75,13 @@ pub trait VirtualScreen: Send {
         None
     }
 
+    /// Whether [`input_sink`](Self::input_sink) gives one. Asked once,
+    /// when the screen is made, so a screen without input of its own is
+    /// never locked for it (a reshape holds that lock while the OS works).
+    fn has_input_sink(&self) -> bool {
+        false
+    }
+
     /// Capture that has to go through the virtual screen's own session
     /// (Linux), if any; otherwise the OS's capture of its id is used.
     fn capture(&self) -> Option<Box<dyn ib_capture::ScreenSource>> {
@@ -167,10 +174,12 @@ fn lock(screen: &Shared) -> MutexGuard<'_, Box<dyn VirtualScreen>> {
 /// The extra screen and the tablet it is.
 struct Extra {
     screen: Shared,
-    /// The screen's id and [`VirtualScreen::own_listing`], kept here so
-    /// that asking for them never waits for a reshape.
+    /// The screen's id, [`VirtualScreen::own_listing`] and
+    /// [`VirtualScreen::has_input_sink`], kept here so that asking for them
+    /// never waits for a reshape.
     id: u64,
     listing: Option<(u32, u32)>,
+    own_input: bool,
     made_for: ExtraScreen,
     owner: Owner,
 }
@@ -571,8 +580,15 @@ impl Displays {
     }
 
     /// Input that must go through the extra screen's own session (Linux).
+    /// Waits for no reshape unless the screen has such input (Linux, whose
+    /// reshape only compares sizes).
     pub fn extra_input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
-        let screen = self.state().extra.as_ref().map(|e| e.screen.clone())?;
+        let screen = self
+            .state()
+            .extra
+            .as_ref()
+            .filter(|e| e.own_input)
+            .map(|e| e.screen.clone())?;
         lock(&screen).input_sink()
     }
 
@@ -664,7 +680,7 @@ impl Displays {
             drop(screen);
         }
         let made = self.backend.create(&wanted)?;
-        let (id, listing) = (made.id(), made.own_listing());
+        let (id, listing, own_input) = (made.id(), made.own_listing(), made.has_input_sink());
         let mut state = self.state();
         if let Err(e) = state.ensure_newest(request) {
             drop(state);
@@ -676,6 +692,7 @@ impl Displays {
             screen: Arc::new(Mutex::new(made)),
             id,
             listing,
+            own_input,
             made_for: wanted,
             owner,
         });
@@ -700,7 +717,7 @@ impl Displays {
         if !locked.reshape(&wanted)? {
             return Ok(None);
         }
-        let (id, listing) = (locked.id(), locked.own_listing());
+        let (id, listing, own_input) = (locked.id(), locked.own_listing(), locked.has_input_sink());
         let mut state = self.state();
         state.ensure_newest(request)?;
         let gone = match state.extra.as_mut() {
@@ -730,6 +747,7 @@ impl Displays {
                     screen: screen.clone(),
                     id,
                     listing,
+                    own_input,
                     made_for: wanted,
                     owner,
                 });
@@ -1063,6 +1081,10 @@ mod linux {
             self.0.input_sink()
         }
 
+        fn has_input_sink(&self) -> bool {
+            self.0.has_input_sink()
+        }
+
         fn capture(&self) -> Option<Box<dyn ib_capture::ScreenSource>> {
             Some(self.0.capture())
         }
@@ -1126,6 +1148,10 @@ pub(crate) mod tests {
         refuse: Refuse,
         hold: Hold,
         renumber: Renumber,
+        /// Holds the next reshape of a screen it made.
+        hold_reshape: Hold,
+        /// Set: the screens it makes have input of their own.
+        own_input: Arc<AtomicBool>,
     }
 
     /// Set: the next virtual display the fake OS makes waits, as GNOME's
@@ -1145,6 +1171,10 @@ pub(crate) mod tests {
         live: Live,
         refuse: Refuse,
         renumber: Renumber,
+        /// Holds its next reshape, as [`Hold`] does a create.
+        hold: Hold,
+        /// It has input of its own, as on Linux.
+        own_input: bool,
     }
 
     impl VirtualScreen for FakeScreen {
@@ -1152,6 +1182,11 @@ pub(crate) mod tests {
             self.id
         }
         fn reshape(&mut self, wanted: &ExtraScreen) -> anyhow::Result<bool> {
+            let held = self.hold.lock().unwrap().take();
+            if let Some((asked, answer)) = held {
+                asked.send(()).unwrap();
+                let _ = answer.recv();
+            }
             anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = if self.renumber.load(Ordering::SeqCst) {
                 self.id + 1000
@@ -1169,6 +1204,13 @@ pub(crate) mod tests {
             }
             self.id = id;
             Ok(true)
+        }
+        fn input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
+            self.own_input
+                .then(|| Box::new(ib_inject::FakePenSink::default()) as Box<dyn ib_inject::PenSink>)
+        }
+        fn has_input_sink(&self) -> bool {
+            self.own_input
         }
     }
 
@@ -1226,6 +1268,8 @@ pub(crate) mod tests {
                 live: self.live.clone(),
                 refuse: self.refuse.clone(),
                 renumber: self.renumber.clone(),
+                hold: self.hold_reshape.clone(),
+                own_input: self.own_input.load(Ordering::SeqCst),
             }))
         }
     }
@@ -1363,6 +1407,51 @@ pub(crate) mod tests {
         assert_eq!(d.switch(A, index).unwrap().id, 100);
         assert!(d.is_extra(100));
         drop(a);
+    }
+
+    /// While the OS reshapes the extra screen for B (Windows can take
+    /// seconds), A's session can still look up how the pen reaches it: a
+    /// screen without input of its own isn't locked for that.
+    #[test]
+    fn routing_the_pen_waits_for_no_reshape() {
+        let fake = Fake::default();
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        let hold = fake.hold_reshape.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
+        *hold.lock().unwrap() = Some((asked_tx, answer_rx));
+        let taking = std::thread::spawn(move || d.extend(B, wanted((2560, 1600), false)));
+        asked.recv().unwrap();
+
+        promptly(move || {
+            assert!(d.is_extra(extra));
+            assert!(d.extra_input_sink().is_none());
+        });
+
+        answer.send(()).unwrap();
+        taking.join().unwrap().unwrap();
+    }
+
+    /// A screen with input of its own (Linux) passes it on.
+    #[test]
+    fn the_extra_screens_own_input_is_passed_on() {
+        let fake = Fake::default();
+        fake.own_input.store(true, Ordering::SeqCst);
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        assert!(d.extra_input_sink().is_none(), "no extra screen yet");
+        d.extend(A, wanted((1920, 1200), false)).unwrap();
+        assert!(d.extra_input_sink().is_some());
+        // Reshaped in place, it keeps it.
+        d.extend(A, wanted((1200, 1920), false)).unwrap();
+        assert!(d.extra_input_sink().is_some());
     }
 
     /// A asks for the extra screen and the OS takes its time; B asks

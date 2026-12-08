@@ -1982,7 +1982,8 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 
 /// How the pen reaches display `id`: whether it is the extra screen, and
 /// that screen's own input session (Linux portal). Looked up by the
-/// session, so the pen thread never waits for the display model.
+/// session, so the pen thread never waits for the display model. Waits for
+/// no reshape of the extra screen (see [`Displays::extra_input_sink`]).
 fn display_route(displays: &Displays, id: u64) -> ib_inject::DisplayRoute {
     let extra_screen = displays.is_extra(id);
     ib_inject::DisplayRoute {

@@ -381,9 +381,11 @@ ADR-0013, as before. On, the limit is 2 unless set.
   ends.
 - The pen moving between tablets on different displays waits for nothing. A session tells the pen
   thread what its display is (the extra screen, and on Linux its own portal input) when it shows
-  it, so hand-over doesn't lock the display model. On Linux with uinput the extra screen has its own
-  pen and touchscreen devices, mapped by GNOME once when a tablet shows it, on a thread of its own
-  (`docs/linux.md`). Hand-over switches devices and starts no `gdbus` or `gsettings`. Tested with
+  it, so hand-over doesn't lock the display model. That lookup doesn't wait while the OS reshapes
+  the extra screen for another tablet (seconds on Windows): only a screen with input of its own
+  (Linux, whose reshape only compares sizes) is asked for it. On Linux with uinput the extra
+  screen has its own pen and touchscreen devices, mapped by GNOME once when a tablet shows it, on
+  a thread of its own (`docs/linux.md`). Hand-over switches devices and starts no `gdbus` or `gsettings`. Tested with
   fakes: two tablets taking turns between the main display and the extra screen map once, and a
   slow mapping doesn't hold up the caller. Not checked on a real GNOME desktop yet, nor how long a
   new device takes before GNOME uses it (the first samples on a just-made extra screen may be lost).
