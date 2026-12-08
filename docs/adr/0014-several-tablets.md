@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4, the shared part of step 7 and step 7 on Linux done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4 and the shared part of step 7 done, step 7 on Linux built but not yet compiled or tried on GNOME, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -175,18 +175,21 @@ Steps, each one approvable on its own:
    consumer.
 7. **Two extra screens.** Shared part done: the display model keeps an extra screen per tablet, up
    to `DisplayBackend::max_screens` and the session limit, and makes each for a `Slot` (place and
-   tablet). A place has one screen at a time: a new one there waits until the last one is gone from
-   the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use (built
-   for now: it takes that of a tablet not in session, else the one held longest). Per OS still to
-   do: macOS: serial per tablet, and a guard against FB17797423 (restart the other capture after a
-   virtual display comes or goes, check the first frame size). Windows: VDD count 2 at install, a
-   monitor per tablet, migration for existing installs. Linux done: a token file per tablet, a
-   portal session per extra screen, and a uinput pen and touchscreen per extra screen with product
-   ids per place (`494b:0005`/`0006`, then `0007`/`0008`, …), freed when the screen goes and on
-   exit, each mapped to its own monitor once when a tablet shows it, on a thread of its own.
-   Hand-over only switches pairs. Remapping one pair at each hand-over would start `gdbus` and
-   `gsettings` on the pen thread and, since GNOME applies the setting later, put the start of a
-   stroke on the other display.
+   tablet). A place has one screen at a time: a new one there waits until the last one is gone
+   from the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use
+   (built for now: it takes that of a tablet not in session, else the one held longest). Per OS
+   still to do: macOS: serial per tablet, and a guard against FB17797423 (restart the other
+   capture after a virtual display comes or goes, check the first frame size). Windows: VDD count
+   2 at install, a monitor per tablet, migration for existing installs. Linux built, not yet
+   compiled or tried on GNOME (CI and a GNOME run confirm it): a token file per tablet, a portal
+   session per extra screen, and a uinput pen and touchscreen per extra screen with product ids
+   per place (`494b:0005`/`0006`, then `0007`/`0008`, …), freed when the screen goes and on exit,
+   each mapped to its own monitor once when a tablet shows it, on a thread of its own. Hand-over
+   only switches pairs. Remapping one pair at each hand-over would start `gdbus` and `gsettings`
+   on the pen thread and, since GNOME applies the setting later, put the start of a stroke on the
+   other display. Open on Linux, for the maintainer (built for now as said): at most 8 extra
+   screens, a screen's devices freed at the next display change after it goes, and an older
+   host's shared token moved to the first tablet that asks.
 8. **Optional, later minor:** tell the tablet without the pen that the pen is on the other tablet,
    so it hides its local ink and shows a hint. Only to clients that speak that minor.
 
@@ -253,6 +256,7 @@ Claims in the three studies to verify before building, weakest first:
   portal refuses every absolute position today (#2077, `docs/linux.md`). This only works for real
   monitors.
 - **GNOME with two virtual-monitor sessions.** Unverified on GNOME 50. A test item before step 7.
+  Step 7 on Linux was built before this check, so it is still to do before that step counts as done.
 - **VDD monitor count.** "No hard cap" rests on reading `Driver.cpp` at 25.7.23 and a third-party
   "1–5". Also unchecked: whether two monitors with one shared EDID and mode list keep both tablets'
   shapes, and how the reload affects an existing arrangement.
