@@ -129,17 +129,21 @@ class PadActivity : ComponentActivity() {
             if (s.keyboardAvailable()) keyboard.applyNames(s.keyNames())
             pad.onHostRegion(host.regionX, host.regionY, host.regionWidth, host.regionHeight)
             val link = if (host.usb) "USB" else "Wi-Fi"
+            val l = s.latency()
             val full = if (s.hasVideo()) {
-                val l = s.latency()
-                "%s · %s · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps · %.1f Mbit/s".format(
-                    host.name,
-                    link,
-                    l.totalMs,
-                    l.totalP95Ms,
-                    l.encodeMs,
-                    l.networkMs,
-                    l.fps,
-                    l.bitrateMbps
+                EncoderNote.status(
+                    "%s · %s · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps · %.1f Mbit/s".format(
+                        host.name,
+                        link,
+                        l.totalMs,
+                        l.totalP95Ms,
+                        l.encodeMs,
+                        l.networkMs,
+                        l.fps,
+                        l.bitrateMbps
+                    ),
+                    l.encoder,
+                    detailed = true
                 )
             } else {
                 "${host.name} · ${"%.1f".format(s.rttUs().toDouble() / 1000.0)} ms"
@@ -148,7 +152,7 @@ class PadActivity : ComponentActivity() {
             val problem = decoder?.problem
             val line = when {
                 detailed || !s.hasVideo() -> full
-                else -> "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
+                else -> "%s · %s · %.0f ms".format(host.name, link, l.totalMs)
             }
             status(
                 if (problem != null) "${host.name} · $problem" else PenElsewhere.status(line, s.penElsewhere()),
