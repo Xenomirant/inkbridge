@@ -184,20 +184,28 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           # The release certificate's SHA-256 (ADR-0012).
           EXPECTED_CERT: 5d81d053b8e4265f9e7ce6adfdea85173fc77b34ea30a5f2c8557c5b382848f4
+          BUILD_TOOLS: 36.0.0
         run: |
           ks="$RUNNER_TEMP/release.p12"
           trap 'rm -f "$ks"' EXIT
           echo "$KEYSTORE_BASE64" | base64 -d > "$ks"
-          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          # Pinned, like every tool here: build-tools 37 on the runner printed no
+          # certificate digest in the format below, and the check failed.
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          if [ ! -x "$tools/apksigner" ]; then
+            echo "::error::Android build-tools $BUILD_TOOLS not on the runner:"; ls "$ANDROID_HOME/build-tools"; exit 1
+          fi
           mkdir -p dist
           "$tools/zipalign" -p -f 4 unsigned/Inkbridge_android-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           "$tools/apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias inkbridge \
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
             --out dist/Inkbridge_android.apk "$RUNNER_TEMP/aligned.apk"
-          cert=$("$tools/apksigner" verify --print-certs dist/Inkbridge_android.apk \
-            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          # A failed verification stops here (bash -e), with apksigner's reason.
+          certs=$("$tools/apksigner" verify --print-certs dist/Inkbridge_android.apk)
+          cert=$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: *//p' | head -1)
           if [ "$cert" != "$EXPECTED_CERT" ]; then
-            echo "::error::Signed with an unexpected certificate: $cert"; exit 1
+            printf '%s\n' "$certs"
+            echo "::error::Signed with an unexpected certificate: '$cert'"; exit 1
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
