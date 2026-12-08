@@ -1862,8 +1862,9 @@ impl Host {
     /// Another session changed the displays or ended: if this tablet's
     /// display was taken (another tablet took its extra screen) or is gone,
     /// it moves to the main display, and the session goes on there.
-    /// Otherwise a session without a picture tries again (its capture may
-    /// work now), and the menu is sent again if it changed.
+    /// Otherwise a session without a picture (capture failed to open, or
+    /// its pipeline stopped) tries again (its capture may work now), and
+    /// the menu is sent again if it changed.
     async fn follow_displays(
         &self,
         ctl: &mut ib_transport::Control,
@@ -1872,7 +1873,10 @@ impl Host {
         let displays = self.displays();
         let owner = session.owner;
         if displays.still_shows(owner, session.capture_on) {
-            if session.video.is_none() && session.video_out.is_some() {
+            if picture_missing(
+                session.video.as_ref(),
+                session.video_out.as_ref().map(|(out, _)| out),
+            ) {
                 return self.remap(ctl, session).await;
             }
             let menu = self.display_menu(session);
@@ -2318,6 +2322,16 @@ fn transport_of(remote: IpAddr, tcp: bool, tether_tablets: &[Ipv4Addr]) -> Trans
     } else {
         TransportKind::Wifi
     }
+}
+
+/// Whether a session lacks its picture: it sends video (`out`, still
+/// open), but its pipeline (`video`) never started or has stopped. A
+/// session whose stream to the tablet is gone has none to get back.
+fn picture_missing(
+    video: Option<&VideoPipeline>,
+    out: Option<&tokio::sync::mpsc::Sender<VideoChunk>>,
+) -> bool {
+    out.is_some_and(|o| !o.is_closed()) && video.is_none_or(|v| !v.running())
 }
 
 #[cfg(test)]
@@ -3966,6 +3980,9 @@ mod tests {
         hold_capture: Arc<std::sync::atomic::AtomicBool>,
         /// Set: the main display can't be captured.
         main_broken: Arc<std::sync::atomic::AtomicBool>,
+        /// Set: capture opens, but doesn't start (a display the OS is
+        /// still reconfiguring).
+        start_broken: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// A host of up to `max` sessions on a fake display model (a main
@@ -4000,6 +4017,8 @@ mod tests {
         let hold = hold_capture.clone();
         let main_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broken = main_broken.clone();
+        let start_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wont_start = start_broken.clone();
         host.use_capture(Arc::new(move |display| {
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4008,6 +4027,11 @@ mod tests {
                 return Err(ib_capture::CaptureError::Unavailable(
                     "no screen-sharing permission".into(),
                 ));
+            }
+            if wont_start.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Box::new(ib_capture::FakeScreenSource::unavailable(
+                    "the display is being reconfigured",
+                )));
             }
             Ok(fake_screen())
         }));
@@ -4021,6 +4045,7 @@ mod tests {
             screens: switches.screens,
             hold_capture,
             main_broken,
+            start_broken,
         };
         (host, identity, addr, os)
     }
@@ -4457,6 +4482,53 @@ mod tests {
         assert!(wait_for(&mut ctl_b, touch_msg).await, "B has a picture");
         ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
         assert!(wait_for(&mut ctl_a, touch_msg).await, "A has one now");
+        assert_eq!(names(&host), ["Pad A"]);
+    }
+
+    /// A tablet whose capture stopped (it didn't start, even after the
+    /// retries) gets its picture back by choosing the display it shows
+    /// again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn choosing_the_shown_display_again_restarts_a_stopped_capture() {
+        let (host, identity, addr, os) = fake_display_host(2, &[(2, (1920, 1080))]);
+        os.start_broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let (conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (_, current) = wait_for(&mut ctl, displays_msg).await;
+        until(|| host.problems().has(crate::ProblemKind::ScreenCapture)).await;
+
+        os.start_broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        ctl.send(&ControlMessage::SelectDisplay { index: current })
+            .await
+            .unwrap();
+        // The tablet sees the video stream with its first frame.
+        let mut video = within(conn.accept_video()).await.unwrap();
+        within(video.recv()).await.expect("the picture is back");
+        until(|| !host.problems().has(crate::ProblemKind::ScreenCapture)).await;
+    }
+
+    /// A tablet whose capture stopped (it didn't start, even after the
+    /// retries) tries again when the displays change (here when another
+    /// tablet comes and goes): its capture may work now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tablet_whose_capture_stopped_tries_again() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        os.start_broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, _ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        until(|| host.problems().has(crate::ProblemKind::ScreenCapture)).await;
+
+        os.start_broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has a picture");
+        ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
+        let mut video = within(conn_a.accept_video()).await.unwrap();
+        within(video.recv()).await.expect("A has its picture now");
         assert_eq!(names(&host), ["Pad A"]);
     }
 
