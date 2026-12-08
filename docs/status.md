@@ -455,7 +455,8 @@ A host busy with another tablet dials a tablet on the cable at most every 3 s, s
 caught only about half of the take-overs. Now the host's cable links look at once, unpaced, when a
 paired tablet connects over the network (`CableLink::hurry`): the held Wi-Fi connection loses to
 the cable within milliseconds on a host busy with another tablet (covered by
-`a_tablet_connecting_over_wifi_is_dialled_on_its_cable_at_once`).
+`a_tablet_connecting_over_wifi_is_dialled_on_its_cable_at_once`). The Wi-Fi connection the
+tablet held and closed is logged at debug level, not as a "connection not admitted" warning.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

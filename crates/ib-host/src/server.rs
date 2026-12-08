@@ -360,6 +360,27 @@ impl LinkLog {
     }
 }
 
+/// Whether an authentication failed because the tablet closed the
+/// connection on purpose (QUIC) or ended or reset it (TCP). A tablet that
+/// races the network and its cable closes the network connection it held
+/// when the cable wins (`ib-ffi`'s `prefer_cable`), before it says hello.
+fn closed_by_tablet(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let transport = cause
+            .downcast_ref::<ib_transport::TransportError>()
+            .or_else(|| match cause.downcast_ref::<ib_session::SessionError>() {
+                Some(ib_session::SessionError::Transport(t)) => Some(t),
+                _ => None,
+            });
+        transport.is_some_and(|t| {
+            use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
+            t.closed_by_peer()
+                || matches!(t, ib_transport::TransportError::Io(io)
+                    if matches!(io.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted))
+        })
+    })
+}
+
 /// A tablet that tries QUIC and TCP at once closes the one that loses the
 /// race: normal, so not a warning. Other failures are.
 fn log_failed_attempt(e: &ib_transport::TransportError) {
@@ -827,6 +848,13 @@ impl Host {
                             .await;
                     }
                     Ok(None) => {}
+                    // A tablet that also reached this host on its cable
+                    // closes the network connection it held: normal.
+                    Err(e) if closed_by_tablet(&e) => {
+                        tracing::debug!(
+                            "connection closed by the tablet before its session: {e:#}"
+                        );
+                    }
                     Err(e) => tracing::warn!("connection not admitted: {e:#}"),
                 },
             }
@@ -2517,6 +2545,41 @@ mod tests {
             cable_addr,
             "the session runs over the cable"
         );
+    }
+
+    /// A tablet that held its network connection and took the cable
+    /// instead closes it before it says hello: on the host that is not a
+    /// failure worth a warning, over QUIC or TCP. Other failures are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_connection_the_tablet_closes_is_not_a_warning() {
+        let (host, identity) = idle_host(1);
+        let addr = host.local_addr().unwrap();
+        let tcp = host.tcp_addr().unwrap();
+        let wifi = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        for over_tcp in [false, true] {
+            let connect = async {
+                if over_tcp {
+                    wifi.connect_tcp(tcp, identity.fingerprint()).await
+                } else {
+                    wifi.connect(addr, identity.fingerprint()).await
+                }
+            };
+            let (held, incoming) = within(Box::pin(async {
+                tokio::join!(connect, host.endpoint.accept())
+            }))
+            .await;
+            held.unwrap().close("the USB cable answered");
+            let conn = incoming.unwrap().unwrap();
+            assert_eq!(conn.is_tcp(), over_tcp);
+            let e = within(host.clone().authenticate(conn)).await.unwrap_err();
+            assert!(closed_by_tablet(&e), "TCP: {over_tcp}: {e:#}");
+        }
+        let late = anyhow::anyhow!("no handshake within 5 s");
+        assert!(!closed_by_tablet(&late));
+        let refused = anyhow::Error::from(ib_session::SessionError::Rejected(
+            ib_protocol::RejectReason::BadPairingSecret,
+        ));
+        assert!(!closed_by_tablet(&refused));
     }
 
     /// The cable links are asked for any paired tablet while no session
