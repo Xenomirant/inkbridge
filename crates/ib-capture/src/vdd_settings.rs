@@ -124,17 +124,21 @@ impl Needs {
 /// to [`MONITORS`], never lowered (a user may have set more). A new mode is
 /// added with its turn (`h × w`), so turning the tablet needs no second
 /// reload, which another tablet's extra screen could refuse; the modes
-/// there get their missing turns too, as the driver reloads anyway. With
-/// `retry_missing` false, monitors the file has but Windows doesn't list
-/// ask for no reload (the host reloads for that once only: the driver may
-/// have its reasons, and each reload is a logged crash). Nor do they when
-/// Windows lists none: the driver isn't up yet, and a reload can't help.
+/// there get their missing turns too, as the driver reloads anyway.
+///
+/// Monitors the file has but Windows doesn't list (a reload that was
+/// written but never sent) ask for one reload per count: none once the
+/// driver was reloaded with this count (`reloaded_for`, which the host
+/// keeps across its runs), as the driver may have its reasons, each reload
+/// is a logged crash, and Windows stops a driver that crashes often. Nor
+/// do they when Windows lists none: the driver isn't up yet, and a reload
+/// can't help.
 pub fn needs(
     settings: &str,
     mode: (u32, u32),
     gpu: &str,
     running: usize,
-    retry_missing: bool,
+    reloaded_for: Option<u32>,
 ) -> Needs {
     let mut modes = settings_modes(settings);
     let count = settings_count(settings);
@@ -142,7 +146,7 @@ pub fn needs(
     let wanted = count.max(MONITORS);
     if !new_mode && wanted == count {
         let running = u32::try_from(running).unwrap_or(u32::MAX);
-        let missing = retry_missing && running > 0 && running < count;
+        let missing = reloaded_for != Some(count) && running > 0 && running < count;
         return Needs {
             more_monitors: missing.then_some((running, count)),
             ..Needs::default()
@@ -164,6 +168,12 @@ pub fn needs(
         new_mode,
         more_monitors: (wanted > count).then_some((count, wanted)),
     }
+}
+
+/// The count the driver was last reloaded with, from the host's note of
+/// it (empty if there is none).
+pub fn reloaded_for(note: &str) -> Option<u32> {
+    note.trim().parse().ok()
 }
 
 /// One of the driver's monitors as Windows lists it.
@@ -268,7 +278,7 @@ mod tests {
     #[test]
     fn an_older_install_gets_two_monitors() {
         let old = settings_xml(1, COMMON_MODES, "GPU");
-        let needs = needs(&old, (1920, 1088), "GPU", 1, false);
+        let needs = needs(&old, (1920, 1088), "GPU", 1, None);
         assert!(needs.reload());
         assert!(!needs.new_mode);
         assert_eq!(needs.more_monitors, Some((1, 2)));
@@ -283,12 +293,12 @@ mod tests {
     fn current_settings_need_nothing() {
         let current = settings_xml(2, COMMON_MODES, "GPU");
         assert_eq!(
-            needs(&current, (2560, 1600), "GPU", 2, true),
+            needs(&current, (2560, 1600), "GPU", 2, None),
             Needs::default()
         );
         let more = settings_xml(4, &[(1920, 1080)], "GPU");
-        assert!(!needs(&more, (1920, 1080), "GPU", 4, true).reload());
-        let new = needs(&more, (800, 1280), "GPU", 4, true);
+        assert!(!needs(&more, (1920, 1080), "GPU", 4, None).reload());
+        let new = needs(&more, (800, 1280), "GPU", 4, None);
         assert_eq!(settings_count(&new.settings.unwrap()), 4);
         assert_eq!(new.more_monitors, None);
     }
@@ -298,7 +308,7 @@ mod tests {
     #[test]
     fn a_new_shape_is_added() {
         let current = settings_xml(2, &[(1920, 1200), (1200, 1920)], "GPU");
-        let needs_it = needs(&current, (800, 1280), "GPU", 2, false);
+        let needs_it = needs(&current, (800, 1280), "GPU", 2, None);
         assert!(needs_it.new_mode);
         assert_eq!(needs_it.more_monitors, None);
         assert_eq!(
@@ -306,7 +316,7 @@ mod tests {
             [(1920, 1200), (1200, 1920), (800, 1280), (1280, 800)]
         );
 
-        let fresh = needs("", (800, 1280), "GPU", 0, false);
+        let fresh = needs("", (800, 1280), "GPU", 0, None);
         let written = fresh.settings.unwrap();
         assert_eq!(settings_count(&written), MONITORS);
         assert_eq!(settings_modes(&written).len(), COMMON_MODES.len() + 2);
@@ -320,15 +330,15 @@ mod tests {
     #[test]
     fn a_new_shape_comes_with_its_turn() {
         let current = settings_xml(2, &[(1920, 1080)], "GPU");
-        let added = needs(&current, (2732, 2048), "GPU", 2, false);
+        let added = needs(&current, (2732, 2048), "GPU", 2, None);
         let written = added.settings.unwrap();
         assert_eq!(
             settings_modes(&written),
             [(1920, 1080), (2732, 2048), (1080, 1920), (2048, 2732)]
         );
-        assert!(!needs(&written, (2048, 2732), "GPU", 2, false).reload());
+        assert!(!needs(&written, (2048, 2732), "GPU", 2, None).reload());
         // A square shape is its own turn.
-        let square = needs(&current, (1000, 1000), "GPU", 2, false);
+        let square = needs(&current, (1000, 1000), "GPU", 2, None);
         let modes = settings_modes(&square.settings.unwrap());
         assert_eq!(modes.iter().filter(|&&m| m == (1000, 1000)).count(), 1);
     }
@@ -342,17 +352,29 @@ mod tests {
     }
 
     /// Monitors in the file but not running (a reload that was written but
-    /// never sent) ask for a reload only when the host allows a retry.
+    /// never sent) ask for a reload until the driver was reloaded with that
+    /// count, also in an earlier run of the host.
     #[test]
-    fn missing_monitors_ask_for_one_retry() {
+    fn missing_monitors_ask_for_one_retry_per_count() {
         let current = settings_xml(2, COMMON_MODES, "GPU");
-        let retry = needs(&current, (1920, 1080), "GPU", 1, true);
+        let retry = needs(&current, (1920, 1080), "GPU", 1, None);
         assert_eq!(retry.settings, None);
         assert_eq!(retry.more_monitors, Some((1, 2)));
         assert!(retry.reload());
-        assert!(!needs(&current, (1920, 1080), "GPU", 1, false).reload());
+        let note = "2\n";
+        assert!(!needs(&current, (1920, 1080), "GPU", 1, reloaded_for(note)).reload());
+        // Reloaded with another count: the user set more since.
+        let more = settings_xml(3, COMMON_MODES, "GPU");
+        assert!(needs(&more, (1920, 1080), "GPU", 2, reloaded_for(note)).reload());
         // None listed: the driver isn't up yet.
-        assert!(!needs(&current, (1920, 1080), "GPU", 0, true).reload());
+        assert!(!needs(&current, (1920, 1080), "GPU", 0, None).reload());
+    }
+
+    #[test]
+    fn the_reload_note_holds_a_count() {
+        assert_eq!(reloaded_for(" 2\r\n"), Some(2));
+        assert_eq!(reloaded_for(""), None);
+        assert_eq!(reloaded_for("two"), None);
     }
 
     #[test]

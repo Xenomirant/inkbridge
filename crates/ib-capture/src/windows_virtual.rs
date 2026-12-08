@@ -67,11 +67,10 @@ struct Driver {
     /// ([`WindowsVirtualDisplay`]) hold. Being on the desktop doesn't say
     /// it: Windows may put a monitor there by itself.
     owned: BTreeSet<String>,
-    /// Set once the host reloaded the driver in this run. Monitors the
-    /// settings have but Windows doesn't list ask for one reload only:
-    /// each reload is a logged crash, and Windows stops a driver that
-    /// crashes often.
-    reloaded: bool,
+    /// The count the host last tried to reload the driver with in this
+    /// run, if it did. Once sent, also kept in [`RELOAD_NOTE`] for later
+    /// runs.
+    reloaded_for: Option<u32>,
 }
 
 impl Driver {
@@ -96,8 +95,13 @@ impl Driver {
 /// tablets' extra screens may be made, reshaped and dropped at once.
 static DRIVER: Mutex<Driver> = Mutex::new(Driver {
     owned: BTreeSet::new(),
-    reloaded: false,
+    reloaded_for: None,
 });
+
+/// The host's note of the count it last reloaded the driver with, next to
+/// the settings: monitors the settings have but Windows doesn't list ask
+/// for one reload per count, not one per host run.
+const RELOAD_NOTE: &str = "inkbridge_reloaded_for.txt";
 
 fn driver_lock() -> MutexGuard<'static, Driver> {
     DRIVER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -207,7 +211,11 @@ fn prepare(driver: &mut Driver, mode: (u32, u32), own: Option<&str>) -> Result<b
     let path = dir.join("vdd_settings.xml");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let listed = find_monitors();
-    let needs = vdd_settings::needs(&text, mode, &render_gpu(), listed.len(), !driver.reloaded);
+    let note = dir.join(RELOAD_NOTE);
+    let reloaded_for = driver.reloaded_for.or_else(|| {
+        vdd_settings::reloaded_for(&std::fs::read_to_string(&note).unwrap_or_default())
+    });
+    let needs = vdd_settings::needs(&text, mode, &render_gpu(), listed.len(), reloaded_for);
     if !needs.reload() {
         return Ok(false);
     }
@@ -240,18 +248,25 @@ fn prepare(driver: &mut Driver, mode: (u32, u32), own: Option<&str>) -> Result<b
          user-mode driver (MttVDD) and starts the driver again",
         needs.reason()
     );
-    driver.reloaded = true;
+    let count = needs
+        .settings
+        .as_deref()
+        .map_or_else(|| settings_count(&text), settings_count);
+    // Tried once in this run, sent or not; noted for later runs once sent.
+    driver.reloaded_for = Some(count);
     command("RELOAD_DRIVER")?;
+    if let Err(e) = std::fs::write(&note, format!("{count}\n")) {
+        tracing::warn!(
+            "virtual display driver: can't write {}: {e}",
+            note.display()
+        );
+    }
     // The old monitors may still be listed for a moment: wait for them to
     // go (at most briefly, a restart quicker than the polling is missed).
     let deadline = Instant::now() + Duration::from_secs(2);
     while find_monitors() == listed && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let count = needs
-        .settings
-        .as_deref()
-        .map_or_else(|| settings_count(&text), settings_count);
     // No other extra screen holds a monitor (not busy), and the caller's
     // own went with the reload.
     settle(driver, usize::try_from(count).unwrap_or(usize::MAX));
