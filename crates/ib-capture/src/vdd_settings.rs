@@ -12,10 +12,11 @@ pub const MONITORS: u32 = 2;
 /// Refresh rate of the modes we add.
 const REFRESH: u32 = 60;
 
-/// Modes a tablet commonly needs, written at install time; others are
-/// added when a tablet asks for them.
+/// Modes a tablet commonly needs, each with its turn, written at install
+/// time; others are added when a tablet asks for them.
 pub const COMMON_MODES: &[(u32, u32)] = &[
     (1920, 1080),
+    (1080, 1920),
     (1920, 1200),
     (1200, 1920),
     (1920, 1088),
@@ -25,6 +26,7 @@ pub const COMMON_MODES: &[(u32, u32)] = &[
     (2000, 1200),
     (1200, 2000),
     (2560, 1440),
+    (1440, 2560),
 ];
 
 /// The driver's settings file with `count` monitors and `modes`.
@@ -119,7 +121,10 @@ impl Needs {
 
 /// What showing `mode` needs, given the settings file's text and the number
 /// of the driver's monitors Windows lists (`running`). The count is raised
-/// to [`MONITORS`], never lowered (a user may have set more). With
+/// to [`MONITORS`], never lowered (a user may have set more). A new mode is
+/// added with its turn (`h × w`), so turning the tablet needs no second
+/// reload, which another tablet's extra screen could refuse; the modes
+/// there get their missing turns too, as the driver reloads anyway. With
 /// `retry_missing` false, monitors the file has but Windows doesn't list
 /// ask for no reload (the host reloads for that once only: the driver may
 /// have its reasons, and each reload is a logged crash). Nor do they when
@@ -148,6 +153,11 @@ pub fn needs(
     }
     if !modes.contains(&mode) {
         modes.push(mode);
+    }
+    for (w, h) in modes.clone() {
+        if !modes.contains(&(h, w)) {
+            modes.push((h, w));
+        }
     }
     Needs {
         settings: Some(settings_xml(wanted, &modes, gpu)),
@@ -287,20 +297,48 @@ mod tests {
     /// gets the common shapes too.
     #[test]
     fn a_new_shape_is_added() {
-        let current = settings_xml(2, &[(1920, 1080)], "GPU");
+        let current = settings_xml(2, &[(1920, 1200), (1200, 1920)], "GPU");
         let needs_it = needs(&current, (800, 1280), "GPU", 2, false);
         assert!(needs_it.new_mode);
         assert_eq!(needs_it.more_monitors, None);
         assert_eq!(
             settings_modes(&needs_it.settings.unwrap()),
-            [(1920, 1080), (800, 1280)]
+            [(1920, 1200), (1200, 1920), (800, 1280), (1280, 800)]
         );
 
         let fresh = needs("", (800, 1280), "GPU", 0, false);
         let written = fresh.settings.unwrap();
         assert_eq!(settings_count(&written), MONITORS);
-        assert_eq!(settings_modes(&written).len(), COMMON_MODES.len() + 1);
+        assert_eq!(settings_modes(&written).len(), COMMON_MODES.len() + 2);
         assert_eq!(fresh.more_monitors, Some((1, 2)));
+    }
+
+    /// A shape is added with its turn, so the first turn of a tablet with
+    /// an uncommon shape needs no reload: one would be refused while
+    /// another tablet is an extra screen. Modes already there get their
+    /// turns at the same reload.
+    #[test]
+    fn a_new_shape_comes_with_its_turn() {
+        let current = settings_xml(2, &[(1920, 1080)], "GPU");
+        let added = needs(&current, (2732, 2048), "GPU", 2, false);
+        let written = added.settings.unwrap();
+        assert_eq!(
+            settings_modes(&written),
+            [(1920, 1080), (2732, 2048), (1080, 1920), (2048, 2732)]
+        );
+        assert!(!needs(&written, (2048, 2732), "GPU", 2, false).reload());
+        // A square shape is its own turn.
+        let square = needs(&current, (1000, 1000), "GPU", 2, false);
+        let modes = settings_modes(&square.settings.unwrap());
+        assert_eq!(modes.iter().filter(|&&m| m == (1000, 1000)).count(), 1);
+    }
+
+    /// The installer's shapes turn without a reload too.
+    #[test]
+    fn common_modes_have_their_turns() {
+        for &(w, h) in COMMON_MODES {
+            assert!(COMMON_MODES.contains(&(h, w)), "{w}x{h} without its turn");
+        }
     }
 
     /// Monitors in the file but not running (a reload that was written but
