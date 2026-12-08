@@ -17,11 +17,47 @@ use crate::{Fingerprint, Identity, TransportError};
 /// ALPN protocol id; bumped with the protocol's major version.
 pub const ALPN: &[u8] = b"inkbridge/0";
 
+/// Ports tried when any port will do but the one the OS gave can't be
+/// used.
+const BIND_ATTEMPTS: usize = 8;
+
 /// Binds a UDP socket. IPv6 sockets are made **dual-stack** explicitly:
 /// Windows defaults to IPv6-only (unlike Linux), which would make a host
 /// bound to `[::]` unreachable for IPv4 tablets and a client unable to reach
 /// IPv4 hosts.
 fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    #[cfg(target_vendor = "apple")]
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        return bind_dual_stack(addr);
+    }
+    bind_udp_as_is(addr)
+}
+
+/// Binds a dual-stack socket on a port no IPv4 socket holds. Apple's
+/// kernels don't check: a dual-stack socket bound to port 0 can get a port
+/// an IPv4 socket holds, and one may bind a port held on `0.0.0.0`. IPv4
+/// datagrams to that port then reach the IPv4 socket, never this one: a
+/// host that IPv4 tablets can't reach, or a client that never hears the
+/// host (its handshake times out). So the port is taken over IPv4 first,
+/// where the kernel does check, and then bound dual-stack.
+#[cfg(target_vendor = "apple")]
+fn bind_dual_stack(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let mut taken = None;
+    for _ in 0..BIND_ATTEMPTS {
+        let ipv4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+        let port = bind_udp_as_is(ipv4)?.local_addr()?.port();
+        match bind_udp_as_is(SocketAddr::new(addr.ip(), port)) {
+            // Taken in between, over IPv6: try another.
+            Err(e) if addr.port() == 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                taken = Some(e);
+            }
+            bound => return bound,
+        }
+    }
+    Err(taken.unwrap_or_else(|| std::io::ErrorKind::AddrInUse.into()))
+}
+
+fn bind_udp_as_is(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
@@ -592,6 +628,46 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} at {at}"))
         }
+    }
+
+    /// A dual-stack socket on any port never gets one an IPv4 socket
+    /// holds: IPv4 datagrams to it would reach the other socket. (macOS
+    /// handed out such ports to about one bind in eight with a few hundred
+    /// IPv4 sockets open, and test clients timed out.)
+    #[cfg(unix)]
+    #[test]
+    fn a_dual_stack_port_is_free_over_ipv4_too() {
+        let held: Vec<_> = (0..200)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let held: std::collections::HashSet<u16> = held
+            .iter()
+            .map(|s| s.local_addr().unwrap().port())
+            .collect();
+        let shared = (0..2000)
+            .filter(|_| {
+                let socket = bind_udp("[::]:0".parse().unwrap()).unwrap();
+                held.contains(&socket.local_addr().unwrap().port())
+            })
+            .count();
+        assert_eq!(
+            shared, 0,
+            "dual-stack sockets on a port an IPv4 socket holds"
+        );
+    }
+
+    /// A port that an IPv4 socket holds on all addresses is taken: the host
+    /// picks another rather than listen where IPv4 tablets can't reach it.
+    #[cfg(unix)]
+    #[test]
+    fn a_port_held_over_ipv4_is_taken() {
+        let ipv4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = ipv4.local_addr().unwrap().port();
+        let dual = bind_udp(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)));
+        assert_eq!(
+            dual.map(|_| ()).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::AddrInUse)
+        );
     }
 
     fn pair() -> (HostEndpoint, Identity, ClientEndpoint, Identity) {
