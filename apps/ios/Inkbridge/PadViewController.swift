@@ -264,9 +264,10 @@ extension PadViewController {
         layoutArea() // follows the computer's region
         screenButton.isHidden = session.displays().count < 2
         keysButton.isHidden = !session.keyboardAvailable()
-        statusLabel.text = session.hasVideo()
+        let line = session.hasVideo()
             ? PadLine.status(host: host.name, usb: host.usb, latency: session.latency(), detailed: detailed)
             : PadLine.status(host: host.name, rttUs: session.rttUs())
+        statusLabel.text = PadLine.status(line, penElsewhere: session.penElsewhere())
         keyInput.names = session.keyNames()
     }
 

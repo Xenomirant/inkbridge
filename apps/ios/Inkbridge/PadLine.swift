@@ -22,6 +22,13 @@ enum PadLine {
         String(format: "%@ · %.1f ms", host, Double(rttUs) / 1000)
     }
 
+    /// A status line with a short hint while the computer's pen is on
+    /// another tablet (several tablets in session): this tablet's strokes
+    /// don't land until its pen takes the pen back.
+    static func status(_ line: String, penElsewhere: Bool) -> String {
+        penElsewhere ? "\(line) · pen on another tablet" : line
+    }
+
     /// The toolbar's status once the session is over: the core's reason
     /// (another tablet took the computer over), if it gave one.
     static func ended(reason: String?) -> String {
