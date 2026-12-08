@@ -30,6 +30,9 @@ class MainActivity : ComponentActivity() {
     /** The connection being made (UI thread only): Cancel stops it. */
     private var attempt: Attempt? = null
 
+    /** Whether the user asked for [attempt] (not the app bringing back a pad after a restart). */
+    private var attemptTapped = true
+
     private val scan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         r.data?.getStringExtra(ScanActivity.EXTRA_CODE)?.let { pair(it) }
     }
@@ -300,6 +303,7 @@ class MainActivity : ComponentActivity() {
         val client = Core.client(this)
         val mine = Attempt()
         attempt = mine
+        attemptTapped = tapped
         thread(name = "inkbridge-connect") {
             // The network and the USB cable at once; the first to answer is used.
             val result = runCatching {
@@ -323,11 +327,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Cancel while connecting: the core stops trying, and this screen is ready again. */
+    /**
+     * Cancel while connecting: the core stops trying, and this screen is ready again. A pad the
+     * app was bringing back is forgotten ([PadReturn.forgetAfterCancelledRestore]).
+     */
     private fun cancelConnecting() {
         val running = attempt ?: return
         running.cancel()
         attempt = null
+        if (PadReturn.forgetAfterCancelledRestore(attemptTapped)) storage.openPad = null
         busy = false
         refresh()
     }

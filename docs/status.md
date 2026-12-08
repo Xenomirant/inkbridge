@@ -288,7 +288,8 @@ Its keeper stops there, so it doesn't fight for the computer:
 - The Android app doesn't reopen the pad at the next start. If Android stopped the app while its
   pad was in the background, the next start brings the pad back with `Client.reconnect`, which
   never takes over: while another tablet is in session it fails with "In use by …" and the app
-  gives the pad up. Only a tap (`Client.connect`) takes over.
+  gives the pad up. Cancel while it is coming back gives it up too. Only a tap
+  (`Client.connect`) takes over.
 - On Android the take-over line goes after 5 minutes (it may no longer be true by then) or at the
   next connection; a failed connection's reason ("In use by Pad.") stays until the next connection.
   The iPad keeps either line until the next connection.

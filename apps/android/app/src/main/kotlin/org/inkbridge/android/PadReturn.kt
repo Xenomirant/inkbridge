@@ -48,4 +48,11 @@ object PadReturn {
      * the pad to bring back at the next start.
      */
     fun forgetAfterFailedRestore(failed: Throwable): Boolean = failed is InkbridgeException.Busy
+
+    /**
+     * Whether the pad to bring back after a restart is forgotten when the user cancels a
+     * connection: yes if the cancelled one was bringing it back (not [tapped] by the user), so the
+     * next start doesn't try again. Cancelling a tap leaves it as it was.
+     */
+    fun forgetAfterCancelledRestore(tapped: Boolean): Boolean = !tapped
 }

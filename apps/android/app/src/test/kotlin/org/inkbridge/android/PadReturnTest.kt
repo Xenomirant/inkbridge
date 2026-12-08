@@ -49,4 +49,10 @@ class PadReturnTest {
         assertFalse(PadReturn.forgetAfterFailedRestore(InkbridgeException.Unreachable("Couldn't reach the computer.")))
         assertFalse(PadReturn.forgetAfterFailedRestore(IllegalStateException("boom")))
     }
+
+    @Test
+    fun aPadBroughtBackIsForgottenWhenTheUserCancelsIt() {
+        assertTrue(PadReturn.forgetAfterCancelledRestore(tapped = false))
+        assertFalse(PadReturn.forgetAfterCancelledRestore(tapped = true))
+    }
 }
