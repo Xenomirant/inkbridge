@@ -184,7 +184,8 @@ Steps, each one approvable on its own:
    start `gdbus` and `gsettings` on the pen thread and, since GNOME applies the setting later, put
    the start of a stroke on the other display. Step 7 adds a pair per further extra screen.
 8. **Optional, later minor:** tell the tablet without the pen that the pen is on the other tablet,
-   so it hides its local ink and shows a hint. Only to clients that speak that minor.
+   so it hides its local ink and shows a hint. Only to clients that speak that minor. Done:
+   protocol 0.7 `PenElsewhere`, sent at hand-over (`docs/protocol.md`).
 
 Docs with step 4: `docs/protocol.md` (lines 23–24 say the host serves one tablet at a time),
 `docs/architecture.md` and `docs/status.md`.
