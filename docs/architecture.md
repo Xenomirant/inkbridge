@@ -107,8 +107,10 @@ inkbridge/
   gone or another tablet in session shows it. Each tablet that asks gets an extra screen of its
   own, up to as many as the backend can make at once (`DisplayBackend::max_screens`) and the host
   serves tablets (`max_sessions`). The backend makes each one for a `Slot`: a place below that
-  number, which no two screens the model keeps share, and the tablet, so it can pick a monitor,
-  serial or restore token per screen. Within that number no tablet's screen is taken by another.
+  number, and the tablet, so it can pick a monitor, serial or restore token per screen. A place
+  has one screen at a time: a new one there is made only once the last one is gone from the OS
+  (removing it can take a while, and another thread may do it), and a new screen goes to a free
+  place whose last screen is gone first. Within that number no tablet's screen is taken by another.
   When every one is in use, a tablet that asks takes one: that of a tablet not in session first,
   else the one held longest. It changes hands once it was reshaped or made for that tablet. The
   per-OS backends make one screen so far, so there the newer request takes it. A reshape may give

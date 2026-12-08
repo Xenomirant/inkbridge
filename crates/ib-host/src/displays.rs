@@ -22,9 +22,9 @@
 
 mod memory;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use ib_capture::Display;
@@ -65,11 +65,13 @@ pub struct ExtraScreen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     /// Its place, below [`DisplayBackend::max_screens`]: for what the OS
-    /// has a fixed number of (the driver's monitors on Windows). Two
-    /// screens the model keeps never share it. A request overtaken while
-    /// the OS makes its screen (by a newer one for the same place) still
-    /// finishes, and that screen is dropped once made: only then can a
-    /// create for a place come before the screen last made there is gone.
+    /// has a fixed number of (the driver's monitors on Windows). There is
+    /// at most one screen at a place at a time: the model calls
+    /// [`create`](DisplayBackend::create) for a place only once the screen
+    /// made there last has been dropped, also when another thread drops
+    /// it (a grace that ran out, a tablet choosing another display) or a
+    /// request overtaken while the OS made it does. So the backend need
+    /// not order a place's create and drop itself.
     pub index: usize,
     /// The tablet it is for, the same across sessions and host restarts:
     /// for what the OS keeps per screen (the arrangement macOS keeps by
@@ -141,7 +143,8 @@ pub trait DisplayBackend: Send + Sync {
 
     /// Makes a virtual display for `slot`. Runs without the model's lock,
     /// and may wait for the user (GNOME asks first), also while another
-    /// slot's screen is made or reshaped.
+    /// slot's screen is made, reshaped or dropped. Never while a screen is
+    /// at `slot.index` ([`Slot::index`]).
     fn create(&self, wanted: &ExtraScreen, slot: Slot) -> anyhow::Result<Box<dyn VirtualScreen>>;
 }
 
@@ -201,12 +204,85 @@ struct Tablet {
 /// A virtual screen, shared with an [`Displays::extend`] that reshapes it
 /// without the state lock. Its lock may be held while taking the state
 /// lock, never the other way round.
-type Shared = Arc<Mutex<Box<dyn VirtualScreen>>>;
+type Shared = Arc<Mutex<Placed>>;
 
-fn lock(screen: &Shared) -> MutexGuard<'_, Box<dyn VirtualScreen>> {
+fn lock(screen: &Shared) -> MutexGuard<'_, Placed> {
     screen
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The places ([`Slot::index`]) taken by a screen: being made, kept, or
+/// still going from the OS. The model makes a screen at a place only once
+/// the last one made there is gone, so a backend never has two at once at
+/// one place. Its lock is taken last, after any other.
+#[derive(Default)]
+struct Places {
+    taken: Mutex<HashSet<usize>>,
+    freed: Condvar,
+}
+
+impl Places {
+    fn taken(&self) -> MutexGuard<'_, HashSet<usize>> {
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a screen is at `index`.
+    fn is_taken(&self, index: usize) -> bool {
+        self.taken().contains(&index)
+    }
+
+    /// Takes `index`, once the screen there is gone. Wait for it with no
+    /// other lock held and no screen kept: the one waited for may be it.
+    fn take(self: &Arc<Self>, index: usize) -> Lease {
+        let mut taken = self.taken();
+        while taken.contains(&index) {
+            taken = self
+                .freed
+                .wait(taken)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        taken.insert(index);
+        Lease {
+            places: self.clone(),
+            index,
+        }
+    }
+}
+
+/// A place taken in [`Places`]: it is free again when this is dropped.
+struct Lease {
+    places: Arc<Places>,
+    index: usize,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.places.taken().remove(&self.index);
+        self.places.freed.notify_all();
+    }
+}
+
+/// A virtual screen and its place, which it frees once gone from the OS.
+struct Placed {
+    /// Declared before `_lease`, so it is dropped first.
+    screen: Box<dyn VirtualScreen>,
+    _lease: Lease,
+}
+
+impl std::ops::Deref for Placed {
+    type Target = Box<dyn VirtualScreen>;
+    fn deref(&self) -> &Self::Target {
+        &self.screen
+    }
+}
+
+impl std::ops::DerefMut for Placed {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.screen
+    }
 }
 
 /// An extra screen and the tablet it is.
@@ -328,17 +404,26 @@ impl State {
     }
 
     /// The slot for `owner`'s request among the first `capacity`: the one
-    /// of its screen or of its request in flight, else a free one, else
-    /// the one to take from another tablet (returned too): of a tablet not
-    /// in session first, else the one held longest.
-    fn pick(&self, owner: Owner, capacity: usize) -> (usize, Option<Owner>) {
+    /// of its screen or of its request in flight, else a free one (one
+    /// whose last screen is gone from the OS first, see `going`), else the
+    /// one to take from another tablet (returned too): of a tablet not in
+    /// session first, else the one held longest.
+    fn pick(
+        &self,
+        owner: Owner,
+        capacity: usize,
+        going: impl Fn(usize) -> bool,
+    ) -> (usize, Option<Owner>) {
         if let Some(e) = self.extra_of(owner) {
             return (e.slot, None);
         }
         if let Some((&slot, _)) = self.claims.iter().find(|(_, c)| c.owner == owner) {
             return (slot, None);
         }
-        if let Some(free) = (0..capacity).find(|&s| self.holder(s).is_none()) {
+        if let Some(free) = (0..capacity)
+            .filter(|&s| self.holder(s).is_none())
+            .min_by_key(|&s| going(s))
+        {
             return (free, None);
         }
         (0..capacity)
@@ -417,6 +502,7 @@ impl State {
 pub struct Displays {
     backend: Box<dyn DisplayBackend>,
     state: Mutex<State>,
+    places: Arc<Places>,
     grace: Duration,
 }
 
@@ -468,6 +554,7 @@ impl Displays {
                 extras: Vec::new(),
                 memory: Memory::default(),
             }),
+            places: Arc::default(),
             grace,
         }
     }
@@ -659,7 +746,7 @@ impl Displays {
     /// OS doesn't count.
     pub fn extra_taken(&self, owner: Owner) -> bool {
         let state = self.state();
-        let (slot, from) = state.pick(owner, self.capacity(&state));
+        let (slot, from) = state.pick(owner, self.capacity(&state), |_| false);
         from.is_some()
             && state
                 .in_slot(slot)
@@ -780,7 +867,9 @@ impl Displays {
     /// asks the user first), so other sessions go on meanwhile. Of two
     /// requests at once for the same screen (the same tablet's, or the
     /// last one when every one is in use) the newer one wins: the older
-    /// one fails.
+    /// one fails. A new screen waits until the one made last at its place
+    /// is gone ([`Slot::index`]): a place whose screen is still going is
+    /// the last one picked.
     pub fn extend(
         &self,
         owner: Owner,
@@ -832,7 +921,7 @@ impl Displays {
         };
         let (request, same_kind, gone) = {
             let mut state = self.state();
-            let (slot, _) = state.pick(owner, self.capacity(&state));
+            let (slot, _) = state.pick(owner, self.capacity(&state), |s| self.places.is_taken(s));
             state.requests += 1;
             let request = Request {
                 slot,
@@ -882,11 +971,20 @@ impl Displays {
             drop_told(gone);
             drop(screen);
         }
+        // The screen made last at this place may still be going from the
+        // OS (dropped by another request, a grace that ran out, a stopped
+        // extra screen, or made for a request overtaken by this one): wait
+        // until it is gone, so the backend never has two at one place.
+        let lease = self.places.take(request.slot);
+        self.state().ensure_newest(request)?;
         let slot = Slot {
             index: request.slot,
             owner,
         };
-        let made = self.backend.create(&wanted, slot)?;
+        let made = Placed {
+            screen: self.backend.create(&wanted, slot)?,
+            _lease: lease,
+        };
         let (id, listing, own_input) = (made.id(), made.own_listing(), made.has_input_sink());
         let mut state = self.state();
         if let Err(e) = state.ensure_newest(request) {
@@ -1405,6 +1503,43 @@ pub(crate) mod tests {
         slots: Arc<Mutex<Vec<Slot>>>,
         /// The ids of the screens whose own input got a pen sample.
         inputs: Inputs,
+        /// Holds the next drop of a screen it made, as removing a display
+        /// takes the OS a while.
+        hold_drop: Hold,
+        places: OsPlaces,
+    }
+
+    /// The places ([`Slot::index`]) with a virtual display being made or
+    /// not yet gone, and how often one was made where one already was.
+    #[derive(Clone, Default)]
+    struct OsPlaces {
+        taken: Arc<Mutex<Vec<usize>>>,
+        twice: Arc<AtomicUsize>,
+    }
+
+    impl OsPlaces {
+        fn take(&self, index: usize) {
+            let mut taken = self.taken.lock().unwrap();
+            if taken.contains(&index) {
+                self.twice.fetch_add(1, Ordering::SeqCst);
+            }
+            taken.push(index);
+        }
+        fn free(&self, index: usize) {
+            let mut taken = self.taken.lock().unwrap();
+            if let Some(at) = taken.iter().position(|&i| i == index) {
+                taken.remove(at);
+            }
+        }
+    }
+
+    /// Waits as [`Hold`] says, if it is set.
+    fn wait_on(hold: &Hold) {
+        let held = hold.lock().unwrap().take();
+        if let Some((asked, answer)) = held {
+            asked.send(()).unwrap();
+            let _ = answer.recv();
+        }
     }
 
     /// How many virtual displays the fake OS can have at once (0: one).
@@ -1462,6 +1597,10 @@ pub(crate) mod tests {
         own_input: bool,
         slots: Arc<Mutex<Vec<Slot>>>,
         inputs: Inputs,
+        /// Its place, freed once it is gone.
+        index: usize,
+        places: OsPlaces,
+        hold_drop: Hold,
     }
 
     impl VirtualScreen for FakeScreen {
@@ -1470,11 +1609,7 @@ pub(crate) mod tests {
         }
         fn reshape(&mut self, wanted: &ExtraScreen, slot: Slot) -> anyhow::Result<bool> {
             self.slots.lock().unwrap().push(slot);
-            let held = self.hold.lock().unwrap().take();
-            if let Some((asked, answer)) = held {
-                asked.send(()).unwrap();
-                let _ = answer.recv();
-            }
+            wait_on(&self.hold);
             anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = if self.renumber.load(Ordering::SeqCst) {
                 self.id + 1000
@@ -1508,7 +1643,9 @@ pub(crate) mod tests {
 
     impl Drop for FakeScreen {
         fn drop(&mut self) {
+            wait_on(&self.hold_drop);
             self.live.lock().unwrap().retain(|d| d.0 != self.id);
+            self.places.free(self.index);
         }
     }
 
@@ -1555,12 +1692,12 @@ pub(crate) mod tests {
             slot: Slot,
         ) -> anyhow::Result<Box<dyn VirtualScreen>> {
             self.slots.lock().unwrap().push(slot);
-            let held = self.hold.lock().unwrap().take();
-            if let Some((asked, answer)) = held {
-                asked.send(()).unwrap();
-                let _ = answer.recv();
+            self.places.take(slot.index);
+            wait_on(&self.hold);
+            if self.refuse.load(Ordering::SeqCst) {
+                self.places.free(slot.index);
+                anyhow::bail!("refused");
             }
-            anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = 100 + self.made.fetch_add(1, Ordering::SeqCst) as u64;
             self.live.lock().unwrap().push((id, wanted.area));
             Ok(Box::new(FakeScreen {
@@ -1572,6 +1709,9 @@ pub(crate) mod tests {
                 own_input: self.own_input.load(Ordering::SeqCst),
                 slots: self.slots.clone(),
                 inputs: self.inputs.clone(),
+                index: slot.index,
+                places: self.places.clone(),
+                hold_drop: self.hold_drop.clone(),
             }))
         }
     }
@@ -1659,6 +1799,9 @@ pub(crate) mod tests {
         d: &'static Displays,
         made: Arc<AtomicUsize>,
         live: Live,
+        slots: Arc<Mutex<Vec<Slot>>>,
+        /// How often a screen was made at a place another one still had.
+        twice: Arc<AtomicUsize>,
         asked: mpsc::Receiver<()>,
         answer: mpsc::Sender<()>,
     }
@@ -1672,6 +1815,8 @@ pub(crate) mod tests {
         Held {
             made: fake.made.clone(),
             live: fake.live.clone(),
+            slots: fake.slots.clone(),
+            twice: fake.places.twice.clone(),
             d: Box::leak(Box::new(Displays::new(
                 Box::new(fake),
                 Duration::from_secs(60),
@@ -1771,7 +1916,7 @@ pub(crate) mod tests {
 
     /// A asks for the extra screen and the OS takes its time; B asks
     /// meanwhile and gets it. A's screen, once made, is dropped and A's
-    /// request fails.
+    /// request fails. B's is made only after that: one place, one screen.
     #[test]
     fn a_newer_request_wins_over_one_in_flight() {
         let h = held();
@@ -1781,11 +1926,15 @@ pub(crate) mod tests {
         let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
         h.asked.recv().unwrap();
 
-        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
-        let extra = d.switch(B, index).unwrap().id;
+        let taking = std::thread::spawn(move || d.extend(B, wanted((2560, 1600), false), &|| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(h.slots.lock().unwrap().len(), 1, "B's waits for A's");
         h.answer.send(()).unwrap();
         making.join().unwrap().unwrap_err();
+        let index = taking.join().unwrap().unwrap();
+        let extra = d.switch(B, index).unwrap().id;
 
+        assert_eq!(h.twice.load(Ordering::SeqCst), 0);
         assert_eq!(h.made.load(Ordering::SeqCst), 2);
         assert_eq!(*h.live.lock().unwrap(), vec![(extra, (2560, 1600))]);
         assert_eq!(d.extra_screen(B).map(|e| e.area), Some((2560, 1600)));
@@ -2269,7 +2418,10 @@ pub(crate) mod tests {
         slots: Arc<Mutex<Vec<Slot>>>,
         inputs: Inputs,
         hold: Hold,
+        hold_drop: Hold,
         renumber: Renumber,
+        /// How often a screen was made at a place another one still had.
+        twice: Arc<AtomicUsize>,
     }
 
     /// The display model over a fake OS that can have `screens` virtual
@@ -2284,7 +2436,9 @@ pub(crate) mod tests {
             slots: fake.slots.clone(),
             inputs: fake.inputs.clone(),
             hold: fake.hold.clone(),
+            hold_drop: fake.hold_drop.clone(),
             renumber: fake.renumber.clone(),
+            twice: fake.places.twice.clone(),
         };
         let d: &'static Displays = Box::leak(Box::new(Displays::new(Box::new(fake), grace)));
         d.set_session_limit(screens);
@@ -2434,10 +2588,14 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the OS was not asked for a screen");
 
-        let a = extra_for(d, A, (1280, 800), &|| {});
+        let again = std::thread::spawn(move || extra_for(d, A, (1280, 800), &|| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(os.slots.lock().unwrap().len(), 2, "the newer waits");
         answer.send(()).unwrap();
         making.join().unwrap().unwrap_err();
+        let a = again.join().unwrap();
 
+        assert_eq!(os.twice.load(Ordering::SeqCst), 0);
         assert_eq!(os.made.load(Ordering::SeqCst), 3);
         let mut live = os.live.lock().unwrap().clone();
         live.sort_unstable();
@@ -2551,5 +2709,67 @@ pub(crate) mod tests {
         d.extra_input_sink(a).unwrap().emit(&sample, at).unwrap();
         assert_eq!(*os.inputs.lock().unwrap(), [b, a]);
         assert!(d.extra_input_sink(1).is_none(), "the main display");
+    }
+
+    /// Starts dropping a screen on a thread of its own and holds the drop,
+    /// as the OS takes a while to remove a display. Returns once the drop
+    /// started, and the sender that lets it finish.
+    fn hold_drop(os: &Os, start: impl FnOnce() + Send + 'static) -> mpsc::Sender<()> {
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        *os.hold_drop.lock().unwrap() = Some((asked_tx, answer_rx));
+        std::thread::spawn(start);
+        asked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the screen was not dropped");
+        answer
+    }
+
+    /// A's grace runs out and the OS takes its time removing A's screen.
+    /// B asks meanwhile for the one screen there is: its screen is made
+    /// only once A's is gone, so the OS never has two at one place.
+    #[test]
+    fn a_screen_at_a_place_whose_last_one_is_still_going_waits_for_it() {
+        let (d, os) = several(1, Duration::from_millis(50), false);
+        let (_, a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        extra_for(d, A, (1920, 1200), &|| {});
+        let gone = hold_drop(&os, move || drop(a));
+        assert_eq!(d.extra_screen(A), None, "out of the model at once");
+
+        let making = std::thread::spawn(move || extra_for(d, B, (2560, 1600), &|| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(os.slots.lock().unwrap().len(), 1, "B's waits for A's");
+        gone.send(()).unwrap();
+        let b = making.join().expect("B's screen made once A's was gone");
+
+        assert_eq!(os.twice.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            os.slots.lock().unwrap().last(),
+            Some(&Slot { index: 0, owner: B })
+        );
+        assert_eq!(*os.live.lock().unwrap(), vec![(b, (2560, 1600))]);
+    }
+
+    /// A stops being an extra screen and the OS takes its time removing
+    /// it. B, with a free place besides A's, gets that one at once.
+    #[test]
+    fn a_free_place_whose_last_screen_is_gone_comes_first() {
+        let (d, os) = several(2, Duration::from_secs(60), false);
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        extra_for(d, A, (1920, 1200), &|| {});
+        let gone = hold_drop(&os, move || d.stop_extending(A));
+
+        promptly(move || {
+            extra_for(d, B, (2560, 1600), &|| {});
+        });
+        assert_eq!(
+            os.slots.lock().unwrap().last(),
+            Some(&Slot { index: 1, owner: B })
+        );
+        gone.send(()).unwrap();
+        assert!(eventually(|| os.live.lock().unwrap().len() == 1));
+        assert_eq!(os.twice.load(Ordering::SeqCst), 0);
     }
 }
