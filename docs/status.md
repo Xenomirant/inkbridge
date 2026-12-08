@@ -420,6 +420,27 @@ Not checked yet: two real tablets, the taken extra screen on a real Mac (an igno
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
 
+Step 7, the shared part done (decision 10): an extra screen per tablet in the display model
+(`ib-host/src/displays.rs`). Each tablet that asks gets its own, up to as many as the backend can
+make at once (`DisplayBackend::max_screens`, 1 by default) and the host serves tablets
+(`Displays::set_session_limit`, set from `max_sessions` when the host runs). The backend makes and
+reshapes each screen for a `Slot`: a place below `max_screens` that no two kept screens share, and
+the tablet's fingerprint, so a backend can pick a monitor, serial or restore token per screen.
+Within that number one tablet's screen is never taken by another. Each screen has its own grace,
+remembered choice and request: of two requests from the same tablet the newer wins, other tablets'
+screens are not touched, and a host stop drops every screen, also one being made. When every
+screen is in use, a tablet that asks takes one (that of a tablet not in session first, else the one
+held longest), and the tablet that had it is told and moves to the main display, as in step 4.
+Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
+The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
+sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
+The macOS, Windows and Linux backends still make one screen (`max_screens` 1), so nothing changes
+on a real host until they make more. Tested on the fake backend: two tablets with an extra screen
+each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
+flight), a grace per tablet, a renumbered screen followed by its own tablet, a host stop with one
+screen being made, every screen in use, the session limit capping the screens, routes per screen
+id; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
+
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
