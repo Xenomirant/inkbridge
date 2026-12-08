@@ -35,11 +35,12 @@ pub type MakeDevices = Box<dyn FnMut(usize) -> Result<Box<dyn PenSink>, InjectEr
 
 /// Points the desktop's mapping of the uinput devices at monitors.
 pub trait Mapper: Send {
-    /// The extra screen at `place` was shown (made, or made again): the
-    /// main devices go onto the primary monitor, each extra screen's onto
-    /// its monitor. Returns at once: it runs on the pen thread, and the
-    /// work is done elsewhere.
-    fn extra_screen_shown(&mut self, place: usize);
+    /// An extra screen was shown (made, or made again): the main devices go
+    /// onto the primary monitor, and the devices of each place in `places`
+    /// (those that exist now) onto that place's monitor. A place left out
+    /// is gone and is not mapped again. Returns at once: it runs on the pen
+    /// thread, and the work is done elsewhere.
+    fn extra_screen_shown(&mut self, places: &BTreeSet<usize>);
 }
 
 /// With the uinput option: how the extra screens' devices are made (when a
@@ -125,9 +126,9 @@ impl DisplaySink {
         }
     }
 
-    /// The places whose uinput devices exist, for tests and the log.
-    pub fn device_places(&self) -> Vec<usize> {
-        self.uinput.as_ref().map_or_else(Vec::new, |u| {
+    /// The places whose uinput devices exist.
+    pub fn device_places(&self) -> BTreeSet<usize> {
+        self.uinput.as_ref().map_or_else(BTreeSet::new, |u| {
             u.devices
                 .iter()
                 .filter(|(_, d)| d.is_some())
@@ -242,23 +243,28 @@ impl PenSink for DisplaySink {
                 own: route.own_input,
                 alive: route.alive,
             });
-            if let Some(u) = &mut self.uinput {
-                if !u.devices.contains_key(&place) {
-                    let made = (u.make_extra)(place)
-                        .map_err(|e| {
-                            tracing::warn!(
-                                place,
-                                "no pen devices for the extra screen, the pen stays on the \
-                                 main display's: {e}"
-                            );
-                        })
-                        .ok();
-                    u.devices.insert(place, made);
-                }
-                u.mapper.extra_screen_shown(place);
+            if let Some(u) = &mut self.uinput
+                && !u.devices.contains_key(&place)
+            {
+                let made = (u.make_extra)(place)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            place,
+                            "no pen devices for the extra screen, the pen stays on the main \
+                             display's: {e}"
+                        );
+                    })
+                    .ok();
+                u.devices.insert(place, made);
             }
         }
         self.free_unused_devices();
+        if route.extra_screen.is_some() {
+            let places = self.device_places();
+            if let Some(u) = &mut self.uinput {
+                u.mapper.extra_screen_shown(&places);
+            }
+        }
     }
 
     fn set_display(&mut self, id: u64, bounds: Region) {
@@ -394,13 +400,13 @@ impl Drop for Worker {
 #[derive(Debug, Default)]
 pub struct GnomeMapper {
     worker: Option<Worker>,
-    /// The places of the extra screens shown so far.
+    /// The places whose devices exist, as of the last screen shown.
     shown: Arc<Mutex<BTreeSet<usize>>>,
 }
 
 impl Mapper for GnomeMapper {
-    fn extra_screen_shown(&mut self, place: usize) {
-        gnome::lock(&self.shown).insert(place);
+    fn extra_screen_shown(&mut self, places: &BTreeSet<usize>) {
+        places.clone_into(&mut gnome::lock(&self.shown));
         if self.worker.is_none() {
             let shown = self.shown.clone();
             self.worker = Worker::start("inkbridge-gnome-map", move || {
@@ -828,6 +834,30 @@ pub mod gnome {
             assert_eq!(target(&monitors), None);
         }
 
+        /// A place that is gone (in neither `placed` nor `shown`) gets no
+        /// mapping, and its free monitor goes to the one shown place whose
+        /// monitor wasn't found.
+        #[test]
+        fn a_gone_place_is_not_mapped() {
+            let monitors = [monitor("DP-1", true), monitor("Meta-0", false)];
+            let plan = plan(&monitors, &BTreeMap::new(), &BTreeSet::from([0]));
+            let devices: Vec<Device> = plan.iter().map(|(d, _)| *d).collect();
+            assert_eq!(
+                devices,
+                [
+                    Device::Pen,
+                    Device::Touch,
+                    Device::ExtraPen(0),
+                    Device::ExtraTouch(0)
+                ]
+            );
+            assert!(
+                plan[2..]
+                    .iter()
+                    .all(|(_, m)| m.is_some_and(|m| m.connector == "Meta-0"))
+            );
+        }
+
         /// A screen's monitor is forgotten when it goes, unless a newer
         /// screen at its place has another one.
         #[test]
@@ -936,16 +966,23 @@ mod tests {
     struct NoMapping;
 
     impl Mapper for NoMapping {
-        fn extra_screen_shown(&mut self, _: usize) {}
+        fn extra_screen_shown(&mut self, _: &BTreeSet<usize>) {}
     }
 
-    /// Notes the places it was asked to map.
-    struct NotingMapper(Arc<Mutex<Vec<usize>>>);
+    /// Notes the places it was asked to map, each time.
+    struct NotingMapper(Arc<Mutex<Vec<Vec<usize>>>>);
 
     impl Mapper for NotingMapper {
-        fn extra_screen_shown(&mut self, place: usize) {
-            self.0.lock().unwrap().push(place);
+        fn extra_screen_shown(&mut self, places: &BTreeSet<usize>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(places.iter().copied().collect());
         }
+    }
+
+    fn set(places: &[usize]) -> BTreeSet<usize> {
+        places.iter().copied().collect()
     }
 
     /// The fakes each place's devices record into, made when asked, and
@@ -1090,8 +1127,8 @@ mod tests {
 
     /// With uinput and two extra screens: each screen's pen and fingers go
     /// to the devices of its place, made once when a screen there is first
-    /// shown, and mapped for that place each time one is shown. Keys and
-    /// scrolling stay on the main devices.
+    /// shown, and every place's devices are mapped each time one is shown.
+    /// Keys and scrolling stay on the main devices.
     #[test]
     fn uinput_each_extra_screen_has_its_own_devices() {
         let (main, places, mapped) = (fake(), Places::default(), Arc::default());
@@ -1106,7 +1143,7 @@ mod tests {
         sink.describe_display(7, extra_at(0, &seven));
         sink.describe_display(8, extra_at(1, &eight));
         assert_eq!(places.made(), [0, 1]);
-        assert_eq!(*mapped.lock().unwrap(), [0, 1]);
+        assert_eq!(*mapped.lock().unwrap(), [vec![0], vec![0, 1]]);
         for (id, state) in [
             (7, PenState::Contact),
             (8, PenState::Hover),
@@ -1139,8 +1176,35 @@ mod tests {
         // Shown again: mapped again, nothing made.
         sink.describe_display(8, extra_at(1, &eight));
         assert_eq!(places.made(), [0, 1]);
-        assert_eq!(*mapped.lock().unwrap(), [0, 1, 1]);
-        assert_eq!(sink.device_places(), [0, 1]);
+        assert_eq!(*mapped.lock().unwrap(), [vec![0], vec![0, 1], vec![0, 1]]);
+        assert_eq!(sink.device_places(), set(&[0, 1]));
+    }
+
+    /// A place whose screen is gone is not mapped any more: the next screen
+    /// shown asks to map only the places whose devices exist.
+    #[test]
+    fn uinput_a_gone_screens_place_is_not_mapped_again() {
+        let (places, mapped) = (Places::default(), Arc::default());
+        let mut sink = DisplaySink::new(
+            Box::new(Shared(fake())),
+            Some(Uinput {
+                make_extra: places.maker(),
+                mapper: Box::new(NotingMapper(Arc::clone(&mapped))),
+            }),
+        );
+        let (seven, eight) = (Arc::new(()), Arc::new(()));
+        sink.describe_display(7, extra_at(0, &seven));
+        sink.describe_display(8, extra_at(1, &eight));
+        drop(eight);
+        sink.describe_display(7, extra_at(0, &seven));
+        assert_eq!(
+            *mapped.lock().unwrap(),
+            [vec![0], vec![0, 1], vec![0]],
+            "place 1 left out"
+        );
+        // A display that isn't an extra screen maps nothing.
+        sink.describe_display(1, DisplayRoute::default());
+        assert_eq!(mapped.lock().unwrap().len(), 3);
     }
 
     /// A new screen at a place reuses that place's devices (lifted out of
@@ -1174,9 +1238,9 @@ mod tests {
         // Place 1's screen goes (its grace ran out): freed once any
         // display is described.
         drop(eight);
-        assert_eq!(sink.device_places(), [0, 1], "nothing looked at yet");
+        assert_eq!(sink.device_places(), set(&[0, 1]), "nothing looked at yet");
         sink.describe_display(0, DisplayRoute::default());
-        assert_eq!(sink.device_places(), [0]);
+        assert_eq!(sink.device_places(), set(&[0]));
         sink.set_display(8, BOUNDS);
         sink.emit(&sample(PenState::Hover), AT).unwrap();
         assert_eq!(main.lock().unwrap().events.len(), 1, "8 is gone");
@@ -1185,7 +1249,7 @@ mod tests {
         let ten = Arc::new(());
         sink.describe_display(10, extra_at(1, &ten));
         assert_eq!(places.made(), [0, 1, 1]);
-        assert_eq!(sink.device_places(), [0, 1]);
+        assert_eq!(sink.device_places(), set(&[0, 1]));
     }
 
     /// Devices that can't be made leave the pen on the main devices there,
@@ -1213,7 +1277,7 @@ mod tests {
         sink.set_display(7, BOUNDS);
         sink.emit(&sample(PenState::Hover), AT).unwrap();
         assert_eq!(main.lock().unwrap().events.len(), 1);
-        assert_eq!(sink.device_places(), Vec::<usize>::new());
+        assert!(sink.device_places().is_empty());
     }
 
     /// The mapping runs on its own thread: asking never waits for it, and

@@ -1535,7 +1535,7 @@ mod tests {
     struct CountingMapper(Arc<std::sync::atomic::AtomicUsize>);
 
     impl crate::linux_sink::Mapper for CountingMapper {
-        fn extra_screen_shown(&mut self, _: usize) {
+        fn extra_screen_shown(&mut self, _: &std::collections::BTreeSet<usize>) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }

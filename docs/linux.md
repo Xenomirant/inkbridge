@@ -71,7 +71,8 @@ and no private interface; desktops whose portal lacks virtual sources don't offe
   When a tablet shows an extra screen, the host points GNOME's mapping
   (`org.gnome.desktop.peripherals.tablet` / `.touchscreen`) of each extra screen's pair at its
   virtual monitor (`…/tablets/494b:0005/`, `…/touchscreens/494b:0006/`, …) and of the main pair at
-  the primary monitor (`…/tablets/494b:0001/`, `…/touchscreens/494b:0002/`). This runs `gdbus` and
+  the primary monitor (`…/tablets/494b:0001/`, `…/touchscreens/494b:0002/`). A place whose screen
+  is gone is left out. This runs `gdbus` and
   `gsettings` on a thread of its own, never on the pen thread. Moving the pen between the displays
   then only switches the pair, with no new mapping, so two tablets can take turns without a delay.
   The host resets the mappings when it exits.
