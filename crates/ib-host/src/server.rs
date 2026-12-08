@@ -4446,8 +4446,9 @@ mod tests {
 
         ctl_a.send(&ControlMessage::Goodbye).await.unwrap();
         ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
-        until(|| !shared.is_open()).await;
-        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // The source is dropped after the hub's lock is let go, so it may
+        // still live a moment after the hub shows it closed.
+        until(|| !shared.is_open() && live.load(std::sync::atomic::Ordering::SeqCst) == 0).await;
     }
 
     /// With several tablets, one that takes the extra screen from the
