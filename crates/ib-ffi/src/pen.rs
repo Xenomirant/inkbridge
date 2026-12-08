@@ -200,6 +200,9 @@ pub(crate) struct Pad {
     aspect: f32,
     area: Area,
     last: Option<StylusSample>,
+    /// Counts pen event batches, so a delayed "away" is dropped if the
+    /// pen came back.
+    pen_events: u64,
     /// What the computer last heard reliably: contact, eraser, button.
     sent: Option<(PenContact, bool, bool)>,
     /// The computer injects real touch (`TouchGestures`).
@@ -230,6 +233,7 @@ impl Pad {
             aspect: 16.0 / 9.0,
             area: Area::default(),
             last: None,
+            pen_events: 0,
             sent: None,
             native_touch: false,
             finger_touch: true,
@@ -309,6 +313,7 @@ impl Pad {
 
     /// One batch of pen events (from one OS input event).
     pub(crate) fn pen(&mut self, events: &[RawPen], out: &dyn Output) {
+        self.pen_events = self.pen_events.wrapping_add(1);
         if events.is_empty() {
             return;
         }
@@ -328,6 +333,21 @@ impl Pad {
             // Contact, tool and button changes also go reliably.
             out.transition(last);
             self.sent = Some(state);
+        }
+    }
+
+    /// The app saw the pen leave hover range, or lift without hover
+    /// following yet: give [`Self::away_unless_back`] what this returns
+    /// once [`PEN_AWAY_MS`] have passed.
+    pub(crate) fn away_asked(&self) -> u64 {
+        self.pen_events
+    }
+
+    /// The pen has left, unless a pen event came since `asked`
+    /// ([`Self::away_asked`]).
+    pub(crate) fn away_unless_back(&mut self, asked: u64, out: &dyn Output) {
+        if self.pen_events == asked {
+            self.away(out);
         }
     }
 
@@ -632,8 +652,6 @@ impl Pad {
 pub struct PenInput {
     session: Weak<Session>,
     pad: Arc<Mutex<Pad>>,
-    /// Counts pen events, so a delayed "away" is dropped if the pen came back.
-    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for PenInput {
@@ -649,7 +667,6 @@ impl PenInput {
         Arc::new(Self {
             session: Arc::downgrade(&session),
             pad: Arc::new(Mutex::new(Pad::new())),
-            generation: Arc::default(),
         })
     }
 
@@ -666,33 +683,28 @@ impl PenInput {
 
     /// Pen events of one OS event, oldest first (coalesced samples too).
     pub fn pen(&self, events: Vec<RawPen>) {
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let Some(session) = self.session.upgrade() else {
             return;
         };
         self.with(|p| p.pen(&events, &*session));
     }
 
-    /// The pen left hover range (or the OS stopped reporting it): unless
-    /// it comes back within [`PEN_AWAY_MS`], the computer hears it left.
+    /// The pen left hover range, or lifted off the screen (a pen that
+    /// hovers sends its hover soon after; one that doesn't says nothing
+    /// more), or the OS stopped reporting it: unless it comes back within
+    /// [`PEN_AWAY_MS`], the computer and the finger rules hear it left.
     pub fn pen_away(&self) {
-        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let asked = self.with(|p| p.away_asked());
         let Some(session) = self.session.upgrade() else {
             return;
         };
-        let (counter, pad, weak) = (
-            self.generation.clone(),
-            self.pad.clone(),
-            self.session.clone(),
-        );
+        let (pad, weak) = (self.pad.clone(), self.session.clone());
         session.spawn(async move {
             tokio::time::sleep(Duration::from_millis(PEN_AWAY_MS)).await;
-            if counter.load(std::sync::atomic::Ordering::Acquire) == generation
-                && let Some(session) = weak.upgrade()
+            if let Some(session) = weak.upgrade()
                 && let Ok(mut p) = pad.lock()
             {
-                p.away(&*session);
+                p.away_unless_back(asked, &*session);
             }
         });
     }
@@ -1051,6 +1063,44 @@ mod tests {
         p.fingers(&at(&[(3, 600.0, 500.0)]), LATER, &out);
         p.fingers(&[], LATER + 10, &out);
         assert!(frames(&out).is_empty(), "the pen was near");
+    }
+
+    /// A pen lifted off the screen: hover, as the apps report it.
+    fn lift(p: &mut Pad, t_us: u64, out: &Recorder) {
+        p.pen(
+            &[RawPen {
+                t_us,
+                ..pen_at(10.0, 300.0, PenContact::Contact)
+            }],
+            out,
+        );
+        p.pen(
+            &[RawPen {
+                t_us,
+                ..pen_at(10.0, 300.0, PenContact::Hover)
+            }],
+            out,
+        );
+    }
+
+    /// A pen that never hovers says nothing after its lift: once the grace
+    /// passed it is out of range, and a second later fingers touch.
+    #[test]
+    fn a_lift_with_nothing_after_it_lets_one_finger_touch_a_second_later() {
+        let (mut p, out) = (pad(), Recorder::default());
+        p.set_native_touch(true);
+        lift(&mut p, 1_000_000, &out);
+        let asked = p.away_asked();
+        p.away_unless_back(asked, &out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), 1_500_000, &out);
+        p.fingers(&[], 1_500_010, &out);
+        assert!(frames(&out).is_empty(), "the pen just left");
+        p.fingers(&at(&[(3, 500.0, 500.0)]), 2_100_000, &out);
+        p.fingers(&[], 2_100_010, &out);
+        assert_eq!(
+            frames(&out),
+            [[(0, FingerPhase::Down)], [(0, FingerPhase::Up)]]
+        );
     }
 
     #[test]
