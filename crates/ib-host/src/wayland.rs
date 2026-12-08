@@ -8,13 +8,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ib_capture::{PipeWireScreenSource, ScreenSource};
+use ib_capture::{PipeWireScreenSource, ScreenSource, SharedSource};
 use ib_inject::{PenSink, PortalPointerSink};
 
 /// The granted desktop share for this process (set once at startup).
 pub struct WaylandDesktop {
     grant: ib_portal::Grant,
+    /// The stream itself, for its size (never started).
     capture: PipeWireScreenSource,
+    /// The stream as every session showing the main display reads it:
+    /// one capture, each session cutting its own region (ADR-0014 step 6).
+    main: SharedSource,
 }
 
 impl std::fmt::Debug for WaylandDesktop {
@@ -109,8 +113,23 @@ pub fn connect(dir: &Path, pointer: bool) -> anyhow::Result<&'static WaylandDesk
         std::fs::write(&path, t)?;
     }
     let capture = PipeWireScreenSource::new(stream)?;
-    let desktop = WaylandDesktop { grant, capture };
+    let main = shared_main(&capture);
+    let desktop = WaylandDesktop {
+        grant,
+        capture,
+        main,
+    };
     Ok(DESKTOP.get_or_init(|| desktop))
+}
+
+/// The main display's stream, shared by the sessions that show it. Each
+/// clone of `capture` reads the same stream; the shared source holds one
+/// while any session shows the main display.
+fn shared_main(capture: &PipeWireScreenSource) -> SharedSource {
+    let stream = capture.clone();
+    SharedSource::new("wayland-pipewire", move || {
+        Ok(Box::new(stream.clone()) as Box<dyn ScreenSource>)
+    })
 }
 
 /// The shared desktop, if [`connect`] succeeded.
@@ -119,9 +138,10 @@ pub fn desktop() -> Option<&'static WaylandDesktop> {
 }
 
 impl WaylandDesktop {
-    /// A capture source for one tablet session (shares the stream).
+    /// A capture source of the main display for one tablet session: a
+    /// consumer of the one shared stream, so every session may show it.
     pub fn capture(&self) -> Box<dyn ScreenSource> {
-        Box::new(self.capture.clone())
+        Box::new(self.main.consumer())
     }
 
     /// Desktop pixels → the portal's logical coordinates.

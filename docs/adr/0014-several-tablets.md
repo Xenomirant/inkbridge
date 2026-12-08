@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4 and decision 8 done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8 and decision 8 done, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -172,7 +172,7 @@ Steps, each one approvable on its own:
 5. **Measure.** p50/p95 per tablet, alone and together, on macOS, Windows (NVENC) and Linux (VA-API),
    over Wi-Fi and USB. Decide the setting's default from the numbers.
 6. **Linux main-display fan-out.** One portal stream, the latest frame shared by `Arc`, a crop per
-   consumer.
+   consumer. Done: `ib_capture::SharedSource`, see `docs/status.md`.
 7. **Two extra screens.** macOS: serial per tablet, and a guard against FB17797423 (restart the
    other capture after a virtual display comes or goes, check the first frame size). Windows: VDD
    count 2 at install, a monitor per tablet, migration for existing installs. Linux: a token file per

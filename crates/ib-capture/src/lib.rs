@@ -31,6 +31,8 @@ pub use windows_virtual::{
     monitor_present as vdd_monitor_present, render_gpu as vdd_render_gpu,
     settings_modes as vdd_settings_modes, settings_xml as vdd_settings_xml,
 };
+mod shared;
+pub use shared::{SharedCapture, SharedSource};
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(windows)]

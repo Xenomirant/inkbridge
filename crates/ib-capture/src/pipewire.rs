@@ -34,6 +34,8 @@ struct Shared {
     latest: Option<Frame>,
     /// Set when the stream ends or fails.
     error: Option<String>,
+    /// Counts the starts, so that a clone knows whether it started last.
+    starts: u64,
 }
 
 type Slot = Arc<(Mutex<Shared>, Condvar)>;
@@ -66,13 +68,43 @@ impl Drop for Stopper {
 ///
 /// Clones share one PipeWire stream (the portal grants one per session), so
 /// each tablet session can own a source without asking the user again.
-/// Only one clone should capture at a time.
-#[derive(Clone)]
+/// Only one clone should capture at a time: several tablets on one stream
+/// read it through one [`crate::SharedSource`]. Once the clone that
+/// started capture last is dropped, nothing is copied out of the stream.
 pub struct PipeWireScreenSource {
     slot: Slot,
-    _stopper: Arc<Stopper>,
+    /// Stops PipeWire's thread with the last clone.
+    stopper: Arc<Stopper>,
     /// Monitor size in the compositor's logical coordinates, if reported.
     logical_size: Option<(i32, i32)>,
+    /// The start this clone made last ([`Shared::starts`]).
+    started: Option<u64>,
+}
+
+impl Clone for PipeWireScreenSource {
+    /// A clone that hasn't started capture.
+    fn clone(&self) -> Self {
+        Self {
+            slot: Arc::clone(&self.slot),
+            stopper: Arc::clone(&self.stopper),
+            logical_size: self.logical_size,
+            started: None,
+        }
+    }
+}
+
+impl Drop for PipeWireScreenSource {
+    /// The clone that started capture last stops it: PipeWire's thread
+    /// then copies nothing out of the frames.
+    fn drop(&mut self) {
+        let Some(started) = self.started else { return };
+        let (m, _) = &*self.slot;
+        let mut s = m.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.starts == started {
+            s.region = None;
+            s.latest = None;
+        }
+    }
 }
 
 impl std::fmt::Debug for PipeWireScreenSource {
@@ -115,11 +147,12 @@ impl PipeWireScreenSource {
             .map_err(failed)?;
         Ok(Self {
             slot,
-            _stopper: Arc::new(Stopper {
+            stopper: Arc::new(Stopper {
                 quit: Mutex::new(quit),
                 thread: Mutex::new(Some(thread)),
             }),
             logical_size: size,
+            started: None,
         })
     }
 
@@ -177,6 +210,8 @@ impl ScreenSource for PipeWireScreenSource {
         let mut s = m.lock().unwrap_or_else(PoisonError::into_inner);
         s.region = Some(region);
         s.latest = None;
+        s.starts += 1;
+        self.started = Some(s.starts);
         Ok(())
     }
 
