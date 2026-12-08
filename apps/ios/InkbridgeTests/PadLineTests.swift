@@ -3,7 +3,8 @@ import XCTest
 
 final class PadLineTests: XCTestCase {
     private let latency = LatencyReport(
-        encodeMs: 4.4, networkMs: 2.6, totalMs: 17.6, totalP95Ms: 24.2, fps: 59.9, rttMs: 3, bitrateMbps: 20
+        encodeMs: 4.4, networkMs: 2.6, totalMs: 17.6, totalP95Ms: 24.2, fps: 59.9, rttMs: 3, bitrateMbps: 20,
+        encoder: nil
     )
 
     func testShortStatusHasLinkAndLatency() {
