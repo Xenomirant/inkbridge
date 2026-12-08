@@ -429,8 +429,10 @@ one stream of it. Every session showing the main display reads it through one
   it on its own video thread, at its own pace. A session busy encoding misses frames and then gets
   the newest one, and holds up no other.
 - No thread of its own: the session that waits for a frame while no other reads pulls it for all.
-  A frame passes no extra thread. A session alone takes the frame without a copy. With two, each
-  copies its region (one more copy per frame and session, not measured yet).
+  A frame passes no extra thread. A session alone takes the frame without a copy: the sharing adds
+  about 0.2–0.3 µs per frame on the MacBook (release, `time_per_shared_frame`, an ignored timing
+  test). With two, each copies its region: 1.3–1.8 ms per 2560×1440 frame and session on the
+  MacBook, to be measured on a Linux host with step 5.
 - A session that starts while two others read gets the newest frame at once, also on a still
   screen. One that joins a single session waits for the next change (moving the pen moves the
   cursor, which is drawn into the frames).

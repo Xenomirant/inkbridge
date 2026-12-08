@@ -825,4 +825,80 @@ mod tests {
         assert_eq!((frame.width, frame.height), (2, 2));
         assert_eq!(pixel(&frame, 0, 0)[0], (2 * 4 + 2) * 4);
     }
+
+    /// A screen of one pixel that changes at every read.
+    struct Tiny;
+
+    impl ScreenSource for Tiny {
+        fn name(&self) -> &'static str {
+            "tiny"
+        }
+
+        fn displays(&self) -> Result<Vec<Display>, CaptureError> {
+            Ok(Vec::new())
+        }
+
+        fn start(&mut self, _region: Region) -> Result<(), CaptureError> {
+            Ok(())
+        }
+
+        fn next_frame(&mut self, _timeout: Duration) -> Result<Option<Frame>, CaptureError> {
+            Ok(Some(Frame {
+                capture_t_us: 0,
+                width: 1,
+                height: 1,
+                data: FrameData::Cpu(vec![0; 4]),
+            }))
+        }
+    }
+
+    /// What sharing adds per frame: a consumer alone against the source
+    /// read directly (bookkeeping only, no copy), and the copy that each
+    /// of two consumers makes of a 2560x1440 frame. Timing, so not run by
+    /// default:
+    /// `cargo test -p ib-capture --release --lib shared::tests::time_per_shared_frame -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing: run in release and read the output"]
+    fn time_per_shared_frame() {
+        const FRAMES: u32 = 1_000_000;
+        const COPIES: u32 = 100;
+        let one = region(0, 0, 1, 1);
+        let mut direct = Tiny;
+        direct.start(one).unwrap();
+        let started = Instant::now();
+        for _ in 0..FRAMES {
+            std::hint::black_box(direct.next_frame(Duration::ZERO).unwrap());
+        }
+        let direct_ns = started.elapsed() / FRAMES;
+
+        let shared = SharedSource::new("tiny", || Ok(Box::new(Tiny) as Box<dyn ScreenSource>));
+        let mut alone = shared.consumer();
+        alone.start(one).unwrap();
+        let started = Instant::now();
+        for _ in 0..FRAMES {
+            std::hint::black_box(alone.next_frame(Duration::ZERO).unwrap().unwrap());
+        }
+        let alone_ns = started.elapsed() / FRAMES;
+
+        let screen = region(0, 0, 2560, 1440);
+        let big = Shot::new(
+            1,
+            screen,
+            Frame {
+                capture_t_us: 0,
+                width: screen.width,
+                height: screen.height,
+                data: FrameData::Cpu(vec![7; 2560 * 1440 * 4]),
+            },
+        );
+        let started = Instant::now();
+        for _ in 0..COPIES {
+            std::hint::black_box(cut(&big, screen).unwrap());
+        }
+        let copy = started.elapsed() / COPIES;
+        println!(
+            "per frame: direct {direct_ns:?}, shared alone {alone_ns:?}; \
+             the copy of a 2560x1440 frame for each of two consumers {copy:?}"
+        );
+    }
 }
