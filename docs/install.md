@@ -16,7 +16,10 @@ You need two things: **Inkbridge on the computer** and **the Inkbridge app on th
 3. At the first connection, Windows Firewall asks about Inkbridge: allow it on **private networks**.
 
 The tablet as an extra screen needs a display driver: **Advanced → Install the driver…** in the
-Inkbridge window (asks for administrator rights once).
+Inkbridge window (asks for administrator rights once). It gives two tablets an extra screen each.
+A driver installed by an older Inkbridge is moved to two screens by the first extra screen after
+the update: the driver restarts once, and Windows records that as a driver crash, which is
+expected.
 
 ### macOS 12.3 or later (Apple silicon)
 1. Download `Inkbridge_<version>_aarch64.dmg`, open it and drag Inkbridge to Applications.
