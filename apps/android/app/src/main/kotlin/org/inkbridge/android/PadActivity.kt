@@ -264,8 +264,9 @@ class PadActivity : ComponentActivity() {
         // real touch (otherwise the ticker keeps the chip hidden).
         pad.fingerTouch = client.fingerTouch()
         val fingerChip = Ui.chip(this, "Touch") { chip ->
-            val on = !client.fingerTouch()
-            runCatching { client.setFingerTouch(on) }
+            runCatching { client.setFingerTouch(!client.fingerTouch()) }
+            // What was saved: unchanged if saving failed.
+            val on = client.fingerTouch()
             pad.fingerTouch = on
             Ui.setChecked(chip, on)
         }.apply {
