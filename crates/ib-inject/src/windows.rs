@@ -52,6 +52,17 @@ const MAX_PRESSURE: f32 = 1024.0;
 /// modern apps honour sub-notch (high-resolution) amounts.
 const WHEEL_PER_PX: f64 = 1.2;
 
+/// Rejected pen moves in a row that are dropped before the pen is resynced.
+/// A move the OS rejects leaves its pen where it was, so one is just a lost
+/// sample; resyncing at once would lift the pen and break the stroke.
+const MAX_DROPPED_MOVES: u32 = 3;
+
+/// Whether a rejected event, the `in_row`th rejected in a row, needs a
+/// resync: a transition does, a mere move only after [`MAX_DROPPED_MOVES`].
+fn resync_after_rejection(moves_only: bool, in_row: u32) -> bool {
+    !moves_only || in_row >= MAX_DROPPED_MOVES
+}
+
 /// Maximum simultaneous fingers on the synthetic touch device.
 const MAX_TOUCHES: u32 = ib_protocol::TouchContact::MAX as u32;
 
@@ -59,6 +70,7 @@ const MAX_TOUCHES: u32 = ib_protocol::TouchContact::MAX as u32;
 pub struct WindowsPenSink {
     device: HSYNTHETICPOINTERDEVICE,
     tracker: PenTracker,
+    /// The last point the OS took; where the pen lifts on a resync.
     last_point: POINT,
     /// Synthetic touch device, created on first use.
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
@@ -68,6 +80,8 @@ pub struct WindowsPenSink {
     /// Desktop position of the display being drawn on: positions from the
     /// host are relative to it.
     origin: (f64, f64),
+    /// Pen moves rejected in a row, see [`MAX_DROPPED_MOVES`].
+    rejected_moves: u32,
 }
 
 // SAFETY: a synthetic pointer device handle is a process-wide user32 object,
@@ -147,6 +161,7 @@ impl WindowsPenSink {
             touch_device: None,
             wheel_rest: (0.0, 0.0),
             origin: (0.0, 0.0),
+            rejected_moves: 0,
         })
     }
 
@@ -226,7 +241,8 @@ impl WindowsPenSink {
 
     /// Puts Windows' pen back into a known state (not touching, out of
     /// range) after a rejected event, so the pen can never stay "pressed"
-    /// and turn hover into drags. Errors are ignored: this is best effort.
+    /// and turn hover into drags. At the last point Windows took, which is
+    /// on a monitor. Errors are ignored: this is best effort.
     fn resync(&mut self) {
         let leave = PenSample {
             state: ib_protocol::PenState::OutOfRange,
@@ -268,17 +284,29 @@ impl PenSink for WindowsPenSink {
 
     fn emit(&mut self, sample: &PenSample, at: DesktopPoint) -> Result<(), InjectError> {
         let point = self.pixel(at);
-        self.last_point = point;
-        for step in self.tracker.step(sample.state) {
+        let was_in_range = self.tracker.in_range();
+        let steps = self.tracker.step(sample.state);
+        let moves_only = matches!(steps.as_slice(), [step] if step.moves_only(was_in_range));
+        for step in steps {
             if let Err(e) = self.inject(step, sample, point) {
-                self.resync();
+                self.rejected_moves += 1;
+                // A rejected move leaves Windows' pen as the tracker has
+                // it: drop the sample. Transitions, and moves rejected
+                // again and again, resync.
+                if resync_after_rejection(moves_only, self.rejected_moves) {
+                    self.rejected_moves = 0;
+                    self.resync();
+                }
                 return Err(e);
             }
+            self.last_point = point;
         }
+        self.rejected_moves = 0;
         Ok(())
     }
 
     fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
+        self.rejected_moves = 0;
         // A display that is gone leaves the pen on the main one, where
         // the host's capture falls back too.
         self.origin = monitor_origin(id).map_or((0.0, 0.0), |(x, y)| (f64::from(x), f64::from(y)));
@@ -480,5 +508,21 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), InjectError> {
         Err(InjectError::Rejected(
             "SendInput dropped input events".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_move_is_dropped_and_a_rejected_transition_resyncs() {
+        assert!(!resync_after_rejection(true, 1));
+        assert!(!resync_after_rejection(true, MAX_DROPPED_MOVES - 1));
+        assert!(
+            resync_after_rejection(true, MAX_DROPPED_MOVES),
+            "stuck moves"
+        );
+        assert!(resync_after_rejection(false, 1));
     }
 }
