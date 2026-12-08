@@ -2923,17 +2923,19 @@ mod tests {
         }
     }
 
+    /// A fake screen that changes a few times and then stays still. Its
+    /// frames are no larger than the tablets' picture in these tests: big
+    /// frames, scaled down in a debug build, would cost seconds of CPU per
+    /// frame and starve the other tests running alongside.
+    fn fake_screen() -> Box<dyn ib_capture::ScreenSource> {
+        Box::new(ib_capture::FakeScreenSource::still_after(3).frames_within(320, 200))
+    }
+
     /// A host that runs up to `max` sessions at once, with screen
     /// streaming from a fake screen and the real pen thread (its arbiter)
     /// injecting into a [`Recording`].
     fn several_host(max: usize) -> (Arc<Host>, Identity, SocketAddr, Recording) {
-        several_host_capturing(
-            max,
-            Arc::new(|_| {
-                Box::new(ib_capture::FakeScreenSource::still_after(3))
-                    as Box<dyn ib_capture::ScreenSource>
-            }),
-        )
+        several_host_capturing(max, Arc::new(|_| fake_screen()))
     }
 
     /// [`several_host`] capturing through `capture`.
@@ -3093,7 +3095,7 @@ mod tests {
                         "no display connected",
                     )) as Box<dyn ib_capture::ScreenSource>
                 } else {
-                    Box::new(ib_capture::FakeScreenSource::still_after(3))
+                    fake_screen()
                 }
             }),
         );
@@ -3138,8 +3140,7 @@ mod tests {
                     entered.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = wait.recv_timeout(TEST_TIMEOUT);
                 }
-                Box::new(ib_capture::FakeScreenSource::still_after(3))
-                    as Box<dyn ib_capture::ScreenSource>
+                fake_screen()
             }),
         );
         let a = paired_as(&host, &identity, addr, "Pad A").await;
@@ -3334,8 +3335,7 @@ mod tests {
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Box::new(ib_capture::FakeScreenSource::still_after(3))
-                as Box<dyn ib_capture::ScreenSource>
+            fake_screen()
         }));
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));
