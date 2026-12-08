@@ -180,6 +180,8 @@ final class PadViewController: UIViewController {
                                  rotation: last.rotation, contact: .hover, eraser: false, barrelButton: false))
         }
         input.pen(events: events)
+        // Lifted: a Pencil that hovers hovers again within the core's grace; else it is away.
+        if ended { input.penAway() }
         drawInk(all, event, touch: touch, ended: ended)
         inContact = !ended
     }
