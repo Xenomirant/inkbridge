@@ -376,4 +376,131 @@ mod tests {
         assert!(listed(id).is_none(), "the display is gone");
         assert_eq!(crate::mac_displays().len(), before);
     }
+
+    /// A capture of one display, keeping its newest frame (a frame comes
+    /// only when the picture changes).
+    struct Watch {
+        source: crate::MacScreenSource,
+        last: Option<crate::Frame>,
+    }
+
+    impl Watch {
+        fn of(id: u32) -> Self {
+            let bounds = crate::mac_displays()
+                .into_iter()
+                .find(|d| d.id == u64::from(id))
+                .expect("the display is listed")
+                .bounds;
+            let mut source = crate::MacScreenSource::new()
+                .expect("Screen Recording permission")
+                .on_display(u64::from(id))
+                .unwrap();
+            crate::ScreenSource::start(&mut source, bounds).unwrap();
+            Self { source, last: None }
+        }
+
+        /// The pixels right and below the middle of the picture, where the
+        /// pointer is drawn while it is at the middle of the display.
+        fn middle(&mut self) -> Vec<u8> {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(700);
+            while std::time::Instant::now() < end {
+                let next = crate::ScreenSource::next_frame(
+                    &mut self.source,
+                    std::time::Duration::from_millis(50),
+                );
+                if let Some(f) = next.unwrap() {
+                    self.last = Some(f);
+                }
+            }
+            let f = self.last.as_ref().expect("a first frame");
+            let crate::FrameData::Cpu(data) = &f.data else {
+                panic!("expected a CPU frame")
+            };
+            let (w, h) = (f.width as usize, f.height as usize);
+            let (x0, y0) = (w / 2, h / 2);
+            (y0..(y0 + 64).min(h))
+                .flat_map(|y| {
+                    let row = (y * w + x0) * 4;
+                    data[row..row + 4 * 64.min(w - x0)].to_vec()
+                })
+                .collect()
+        }
+    }
+
+    /// How many bytes differ.
+    fn differ(a: &[u8], b: &[u8]) -> usize {
+        a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
+    }
+
+    /// Puts the pointer at the middle of display `id`.
+    fn point_at_middle_of(id: u32) {
+        let size = objc2_core_graphics::CGDisplayBounds(id).size;
+        let middle = objc2_core_foundation::CGPoint {
+            x: size.width / 2.0,
+            y: size.height / 2.0,
+        };
+        let moved = objc2_core_graphics::CGDisplayMoveCursorToPoint(id, middle);
+        assert_eq!(moved, objc2_core_graphics::CGError::Success);
+    }
+
+    /// FB17797423 (ADR-0014 step 7, decided: two screens, no guard): with
+    /// two virtual displays, after one is removed and added again, a new
+    /// capture of each shows its own display. The displays draw nothing of
+    /// their own, so the pointer tells them apart: the middle of each
+    /// capture changes when the pointer is at the middle of its own
+    /// display, and not when it is on the other one.
+    ///
+    /// Adds two displays for a few seconds (windows may shift) and moves
+    /// the pointer (put back at the end). Needs the Screen Recording
+    /// permission for the terminal app and no host running that made an
+    /// extra screen. Leave the mouse alone while it runs. Run with:
+    /// `cargo test -p ib-capture --lib each_of_two_virtual_displays_shows_its_own -- --ignored --nocapture`
+    #[test]
+    #[ignore = "creates two real virtual displays and moves the pointer; needs Screen Recording"]
+    fn each_of_two_virtual_displays_shows_its_own_after_one_comes_back() {
+        let settle = || std::thread::sleep(std::time::Duration::from_secs(1));
+        let make = |name: &str, serial| {
+            MacVirtualDisplay::new(name, 1920, 1200, 2, false, serial).unwrap()
+        };
+        let pointer = objc2_core_graphics::CGEvent::location(
+            objc2_core_graphics::CGEvent::new(None).as_deref(),
+        );
+        let a = make("Inkbridge test A", 0x7e57_0001);
+        let b = make("Inkbridge test B", 0x7e57_0002);
+        settle();
+        drop(b);
+        settle();
+        let b = make("Inkbridge test B", 0x7e57_0002);
+        settle();
+        let (id_a, id_b) = (a.id(), b.id());
+        assert_ne!(id_a, id_b);
+        // New captures after the change, as the bug report describes.
+        let mut watch_a = Watch::of(id_a);
+        let mut watch_b = Watch::of(id_b);
+
+        let main = objc2_core_graphics::CGMainDisplayID();
+        point_at_middle_of(main);
+        let (rest_a, rest_b) = (watch_a.middle(), watch_b.middle());
+        point_at_middle_of(id_a);
+        let (on_a_a, on_a_b) = (watch_a.middle(), watch_b.middle());
+        point_at_middle_of(id_b);
+        let (on_b_a, on_b_b) = (watch_a.middle(), watch_b.middle());
+        objc2_core_graphics::CGWarpMouseCursorPosition(pointer);
+
+        let changed = |rest: &[u8], now: &[u8]| differ(rest, now) > 64;
+        println!(
+            "A's capture: {} bytes changed with the pointer on A, {} on B",
+            differ(&rest_a, &on_a_a),
+            differ(&rest_a, &on_b_a),
+        );
+        println!(
+            "B's capture: {} bytes changed with the pointer on B, {} on A",
+            differ(&rest_b, &on_b_b),
+            differ(&rest_b, &on_a_b),
+        );
+        assert!(changed(&rest_a, &on_a_a), "A's capture shows A");
+        assert!(!changed(&rest_a, &on_b_a), "A's capture doesn't show B");
+        assert!(changed(&rest_b, &on_b_b), "B's capture shows B");
+        assert!(!changed(&rest_b, &on_a_b), "B's capture doesn't show A");
+    }
 }
