@@ -21,6 +21,18 @@ final class PadLineTests: XCTestCase {
         )
     }
 
+    func testTheDetailedStatusNamesAnEncoderTheCoreNames() {
+        var software = latency
+        software.encoder = "software encoder"
+        XCTAssertEqual(PadLine.status(host: "Studio", usb: false, latency: software, detailed: false),
+                       "Studio · Wi-Fi · 18 ms", "the short status never names the encoder")
+        XCTAssertEqual(
+            PadLine.status(host: "Studio", usb: true, latency: software, detailed: true),
+            "Studio · USB · screen 18 ms (p95 24) · encode 4 · net 3 · 60 fps · software encoder"
+        )
+        XCTAssertEqual(PadLine.status("Studio · USB · 18 ms", encoder: " "), "Studio · USB · 18 ms")
+    }
+
     func testPenOnlyStatusHasTheRoundTrip() {
         XCTAssertEqual(PadLine.status(host: "Studio", rttUs: 1_260), "Studio · 1.3 ms")
         XCTAssertEqual(PadLine.status(host: "Studio", rttUs: 0), "Studio · 0.0 ms")

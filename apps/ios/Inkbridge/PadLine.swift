@@ -4,16 +4,27 @@ import Foundation
 /// the display menu. Pure, so it is tested.
 enum PadLine {
     /// The toolbar's status with video: the computer, the link and the
-    /// end-to-end latency. `detailed` (a tap) adds the stages.
+    /// end-to-end latency. `detailed` (a tap) adds the stages, and the
+    /// core's encoder note when the picture doesn't come from the
+    /// computer's usual encoder; the short form never names the encoder.
     static func status(host: String, usb: Bool, latency: LatencyReport, detailed: Bool) -> String {
         let link = usb ? "USB" : "Wi-Fi"
         guard detailed else {
             return String(format: "%@ · %@ · %.0f ms", host, link, latency.totalMs)
         }
-        return String(
+        let line = String(
             format: "%@ · %@ · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps",
             host, link, latency.totalMs, latency.totalP95Ms, latency.encodeMs, latency.networkMs, latency.fps
         )
+        return status(line, encoder: latency.encoder)
+    }
+
+    /// A status line with the core's note on the computer's video encoder
+    /// (`LatencyReport.encoder`), when it names one: the software encoder
+    /// or another hardware encoder than the usual one.
+    static func status(_ line: String, encoder: String?) -> String {
+        guard let encoder, !encoder.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
+        return "\(line) · \(encoder)"
     }
 
     /// The toolbar's status without video (a pen-only session): the
