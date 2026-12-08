@@ -130,7 +130,7 @@ final class AppModel: ObservableObject {
                 // The core words the home screen's line ("Pad is using Studio now.").
                 if let notice = current.takenOverNotice() {
                     await MainActor.run {
-                        if self.session === current { self.leave(saying: notice) }
+                        if self.session === current { self.leave(saying: notice, onPurpose: false) }
                     }
                     return
                 }
@@ -157,7 +157,13 @@ final class AppModel: ObservableObject {
     /// also when the keeper calls it while the app is in the background:
     /// then the USB wait starts only once the app is back in the foreground
     /// (`setActive(_:)`).
-    func leave(saying notice: String = "") {
+    ///
+    /// Left `onPurpose` (the pad's Computers or Cancel), the computer on the
+    /// cable doesn't open the pad again until the user taps it
+    /// (`Client.pauseCable`). A take-over is not on purpose: the cable gets
+    /// the computer back once it is free.
+    func leave(saying notice: String = "", onPurpose: Bool = true) {
+        if onPurpose { client?.pauseCable() }
         keeper?.cancel()
         keeper = nil
         reconnecting?.cancel()
@@ -166,7 +172,7 @@ final class AppModel: ObservableObject {
             Task.detached { session.disconnect() }
         }
         session = nil
-        status = notice
+        status = notice.isEmpty && client?.cablePaused() == true ? Self.cablePaused : notice
         refresh()
         watchUsb()
     }
@@ -201,6 +207,9 @@ final class AppModel: ObservableObject {
             }
         }
     }
+
+    /// The home line while the cable waits for a tap (`Client.pauseCable`).
+    static let cablePaused = "Tap a computer to connect again."
 
     func stopWatching() {
         usbWatch?.cancel()

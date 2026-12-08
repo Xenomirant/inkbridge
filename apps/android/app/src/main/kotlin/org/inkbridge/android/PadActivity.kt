@@ -244,8 +244,10 @@ class PadActivity : ComponentActivity() {
 
     /** Back, or Cancel while reconnecting: home, and the keeper stops at once. */
     private fun leave() {
-        // Left on purpose: don't reconnect at the next start.
+        // Left on purpose: don't reconnect at the next start, and don't let
+        // the computer on the cable open the pad again until the user taps it.
         Storage(this).openPad = null
+        Core.client(this).pauseCable()
         SessionHolder.session = null
         keeper.stop()
         finish()

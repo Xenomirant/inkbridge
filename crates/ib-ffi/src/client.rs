@@ -6,7 +6,7 @@
 //! a session onto the cable. Apps keep their UI, video and input reading.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -251,6 +251,9 @@ pub struct Client {
     /// Which paired computer waiting for USB listens for next.
     turn: AtomicUsize,
     cable_turn: CableTurn,
+    /// The user left the pad on purpose ([`Client::pause_cable`]): the
+    /// home screen's cable wait connects nothing by itself until a tap.
+    cable_paused: AtomicBool,
 }
 
 impl std::fmt::Debug for Client {
@@ -367,6 +370,8 @@ impl Client {
         screen: ClientScreen,
         attempt: Arc<Attempt>,
     ) -> Result<Arc<Session>, InkbridgeError> {
+        // The user asks for a computer: the cable may connect by itself again.
+        self.cable_paused.store(false, Ordering::Relaxed);
         let session = {
             let _cable = self.cable_turn.claim();
             if attempt.is_cancelled() {
@@ -406,13 +411,35 @@ impl Client {
         Ok(session)
     }
 
+    /// The user left the pad on purpose (the pad's Computers, Back or
+    /// Cancel): until the user taps a computer ([`Client::connect`]), the
+    /// home screen's cable wait ([`Client::wait_usb`]) connects nothing by
+    /// itself, so the pad doesn't open again the moment the computer dials.
+    /// Lasts while the app runs. A pad left because another tablet took the
+    /// computer over is not paused: it gets the computer back once free.
+    pub fn pause_cable(&self) {
+        self.cable_paused.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the cable waits for a tap ([`Client::pause_cable`]), for the
+    /// home screen to say so.
+    pub fn cable_paused(&self) -> bool {
+        self.cable_paused.load(Ordering::Relaxed)
+    }
+
     /// Waits up to `timeout_ms` for a paired computer to connect over the
     /// USB cable (it dials the tablet), taking turns between them. `None`
     /// after about `timeout_ms` if none did, there is no cable link (say,
     /// on Wi-Fi), or this platform has no USB link. Blocks. Never takes
     /// the computer from another tablet.
+    ///
+    /// While the cable is paused ([`Client::pause_cable`]) it only waits.
     pub fn wait_usb(&self, screen: ClientScreen, timeout_ms: u32) -> Option<Arc<Session>> {
         let wait = Duration::from_millis(u64::from(timeout_ms));
+        if self.cable_paused() {
+            std::thread::sleep(wait);
+            return None;
+        }
         let started = std::time::Instant::now();
         let taps = self.cable_turn.taps();
         let hosts = self.paired_hosts();
@@ -526,6 +553,7 @@ impl Client {
             tether: tether_address,
             turn: AtomicUsize::new(0),
             cable_turn: CableTurn::new(),
+            cable_paused: AtomicBool::new(false),
         }))
     }
 
@@ -1172,6 +1200,56 @@ mod tests {
         );
         drop(cable);
         assert!(late.has_changed().unwrap(), "a later wait sees the tap");
+    }
+
+    /// Counts the times a client asked for its cable link.
+    static CABLE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted_no_tether() -> Option<std::net::IpAddr> {
+        CABLE_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    /// After the user left the pad on purpose, the home screen's cable
+    /// wait doesn't even look for the cable until the user taps a computer.
+    #[test]
+    fn a_pad_left_on_purpose_is_not_opened_again_by_the_cable() {
+        let dir = temp_dir("cable-paused");
+        let mut client = Client::open(dir, "Tablet".into(), UsbLink::Tethering).unwrap();
+        Arc::get_mut(&mut client).unwrap().tether = counted_no_tether;
+        let code = unreachable_code();
+        client
+            .import_host(code.clone(), "PC".into(), now_ms())
+            .unwrap();
+        assert!(!client.cable_paused());
+
+        client.pause_cable();
+        assert!(client.cable_paused());
+        let started = std::time::Instant::now();
+        assert!(client.wait_usb(screen(), 200).is_none());
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "a paused wait must still wait (the app calls it in a loop)"
+        );
+        assert_eq!(
+            CABLE_LOOKUPS.load(Ordering::SeqCst),
+            0,
+            "looked for the cable"
+        );
+
+        // A tap (here cancelled at once) lets the cable connect by itself again.
+        let attempt = Attempt::new();
+        attempt.cancel();
+        assert!(matches!(
+            client.connect(code, false, screen(), attempt),
+            Err(InkbridgeError::Cancelled(_))
+        ));
+        assert!(!client.cable_paused());
+        assert!(client.wait_usb(screen(), 50).is_none());
+        assert!(
+            CABLE_LOOKUPS.load(Ordering::SeqCst) > 0,
+            "the cable is watched again"
+        );
     }
 
     #[test]

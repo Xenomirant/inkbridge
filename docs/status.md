@@ -290,6 +290,11 @@ Its keeper stops there, so it doesn't fight for the computer:
   never takes over: while another tablet is in session it fails with "In use by …" and the app
   gives the pad up. Cancel while it is coming back gives it up too. Only a tap
   (`Client.connect`) takes over.
+- A pad the user leaves (Back or Cancel on Android, Computers or Cancel on the iPad) pauses the
+  cable (`Client.pauseCable`): the home screen's cable wait connects nothing by itself until the
+  user taps a computer, so the computer dialling the cable doesn't open the pad again at once
+  (which it did as soon as "Several tablets at once" left room). The home screen says "Tap a
+  computer to connect again." The pause lasts while the app runs. A take-over doesn't pause it.
 - On Android the take-over line goes after 5 minutes (it may no longer be true by then) or at the
   next connection; a failed connection's reason ("In use by Pad.") stays until the next connection.
   The iPad keeps either line until the next connection.

@@ -48,4 +48,16 @@ class HomeStatusTest {
     fun otherFailuresSayTheConnectionFailed() {
         assertEquals("Connection failed: boom", HomeStatus.failure(IllegalStateException("boom")))
     }
+
+    @Test
+    fun aPadLeftOnPurposeSaysTheCableWaitsForATap() {
+        assertEquals(HomeStatus.CABLE_PAUSED, HomeStatus.idle(null, nowMs = 0, hasHosts = true, cablePaused = true))
+        // A notice (say, a take-over) still comes first, and no computers is said first of all.
+        val notice = Notice("iPad is using Desk PC now.")
+        assertEquals(notice.text, HomeStatus.idle(notice, nowMs = 0, hasHosts = true, cablePaused = true))
+        assertEquals(
+            "Start Inkbridge on your computer to get its QR code.",
+            HomeStatus.idle(null, nowMs = 0, hasHosts = false, cablePaused = true)
+        )
+    }
 }

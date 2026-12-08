@@ -237,7 +237,7 @@ class MainActivity : ComponentActivity() {
     private fun showNotice(hasHosts: Boolean) {
         val now = SystemClock.elapsedRealtime()
         status.removeCallbacks(noticeExpired)
-        status.text = HomeStatus.idle(SessionHolder.notice, now, hasHosts)
+        status.text = HomeStatus.idle(SessionHolder.notice, now, hasHosts, Core.client(this).cablePaused())
         HomeStatus.changesIn(SessionHolder.notice, now)?.let { status.postDelayed(noticeExpired, it) }
     }
 

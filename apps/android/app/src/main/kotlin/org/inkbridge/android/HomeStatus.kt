@@ -26,10 +26,19 @@ data class Notice(val text: String, val untilMs: Long = Long.MAX_VALUE) {
 object HomeStatus {
     /**
      * The line while nothing connects at [nowMs]: the [notice] while it shows, otherwise a hint
-     * when there are no paired computers.
+     * when there are no paired computers, or when the cable waits for a tap because the user left
+     * the pad ([cablePaused]).
      */
-    fun idle(notice: Notice?, nowMs: Long, hasHosts: Boolean): String = notice?.takeIf { it.shownAt(nowMs) }?.text
-        ?: if (hasHosts) "" else "Start Inkbridge on your computer to get its QR code."
+    fun idle(notice: Notice?, nowMs: Long, hasHosts: Boolean, cablePaused: Boolean = false): String =
+        notice?.takeIf { it.shownAt(nowMs) }?.text
+            ?: when {
+                !hasHosts -> "Start Inkbridge on your computer to get its QR code."
+                cablePaused -> CABLE_PAUSED
+                else -> ""
+            }
+
+    /** The hint while the cable connects nothing by itself ([org.inkbridge.core.Client.pauseCable]). */
+    const val CABLE_PAUSED = "Tap a computer to connect again."
 
     /** How long after [nowMs] the line changes by itself ([notice] expires), or null if it doesn't. */
     fun changesIn(notice: Notice?, nowMs: Long): Long? =
