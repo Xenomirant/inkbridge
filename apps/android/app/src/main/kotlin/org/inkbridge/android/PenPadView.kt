@@ -278,6 +278,8 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             input.fingersCancelled(t)
             return true
         }
+        // A direct touch drags the computer's screen: no 60 Hz batching either.
+        if (action == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(ev)
         val leaving = if (action == MotionEvent.ACTION_POINTER_UP ||
             action == MotionEvent.ACTION_UP
         ) {
