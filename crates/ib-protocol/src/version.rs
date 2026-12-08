@@ -26,7 +26,7 @@ impl std::fmt::Display for ProtocolVersion {
 }
 
 /// The version implemented by this build.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 6 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 7 };
 
 /// First minor version whose clients understand `Displays` and can send
 /// `SelectDisplay`. Older clients stop reading at a message they don't know.
@@ -46,6 +46,9 @@ pub const TOUCH_GESTURES_MINOR: u16 = 5;
 /// tablet: clients understand `InUse` and `TakenOver` and may answer
 /// `TakeOver`.
 pub const TAKE_OVER_MINOR: u16 = 6;
+
+/// First minor version whose clients understand `PenElsewhere`.
+pub const PEN_ELSEWHERE_MINOR: u16 = 7;
 
 #[cfg(test)]
 mod tests {
