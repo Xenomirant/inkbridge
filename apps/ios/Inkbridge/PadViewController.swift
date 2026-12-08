@@ -213,12 +213,9 @@ final class PadViewController: UIViewController {
                     pressure: CGFloat(touches.last.map(Self.pressure) ?? 0.5))
     }
 
-    /// Pressure 0…1. Writing uses little of the Pencil's force range
-    /// (about a tenth to a half of the maximum), so the square root spreads
-    /// it over the scale, as a pressure curve in a drawing app would.
+    /// Pressure 0…1 (`PenMath.pressure`).
     static func pressure(_ touch: UITouch) -> Float {
-        guard touch.maximumPossibleForce > 0 else { return 0.5 }
-        return Float(min(max(touch.force / touch.maximumPossibleForce, 0), 1)).squareRoot()
+        PenMath.pressure(force: touch.force, maximum: touch.maximumPossibleForce)
     }
 
     /// The pencil near the screen (iPads with hover): the pointer follows.
@@ -257,8 +254,8 @@ extension PadViewController {
             // The app's keeper reconnects and brings a new pad, unless
             // another tablet took the computer over.
             let reason = session.endReason()
-            statusLabel.text = reason ?? "Connection lost"
-            reconnectLabel.text = "Connection lost. Reconnecting to \(session.host().name)…"
+            statusLabel.text = PadLine.ended(reason: reason)
+            reconnectLabel.text = PadLine.reconnecting(to: session.host().name)
             reconnectPanel.isHidden = reason != nil
             return
         }
@@ -267,17 +264,9 @@ extension PadViewController {
         layoutArea() // follows the computer's region
         screenButton.isHidden = session.displays().count < 2
         keysButton.isHidden = !session.keyboardAvailable()
-        let link = host.usb ? "USB" : "Wi-Fi"
-        if session.hasVideo() {
-            let latency = session.latency()
-            statusLabel.text = detailed
-                ? String(format: "%@ · %@ · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps",
-                         host.name, link, latency.totalMs, latency.totalP95Ms, latency.encodeMs,
-                         latency.networkMs, latency.fps)
-                : String(format: "%@ · %@ · %.0f ms", host.name, link, latency.totalMs)
-        } else {
-            statusLabel.text = String(format: "%@ · %.1f ms", host.name, Double(session.rttUs()) / 1000)
-        }
+        statusLabel.text = session.hasVideo()
+            ? PadLine.status(host: host.name, usb: host.usb, latency: session.latency(), detailed: detailed)
+            : PadLine.status(host: host.name, rttUs: session.rttUs())
         keyInput.names = session.keyNames()
     }
 
@@ -373,8 +362,7 @@ extension PadViewController {
 
     private func displayMenu() -> [UIMenuElement] {
         session.displays().enumerated().map { index, display in
-            let title = display.width == 0 ? display.name : "\(display.name) · \(display.width)×\(display.height)"
-            return UIAction(title: title, state: display.current ? .on : .off) { [weak self] _ in
+            UIAction(title: PadLine.title(of: display), state: display.current ? .on : .off) { [weak self] _ in
                 guard let self, !display.current else { return }
                 try? self.session.selectDisplay(index: UInt32(index))
             }

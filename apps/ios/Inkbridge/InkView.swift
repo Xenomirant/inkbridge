@@ -36,9 +36,9 @@ final class InkView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    /// 1.5 to 10.5 pixels, as on Android.
+    /// 1.5 to 10.5 pixels, as on Android (`PenMath.inkWidth`).
     private func width(_ pressure: CGFloat) -> CGFloat {
-        (1.5 + min(max(pressure, 0), 1) * 9) / max(contentScaleFactor, 1)
+        PenMath.inkWidth(pressure: pressure, scale: contentScaleFactor)
     }
 
     /// The pen touched down.
