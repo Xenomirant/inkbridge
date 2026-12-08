@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4 done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4 and decision 8 done, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -211,7 +211,8 @@ Consequences if accepted:
    stays off until a clean A/B (one tablet, then two) is measured on macOS and on Windows (NVENC).
 8. **An idle tablet:** a tablet whose pen hasn't touched or hovered for a few seconds streams at a
    lower frame rate while another tablet's pen is in use, and goes back to full rate at its first
-   touch or hover. The tablet being drawn on keeps the encoder nearly to itself.
+   touch or hover. The tablet being drawn on keeps the encoder nearly to itself. Built
+   (`ib-host/src/idle.rs`): idle after 3 s, then 30 fps, full rate again from the next frame.
 9. **Linux main display (step 6):** built. One portal stream, shared by every tablet that mirrors
    the main display, each with its own crop.
 10. **An extra screen per tablet (step 7):** built on macOS, Windows and Linux. Windows: the virtual

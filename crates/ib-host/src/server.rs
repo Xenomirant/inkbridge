@@ -314,6 +314,9 @@ struct SessionState {
     /// Whether touch was last set up for a session with a picture (see
     /// [`Host::set_up_touch`]).
     touch_video: bool,
+    /// Its pen use, which holds its picture to a lower frame rate while
+    /// it rests and another tablet's pen is in use ([`crate::idle`]).
+    activity: Arc<crate::idle::TabletActivity>,
 }
 
 /// Logs what the network did to the video every couple of seconds (debug
@@ -463,6 +466,9 @@ pub struct Host {
     /// The last session id given to the pen thread; each session gets the
     /// next.
     pen_session: std::sync::atomic::AtomicU64,
+    /// The pen use of the sessions, to tell idle tablets
+    /// ([`crate::idle`]).
+    pen_activity: Arc<crate::idle::PenActivity>,
     /// The tablets in session, by fingerprint.
     sessions: std::sync::Mutex<HashMap<ib_transport::Fingerprint, Entry>>,
     /// The session capturing the main display, where only one may
@@ -549,6 +555,7 @@ impl Host {
             hurry: tokio::sync::Notify::new(),
             pen,
             pen_session: std::sync::atomic::AtomicU64::new(0),
+            pen_activity: Arc::default(),
         }))
     }
 
@@ -689,6 +696,13 @@ impl Host {
     /// Captures through `factory` instead of the OS (tests); once.
     pub fn use_capture(&self, factory: CaptureFactory) {
         let _ = self.capture.set(factory);
+    }
+
+    /// A tablet counts as idle after `after` instead of
+    /// [`crate::idle::IDLE_AFTER`] (tests).
+    #[cfg(test)]
+    fn set_idle_after(&self, after: std::time::Duration) {
+        self.pen_activity.set_idle_after(after);
     }
 
     /// Uses `displays` instead of this computer's display model (tests);
@@ -1249,6 +1263,7 @@ impl Host {
             sent: Vec::new(),
             minor: hello.version.minor,
             touch_video: false,
+            activity: Arc::new(self.pen_activity.join(crate::clock::now_us())),
         };
         self.publish_tablet(&session, conn, &hello.device_name, transport);
         // The pen thread learns where this tablet starts before an extra
@@ -1279,25 +1294,7 @@ impl Host {
 
         self.set_up_touch(&mut ctl, &mut session).await?;
 
-        // Datagrams → pen thread, on their own task.
-        let pen_rx = conn.pen();
-        let pen_tx = self.pen.clone();
-        let datagrams = tokio::spawn(async move {
-            while let Ok(batch) = pen_rx.recv().await {
-                let touches = batch.samples.iter().any(|s| s.state == PenState::Contact);
-                // The batch goes first: noting the touch can wait.
-                if pen_tx
-                    .send(PenInput::Session(pen, Input::Batch(batch)))
-                    .is_err()
-                {
-                    break;
-                }
-                if touches {
-                    last_pen.touched();
-                }
-            }
-        });
-
+        let datagrams = self.forward_pen(conn, pen, last_pen, Arc::clone(&session.activity));
         let result = self.control_loop(&mut ctl, &mut session, commands).await;
         if let Ok(Some(why)) = &result {
             Self::tell_why(conn, &mut ctl, why, hello.version.minor).await;
@@ -1311,6 +1308,43 @@ impl Host {
             t.abort();
         }
         result
+    }
+
+    /// Hands the session's pen datagrams to the pen thread, on a task of
+    /// their own. After each batch went, it notes when the pen touched
+    /// (`last_pen`) and when it touched or hovered (`activity`).
+    fn forward_pen(
+        &self,
+        conn: &Connection,
+        pen: SessionId,
+        last_pen: Arc<PenUse>,
+        activity: Arc<crate::idle::TabletActivity>,
+    ) -> tokio::task::JoinHandle<()> {
+        let pen_rx = conn.pen();
+        let pen_tx = self.pen.clone();
+        tokio::spawn(async move {
+            while let Ok(batch) = pen_rx.recv().await {
+                let touches = batch.samples.iter().any(|s| s.state == PenState::Contact);
+                // Touching or hovering: nearly always the first sample.
+                let in_use = batch
+                    .samples
+                    .iter()
+                    .any(|s| s.state != PenState::OutOfRange);
+                // The batch goes first: noting the touch can wait.
+                if pen_tx
+                    .send(PenInput::Session(pen, Input::Batch(batch)))
+                    .is_err()
+                {
+                    break;
+                }
+                if in_use {
+                    activity.used(crate::clock::now_us());
+                }
+                if touches {
+                    last_pen.touched();
+                }
+            }
+        })
     }
 
     /// Starts the session's picture of `region` and the task sending it.
@@ -1375,7 +1409,10 @@ impl Host {
             ),
         });
         match pipeline {
-            Ok(p) => session.video = Some(p),
+            Ok(p) => {
+                p.pace_by(Arc::clone(&session.activity));
+                session.video = Some(p);
+            }
             Err(e) => {
                 tracing::warn!("screen streaming unavailable: {e:#}");
                 problems.capture_failed(&e);
@@ -3277,6 +3314,132 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A small fake screen that changes every 10 ms.
+    struct BusyScreen(ib_capture::FakeScreenSource);
+
+    impl ib_capture::ScreenSource for BusyScreen {
+        fn name(&self) -> &'static str {
+            "busy fake"
+        }
+
+        fn displays(&self) -> Result<Vec<ib_capture::Display>, ib_capture::CaptureError> {
+            self.0.displays()
+        }
+
+        fn start(&mut self, region: Region) -> Result<(), ib_capture::CaptureError> {
+            self.0.start(region)
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<Option<ib_capture::Frame>, ib_capture::CaptureError> {
+            std::thread::sleep(timeout.min(std::time::Duration::from_millis(10)));
+            self.0.next_frame(std::time::Duration::ZERO)
+        }
+    }
+
+    /// One pen batch of a sample hovering at `x`.
+    fn hover_batch(seq: u32, t_us: u64, x: f32) -> ib_protocol::PenBatch {
+        ib_protocol::PenBatch {
+            seq,
+            samples: vec![ib_protocol::PenSample {
+                t_us,
+                x,
+                y: 0.5,
+                state: PenState::Hover,
+                ..ib_protocol::PenSample::default()
+            }],
+        }
+    }
+
+    /// When the frames of a session's picture were encoded, on the
+    /// host's clock, as they arrive.
+    fn encode_times(mut video: ib_transport::VideoReceiver) -> Arc<std::sync::Mutex<Vec<u64>>> {
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&times);
+        tokio::spawn(async move {
+            while let Ok(chunk) = video.recv().await {
+                seen.lock().unwrap().push(chunk.encode_done_t_us);
+            }
+        });
+        times
+    }
+
+    /// The shortest gap between the frames encoded from `from_us` to
+    /// `to_us`, and how many there were.
+    fn shortest_gap(times: &std::sync::Mutex<Vec<u64>>, from_us: u64, to_us: u64) -> (u64, usize) {
+        let times = times.lock().unwrap();
+        let within: Vec<u64> = times
+            .iter()
+            .copied()
+            .filter(|t| (from_us..to_us).contains(t))
+            .collect();
+        let shortest = within.windows(2).map(|w| w[1] - w[0]).min();
+        (shortest.unwrap_or(u64::MAX), within.len())
+    }
+
+    /// A tablet whose pen rests streams at 30 frames a second while the
+    /// other tablet's pen is in use, and at the full rate again from its
+    /// first hover. Alone it is never held back (ADR-0014, decision 8).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_tablet_streams_at_30_fps_while_the_other_draws() {
+        let ms = |n: u64| std::time::Duration::from_millis(n);
+        let busy: CaptureFactory = Arc::new(|_| {
+            Box::new(BusyScreen(
+                ib_capture::FakeScreenSource::default().frames_within(320, 200),
+            ))
+        });
+        let (host, identity, addr, _sink) = several_host_capturing(2, busy);
+        host.set_idle_after(ms(1_000));
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, _ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        in_session(&host, "Pad A").await;
+        let times = encode_times(within(conn_a.accept_video()).await.unwrap());
+        // 30 fps: at least this far apart (a tenth less, for rounding).
+        let capped = 1_000_000 / u64::from(crate::idle::IDLE_FPS) * 9 / 10;
+
+        // Alone, its pen rests for longer than the idle time: every frame.
+        let start = crate::clock::now_us();
+        tokio::time::sleep(ms(1_500)).await;
+        let (gap, frames) = shortest_gap(&times, start + 1_100_000, crate::clock::now_us());
+        assert!(
+            gap < capped,
+            "alone: {gap} µs apart at least, {frames} frames"
+        );
+
+        // The other tablet's pen hovers on and on.
+        let (conn_b, _ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        in_session(&host, "Pad B").await;
+        let pen_b = conn_b.pen();
+        let hovering = tokio::spawn(async move {
+            for seq in 1..=u32::MAX {
+                let _ = pen_b.send(&hover_batch(seq, u64::from(seq) * 20_000, 0.75));
+                tokio::time::sleep(ms(20)).await;
+            }
+        });
+        tokio::time::sleep(ms(300)).await;
+        let from = crate::clock::now_us();
+        tokio::time::sleep(ms(600)).await;
+        let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
+        assert!(
+            gap >= capped && frames >= 5,
+            "idle: {gap} µs apart at least, {frames} frames"
+        );
+
+        // Its own pen hovers once: every frame again.
+        let from = crate::clock::now_us();
+        conn_a.pen().send(&hover_batch(1, 1_000, 0.25)).unwrap();
+        tokio::time::sleep(ms(600)).await;
+        let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
+        assert!(
+            gap < capped,
+            "after its hover: {gap} µs apart at least, {frames} frames"
+        );
+        hovering.abort();
     }
 
     /// The size of [`SmallScreen`]'s frames.

@@ -16,6 +16,7 @@ use ib_encode::{EncoderConfig, OpenH264Encoder, VideoEncoder, fit_within, scale_
 use ib_protocol::{Region, VideoChunk, VideoCodec};
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::idle::{IDLE_FPS, TabletActivity};
 use crate::problems::{HostProblem, ProblemKind, Problems};
 
 /// The software path is CPU-bound: cap its pixel count (≈1080p). A budget
@@ -114,6 +115,8 @@ pub enum VideoCommand {
     Keyframe,
     /// Bitrate the tablet asks for (adaptive control), kbit/s.
     Bitrate(u32),
+    /// Hold the picture to [`IDLE_FPS`] while this tablet is idle.
+    PaceBy(std::sync::Arc<TabletActivity>),
     Stop,
 }
 
@@ -261,6 +264,12 @@ impl VideoPipeline {
 
     pub fn set_bitrate(&self, kbps: u32) {
         let _ = self.commands.send(VideoCommand::Bitrate(kbps));
+    }
+
+    /// Holds the picture to [`IDLE_FPS`] while `tablet` is idle
+    /// ([`crate::idle`]).
+    pub fn pace_by(&self, tablet: std::sync::Arc<TabletActivity>) {
+        let _ = self.commands.send(VideoCommand::PaceBy(tablet));
     }
 }
 
@@ -580,21 +589,8 @@ fn run(
     // Screen Recording permission, which is the process's.
     problems.clear(ProblemKind::ScreenCapture);
     problems.clear(ProblemKind::ScreenRecording);
-    loop {
-        if p.apply_commands(commands)? == Flow::Stop {
-            return Ok(());
-        }
-        p.check_alone();
-        let Some(frame) = p.next_input()? else {
-            continue;
-        };
-        if !p.ensure_encoder(&frame)? {
-            continue;
-        }
-        if p.encode_and_send(frame, out)? == Flow::Stop {
-            return Ok(());
-        }
-    }
+    while p.step(commands, out)? == Flow::Continue {}
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -637,9 +633,16 @@ struct Pipeline {
     /// When it last looked whether its reduced software encoder runs alone
     /// now (see [`SHARE_CHECK`]).
     share_checked: std::time::Instant,
-    /// When the last frame was encoded, to hold an encoder below
-    /// [`FPS`] to its own rate.
-    last_encoded: Option<std::time::Instant>,
+    /// When the last frame was encoded (µs of `clock`), to hold an
+    /// encoder below [`FPS`], or an idle tablet's picture, to its rate.
+    last_encoded: Option<u64>,
+    /// Its tablet's pen use, to hold its picture to [`IDLE_FPS`] while
+    /// it is idle ([`crate::idle`]).
+    idle: Option<std::sync::Arc<TabletActivity>>,
+    /// It was idle at the last frame (to log the change).
+    was_idle: bool,
+    /// The time in µs: [`ib_clock::now_us`], fake in tests.
+    clock: Box<dyn Fn() -> u64 + Send>,
 }
 
 impl Pipeline {
@@ -674,23 +677,60 @@ impl Pipeline {
             software_slot: None,
             share_checked: std::time::Instant::now(),
             last_encoded: None,
+            idle: None,
+            was_idle: false,
+            clock: Box::new(ib_clock::now_us),
         })
     }
 
+    /// One frame: the commands, the next input, and its encoding.
+    fn step(
+        &mut self,
+        commands: &Receiver<VideoCommand>,
+        out: &tokio::sync::mpsc::Sender<VideoChunk>,
+    ) -> anyhow::Result<Flow> {
+        if self.apply_commands(commands)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        self.check_alone();
+        let Some(frame) = self.next_input()? else {
+            return Ok(Flow::Continue);
+        };
+        if !self.ensure_encoder(&frame)? {
+            return Ok(Flow::Continue);
+        }
+        self.encode_and_send(frame, out)
+    }
+
     /// How long until the encoder may take the next frame: zero, unless it
-    /// runs below [`FPS`] (a second software encoder) and encoded one
-    /// less than its frame interval ago.
-    fn too_soon(&self) -> Duration {
+    /// runs below [`FPS`] (a second software encoder, or its tablet is
+    /// idle) and encoded one less than its frame interval ago. Asked
+    /// afresh for every frame, so the first frame after the tablet's pen
+    /// is used again goes out at once.
+    fn too_soon(&mut self) -> Duration {
         let Some(enc) = &self.encoder else {
             return Duration::ZERO;
         };
-        let fps = enc.config().fps;
-        if fps == 0 || fps >= FPS {
-            return Duration::ZERO;
+        let encoder_fps = enc.config().fps;
+        let now = (self.clock)();
+        let idle = self.idle.as_ref().is_some_and(|t| t.idle(now));
+        if idle != self.was_idle {
+            self.was_idle = idle;
+            if idle {
+                tracing::info!(
+                    fps = IDLE_FPS,
+                    "the tablet's pen rests while another is in use"
+                );
+            } else {
+                tracing::info!("full frame rate again");
+            }
         }
-        let interval = Duration::from_secs(1) / u32::from(fps);
-        self.last_encoded
-            .map_or(Duration::ZERO, |t| interval.saturating_sub(t.elapsed()))
+        let fps = if idle {
+            encoder_fps.min(IDLE_FPS)
+        } else {
+            encoder_fps
+        };
+        frame_wait(fps, self.last_encoded, now)
     }
 
     /// About once a [`SHARE_CHECK`]: a software encoder reduced because
@@ -722,6 +762,7 @@ impl Pipeline {
                 Ok(VideoCommand::SetRegion(_)) => {}
                 Ok(VideoCommand::Keyframe) => self.force_key = true,
                 Ok(VideoCommand::Bitrate(kbps)) => self.rate.requested = kbps,
+                Ok(VideoCommand::PaceBy(tablet)) => self.idle = Some(tablet),
                 Ok(VideoCommand::Stop) | Err(TryRecvError::Disconnected) => return Ok(Flow::Stop),
                 Err(TryRecvError::Empty) => return Ok(Flow::Continue),
             }
@@ -750,8 +791,9 @@ impl Pipeline {
                 // the still picture gets sharp. Stamped as new, so it
                 // doesn't count as a late frame on the tablet.
                 self.refine -= 1;
+                let now = (self.clock)();
                 self.last.clone().map(|mut f| {
-                    f.capture_t_us = ib_clock::now_us();
+                    f.capture_t_us = now;
                     f
                 })
             }
@@ -887,14 +929,15 @@ impl Pipeline {
             }
         };
         self.frame_no += 1;
-        self.last_encoded = Some(std::time::Instant::now());
+        let done = (self.clock)();
+        self.last_encoded = Some(done);
         let chunk = VideoChunk {
             frame_no: self.frame_no,
             kind: encoded.kind,
             width: cfg.width,
             height: cfg.height,
             capture_t_us: encoded.capture_t_us,
-            encode_done_t_us: ib_clock::now_us(),
+            encode_done_t_us: done,
             payload: encoded.data,
         };
         tracing::trace!(
@@ -916,6 +959,19 @@ impl Pipeline {
         self.last = Some(frame);
         Ok(Flow::Continue)
     }
+}
+
+/// How long until a picture held to `fps` may take the next frame, the
+/// last one encoded at `last_us` (µs, as `now_us`): zero at [`FPS`] and
+/// above, or once its frame interval has passed.
+fn frame_wait(fps: u16, last_us: Option<u64>, now_us: u64) -> Duration {
+    if fps == 0 || fps >= FPS {
+        return Duration::ZERO;
+    }
+    let interval_us = 1_000_000 / u64::from(fps);
+    last_us.map_or(Duration::ZERO, |t| {
+        Duration::from_micros(interval_us.saturating_sub(now_us.saturating_sub(t)))
+    })
 }
 
 /// Starts capturing `region`. On macOS the system scales the frames to the
@@ -1661,6 +1717,204 @@ mod tests {
         // Rebuilt as the only one: the full rate too (see
         // `a_second_software_encoder_gets_a_smaller_picture_and_rate`).
         drop(p);
+    }
+
+    /// A screen on fake time: a new frame every [`SCREEN_PERIOD_US`]. It
+    /// moves the clock on to the next frame (or by the timeout, if none
+    /// comes by then) instead of sleeping.
+    struct FakeTimeScreen {
+        inner: FakeScreenSource,
+        now: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        next_us: u64,
+    }
+
+    /// A 60 Hz screen.
+    const SCREEN_PERIOD_US: u64 = 1_000_000 / 60;
+
+    impl ScreenSource for FakeTimeScreen {
+        fn name(&self) -> &'static str {
+            "fake time"
+        }
+
+        fn displays(&self) -> Result<Vec<ib_capture::Display>, ib_capture::CaptureError> {
+            self.inner.displays()
+        }
+
+        fn start(&mut self, region: Region) -> Result<(), ib_capture::CaptureError> {
+            self.inner.start(region)
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<Frame>, ib_capture::CaptureError> {
+            use std::sync::atomic::Ordering;
+            let now = self.now.load(Ordering::SeqCst);
+            let until = now + u64::try_from(timeout.as_micros()).unwrap();
+            // A screen delivers its newest frame: older ones are gone.
+            while self.next_us + SCREEN_PERIOD_US <= now {
+                self.next_us += SCREEN_PERIOD_US;
+            }
+            if self.next_us > until {
+                self.now.store(until, Ordering::SeqCst);
+                return Ok(None);
+            }
+            let at = self.next_us.max(now);
+            self.now.store(at, Ordering::SeqCst);
+            self.next_us += SCREEN_PERIOD_US;
+            Ok(self.inner.next_frame(Duration::ZERO)?.map(|mut f| {
+                f.capture_t_us = at;
+                f
+            }))
+        }
+    }
+
+    /// A pipeline run step by step on fake time, from a [`FakeTimeScreen`]
+    /// through a fake encoder that takes no time.
+    struct OnFakeTime {
+        pipeline: Pipeline,
+        now: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        commands: Sender<VideoCommand>,
+        commands_rx: Receiver<VideoCommand>,
+        out: tokio::sync::mpsc::Sender<VideoChunk>,
+        chunks: tokio::sync::mpsc::Receiver<VideoChunk>,
+    }
+
+    impl OnFakeTime {
+        fn starting_at(start_us: u64) -> Self {
+            let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(start_us));
+            let screen = FakeTimeScreen {
+                inner: FakeScreenSource::default(),
+                now: std::sync::Arc::clone(&now),
+                next_us: start_us,
+            };
+            let mut pipeline = Pipeline::new(
+                Box::new(screen),
+                None,
+                small(),
+                (1920, 1080),
+                Problems::default(),
+            )
+            .unwrap();
+            pipeline.encoders =
+                Box::new(|_frame, region, _max, _shared| Ok(Flaky::boxed(HARDWARE, region, None)));
+            let clock = std::sync::Arc::clone(&now);
+            pipeline.clock = Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+            let (commands, commands_rx) = channel();
+            let (out, chunks) = tokio::sync::mpsc::channel(4);
+            Self {
+                pipeline,
+                now,
+                commands,
+                commands_rx,
+                out,
+                chunks,
+            }
+        }
+
+        /// Runs until fake time `until_us`, calling `before(now)` before
+        /// each step. When the frames it sent were encoded.
+        fn run_until(&mut self, until_us: u64, mut before: impl FnMut(u64)) -> Vec<u64> {
+            let mut sent = Vec::new();
+            loop {
+                let now = self.now.load(std::sync::atomic::Ordering::SeqCst);
+                if now >= until_us {
+                    return sent;
+                }
+                before(now);
+                let flow = self.pipeline.step(&self.commands_rx, &self.out).unwrap();
+                assert_eq!(flow, Flow::Continue);
+                while let Ok(chunk) = self.chunks.try_recv() {
+                    sent.push(chunk.encode_done_t_us);
+                }
+            }
+        }
+    }
+
+    /// The gaps between the frames sent from `from_us` to `to_us`.
+    fn gaps(sent: &[u64], from_us: u64, to_us: u64) -> Vec<u64> {
+        sent.windows(2)
+            .filter(|w| w[0] >= from_us && w[1] <= to_us)
+            .map(|w| w[1] - w[0])
+            .collect()
+    }
+
+    const S: u64 = 1_000_000;
+
+    /// While another tablet draws, the picture of a tablet whose pen
+    /// rests drops to 30 frames a second once [`crate::idle::IDLE_AFTER`]
+    /// has passed, and its first touch or hover brings every frame back
+    /// at once (ADR-0014, decision 8). Measured on fake time.
+    #[test]
+    fn an_idle_tablet_gets_30_fps_until_its_first_touch() {
+        use crate::idle::{IDLE_AFTER, PenActivity};
+        let start = 10 * S;
+        let host = std::sync::Arc::new(PenActivity::default());
+        let resting = std::sync::Arc::new(host.join(start));
+        let drawing = host.join(start);
+        let mut p = OnFakeTime::starting_at(start);
+        p.commands
+            .send(VideoCommand::PaceBy(std::sync::Arc::clone(&resting)))
+            .unwrap();
+        let idle_from = start + u64::try_from(IDLE_AFTER.as_micros()).unwrap();
+        // Its pen hovers once, at the first step from 5 s on.
+        let mut touched = None;
+        let sent = p.run_until(start + 6 * S, |now| {
+            drawing.used(now);
+            if now >= start + 5 * S && touched.is_none() {
+                resting.used(now);
+                touched = Some(now);
+            }
+        });
+        let touch = touched.unwrap();
+
+        let full = gaps(&sent, start, idle_from - SCREEN_PERIOD_US);
+        assert!(full.len() > 150, "{}", full.len());
+        assert!(full.iter().all(|&g| g <= SCREEN_PERIOD_US), "{full:?}");
+
+        let interval = S / u64::from(IDLE_FPS);
+        let idle = gaps(&sent, idle_from + interval, touch);
+        assert!(idle.iter().all(|&g| g >= interval), "{idle:?}");
+        let in_a_second = sent
+            .iter()
+            .filter(|&&t| (touch - S..touch).contains(&t))
+            .count();
+        assert!(
+            (29..=31).contains(&in_a_second),
+            "{in_a_second} frames in the last second before the touch"
+        );
+
+        let first = sent.iter().find(|&&t| t >= touch).unwrap();
+        assert!(
+            first - touch <= SCREEN_PERIOD_US,
+            "the first frame after the touch came {} µs later",
+            first - touch
+        );
+        let back = gaps(&sent, touch, start + 6 * S);
+        assert!(back.len() > 50, "{}", back.len());
+        assert!(back.iter().all(|&g| g <= SCREEN_PERIOD_US), "{back:?}");
+    }
+
+    /// With one session, a picture is never held back, however long its
+    /// tablet's pen rests.
+    #[test]
+    fn a_single_tablet_always_gets_every_frame() {
+        use crate::idle::PenActivity;
+        let start = 10 * S;
+        let host = std::sync::Arc::new(PenActivity::default());
+        let alone = std::sync::Arc::new(host.join(start));
+        let mut p = OnFakeTime::starting_at(start);
+        p.commands
+            .send(VideoCommand::PaceBy(std::sync::Arc::clone(&alone)))
+            .unwrap();
+        let sent = p.run_until(start + 6 * S, |now| {
+            if now < start + S {
+                alone.used(now);
+            }
+        });
+        let all = gaps(&sent, start, start + 6 * S);
+        assert!(all.len() > 340, "{}", all.len());
+        assert!(all.iter().all(|&g| g <= SCREEN_PERIOD_US), "{all:?}");
     }
 
     /// A second software encoder takes a frame at most every 1/30 s, even

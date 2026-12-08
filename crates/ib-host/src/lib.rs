@@ -7,6 +7,7 @@
 pub mod adb;
 pub mod clock;
 pub mod displays;
+pub mod idle;
 pub mod links;
 // Built for tests everywhere: its routing runs on fakes.
 #[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
