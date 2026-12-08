@@ -534,7 +534,9 @@ impl Displays {
     /// Makes `owner` an extra display as `wanted` describes, or changes
     /// the existing one to that (rotated, another kind or size). Another
     /// tablet that was the extra screen is moved to the main display in
-    /// this model; its running session learns it from
+    /// this model once its screen is reshaped for `owner`, or removed for
+    /// a new one (also if making that one fails). If the reshape fails, it
+    /// keeps its screen. Its running session learns it from
     /// [`still_shows`](Self::still_shows) once the server tells it the
     /// displays changed, and restarts its capture there. Returns its
     /// position in [`for_tablet`](Self::for_tablet); the caller switches
@@ -549,9 +551,19 @@ impl Displays {
         let id = {
             let mut state = self.state();
             // One extra screen: the newer request takes it.
-            let from = match &mut state.extra {
-                Some(e) if e.owner != owner => Some(std::mem::replace(&mut e.owner, owner)),
-                _ => None,
+            let from = state
+                .extra
+                .as_ref()
+                .map(|e| e.owner)
+                .filter(|&o| o != owner);
+            // Another kind is another display to the system; a shape the
+            // display can't take means a new one (the old goes first, so
+            // its windows move back).
+            let kept = match state.extra.as_mut() {
+                Some(extra) if extra.made_for.sharp == wanted.sharp => {
+                    extra.screen.reshape(&wanted)?
+                }
+                _ => false,
             };
             if let Some(from) = from {
                 let id = state.extra_id();
@@ -565,18 +577,12 @@ impl Displays {
                     "the extra screen goes to the tablet that asked for it, the other one shows the main display"
                 );
             }
-            // Another kind is another display to the system; a shape the
-            // display can't take means a new one (the old goes first, so
-            // its windows move back).
-            let mut kept = false;
-            if let Some(extra) = state.extra.as_mut()
-                && extra.made_for.sharp == wanted.sharp
-                && extra.screen.reshape(&wanted)?
-            {
-                extra.made_for = wanted;
-                kept = true;
-            }
-            if !kept {
+            if kept {
+                if let Some(extra) = state.extra.as_mut() {
+                    extra.made_for = wanted;
+                    extra.owner = owner;
+                }
+            } else {
                 state.remove_extra();
                 state.extra = Some(Extra {
                     screen: self.backend.create(&wanted)?,
@@ -962,7 +968,7 @@ mod linux {
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Displays the fake OS lists besides the main one: id and size.
     pub(crate) type Live = Arc<Mutex<Vec<(u64, (u32, u32))>>>;
@@ -975,11 +981,16 @@ pub(crate) mod tests {
         made: Arc<AtomicUsize>,
         live: Live,
         plugged: Live,
+        refuse: Refuse,
     }
+
+    /// Set: the fake OS refuses to make or reshape a virtual display.
+    pub(crate) type Refuse = Arc<AtomicBool>;
 
     struct FakeScreen {
         id: u64,
         live: Live,
+        refuse: Refuse,
     }
 
     impl VirtualScreen for FakeScreen {
@@ -987,6 +998,7 @@ pub(crate) mod tests {
             self.id
         }
         fn reshape(&mut self, wanted: &ExtraScreen) -> anyhow::Result<bool> {
+            anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             for d in self
                 .live
                 .lock()
@@ -1041,11 +1053,13 @@ pub(crate) mod tests {
             6
         }
         fn create(&self, wanted: &ExtraScreen) -> anyhow::Result<Box<dyn VirtualScreen>> {
+            anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = 100 + self.made.fetch_add(1, Ordering::SeqCst) as u64;
             self.live.lock().unwrap().push((id, wanted.area));
             Ok(Box::new(FakeScreen {
                 id,
                 live: self.live.clone(),
+                refuse: self.refuse.clone(),
             }))
         }
     }
@@ -1071,28 +1085,34 @@ pub(crate) mod tests {
     /// display of 3000x2000, the real displays plugged in as the returned
     /// list says (`plugged` at first), and virtual displays that show up at
     /// once.
-    pub(crate) fn fake(plugged: &[(u64, (u32, u32))]) -> (&'static Displays, Live) {
+    /// Also returns the switch that makes the fake OS refuse virtual
+    /// displays.
+    pub(crate) fn fake(plugged: &[(u64, (u32, u32))]) -> (&'static Displays, Live, Refuse) {
         let fake = Fake::default();
         fake.plugged.lock().unwrap().extend_from_slice(plugged);
         let handle = fake.plugged.clone();
+        let refuse = fake.refuse.clone();
         (
             Box::leak(Box::new(Displays::new(
                 Box::new(fake),
                 Duration::from_millis(50),
             ))),
             handle,
+            refuse,
         )
     }
 
-    /// The display model over a fake OS with a second display, and how
-    /// many virtual displays it made.
-    fn displays(grace: Duration) -> (&'static Displays, Arc<AtomicUsize>) {
+    /// The display model over a fake OS with a second display, how many
+    /// virtual displays it made, and the switch that makes it refuse them.
+    fn displays(grace: Duration) -> (&'static Displays, Arc<AtomicUsize>, Refuse) {
         let fake = Fake::default();
         fake.plugged.lock().unwrap().push((SECOND, (1920, 1080)));
         let made = fake.made.clone();
+        let refuse = fake.refuse.clone();
         (
             Box::leak(Box::new(Displays::new(Box::new(fake), grace))),
             made,
+            refuse,
         )
     }
 
@@ -1106,7 +1126,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_extra_screen_is_listed_under_its_name_and_reshaped_in_place() {
-        let (d, made) = displays(Duration::from_secs(60));
+        let (d, made, _) = displays(Duration::from_secs(60));
         let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
         let shown = d.switch(A, index).unwrap();
         assert_eq!(shown.name, EXTRA_NAME);
@@ -1122,7 +1142,7 @@ pub(crate) mod tests {
 
     #[test]
     fn each_tablet_shows_its_own_display() {
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         let (_, _a) = d.session_started(A);
         let second = d.switch(A, 1).unwrap();
         assert_eq!(second.id, SECOND);
@@ -1135,7 +1155,7 @@ pub(crate) mod tests {
 
     #[test]
     fn another_tablets_extra_screen_is_not_in_the_list() {
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
         let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
@@ -1152,7 +1172,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_newer_request_takes_the_extra_screen() {
-        let (d, made) = displays(Duration::from_secs(60));
+        let (d, made, _) = displays(Duration::from_secs(60));
         let (_, _a) = d.session_started(A);
         let (_, _b) = d.session_started(B);
         let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
@@ -1181,6 +1201,34 @@ pub(crate) mod tests {
         assert!(d.extra_screen(B).is_some());
     }
 
+    /// B asks for A's extra screen and the OS refuses. A reshape that
+    /// fails leaves A its screen. A new kind removes A's screen first, so
+    /// when making the new one fails, A shows the main display and B has
+    /// no extra screen.
+    #[test]
+    fn a_failed_take_leaves_the_model_whole() {
+        let (d, made, refuse) = displays(Duration::from_secs(60));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
+        d.set_extend_wanted(A, true);
+        refuse.store(true, Ordering::SeqCst);
+
+        d.extend(B, wanted((2560, 1600), false)).unwrap_err();
+        assert_eq!(d.extra_screen(A).map(|e| e.area), Some((1920, 1200)));
+        assert_eq!(d.extra_screen(B), None);
+        assert!(d.extend_wanted(A));
+        assert!(d.still_shows(A, Some(extra)), "A keeps its screen");
+
+        d.extend(B, wanted((2560, 1600), true)).unwrap_err();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "no new screen");
+        assert_eq!((d.extra_screen(A), d.extra_screen(B)), (None, None));
+        assert!(!d.extend_wanted(A));
+        assert!(!d.still_shows(A, Some(extra)), "A must move");
+        assert!(d.still_shows(A, None));
+    }
+
     /// A tablet's menu entry is resolved by the display's id, not its
     /// place in today's list: a display unplugged since the list was sent
     /// is refused, and the tablet showing it must move.
@@ -1206,7 +1254,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_display_another_tablet_in_session_shows_is_taken() {
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         let (_, b) = d.session_started(B);
         d.switch(B, 1).unwrap();
         drop(b);
@@ -1234,7 +1282,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_session_starting_within_the_grace_keeps_the_extra_screen() {
-        let (d, _) = displays(Duration::from_millis(100));
+        let (d, _, _) = displays(Duration::from_millis(100));
         let (_, a) = d.session_started(A);
         d.extend(A, wanted((1920, 1200), false)).unwrap();
         drop(a);
@@ -1250,7 +1298,7 @@ pub(crate) mod tests {
 
     #[test]
     fn another_tablet_coming_does_not_keep_the_extra_screen() {
-        let (d, _) = displays(Duration::from_millis(100));
+        let (d, _, _) = displays(Duration::from_millis(100));
         let (_, a) = d.session_started(A);
         d.extend(A, wanted((1920, 1200), false)).unwrap();
         drop(a);
@@ -1268,7 +1316,7 @@ pub(crate) mod tests {
     /// session, also when A's session ends late.
     #[test]
     fn a_session_cut_off_by_a_host_stop_counts_no_longer() {
-        let (d, _) = displays(Duration::from_millis(100));
+        let (d, _, _) = displays(Duration::from_millis(100));
         let (_, cut_off) = d.session_started(A);
         d.switch(A, 1).unwrap();
         d.stop_all();
@@ -1295,7 +1343,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_session_ends_when_its_task_is_aborted() {
-        let (d, _) = displays(Duration::from_millis(100));
+        let (d, _, _) = displays(Duration::from_millis(100));
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -1340,7 +1388,7 @@ pub(crate) mod tests {
 
     #[test]
     fn size_steps_start_per_kind_and_stay_in_range() {
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         assert_eq!((d.step_wanted(A, true), d.step_wanted(A, false)), (0, 2));
         d.set_step_wanted(A, Some(99));
         assert_eq!(d.step_wanted(A, false), 5);
@@ -1355,7 +1403,7 @@ pub(crate) mod tests {
     fn each_tablet_starts_where_it_was_after_a_restart() {
         let dir = temp_dir("restart");
         let file = dir.join("displays.txt");
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         d.remember_in(&file).unwrap();
         let (_, a) = d.session_started(A);
         d.switch(A, 1).unwrap();
@@ -1368,7 +1416,7 @@ pub(crate) mod tests {
         d.set_extend_wanted(B, true);
         drop(b);
 
-        let (again, _) = displays(Duration::from_secs(60));
+        let (again, _, _) = displays(Duration::from_secs(60));
         again.remember_in(&file).unwrap();
         let (a, _a) = again.session_started(A);
         assert_eq!(a.map(|s| s.id), Some(SECOND));
@@ -1389,13 +1437,13 @@ pub(crate) mod tests {
     fn the_command_line_wins_over_the_remembered_display() {
         let dir = temp_dir("command-line");
         let file = dir.join("displays.txt");
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         d.remember_in(&file).unwrap();
         let (_, a) = d.session_started(A);
         d.switch(A, 1).unwrap();
         drop(a);
 
-        let (again, _) = displays(Duration::from_secs(60));
+        let (again, _, _) = displays(Duration::from_secs(60));
         again.remember_in(&file).unwrap();
         again.set_default_display(0).unwrap();
         again.set_default_extend(true);
@@ -1413,14 +1461,14 @@ pub(crate) mod tests {
     fn sharp_alone_keeps_the_remembered_display() {
         let dir = temp_dir("sharp");
         let file = dir.join("displays.txt");
-        let (d, _) = displays(Duration::from_secs(60));
+        let (d, _, _) = displays(Duration::from_secs(60));
         d.remember_in(&file).unwrap();
         let (_, a) = d.session_started(A);
         d.switch(A, 1).unwrap();
         d.set_step_wanted(A, Some(4));
         drop(a);
 
-        let (again, _) = displays(Duration::from_secs(60));
+        let (again, _, _) = displays(Duration::from_secs(60));
         again.remember_in(&file).unwrap();
         again.set_default_sharp(true);
         let (a, _a) = again.session_started(A);

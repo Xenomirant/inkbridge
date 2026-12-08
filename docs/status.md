@@ -355,12 +355,15 @@ ADR-0013, as before. On, the limit is 2 unless set.
 - `SelectDisplay` is resolved against the menu last sent to that session, by the display's id. A
   session that changes the displays, or ends, tells the others (`DisplaysChanged`). The command
   may come while a message from the tablet is half there: reading the control stream keeps what it
-  read, so the message is read whole after the command. One whose
-  display was taken (its extra screen) or is gone moves to the main display, restarts its capture
-  there and sends the new list. It is never closed for this. One without a picture tries again (the
-  main display's one stream may be free now) and sets up touch for the picture. Nothing watches for
-  displays plugged in or out: an unplugged display is noticed at the next change by another session,
-  or when the tablet chooses again.
+  read, so the message is read whole after the command. A session tells the others right after
+  the display model changed, before its own capture opens again, and also when taking the extra
+  screen failed (the other tablet's screen may be gone by then). The extra screen changes hands
+  only once it was reshaped or made for the new tablet. One whose display was taken (its extra
+  screen) or is gone moves to the main display, restarts its capture there and sends the new list.
+  It is never closed for this. One without a picture tries again (the main display's one stream may
+  be free now) and sets up touch for the picture. Nothing watches for displays plugged in or out:
+  an unplugged display is noticed at the next change by another session, or when the tablet
+  chooses again.
 - Without a hardware encoder, while two software encoders run, the one that started later gets a
   1280×720 pixel budget and 30 fps (decision 6). A pipeline keeps its place when it rebuilds its
   encoder for a new region, and a reduced one goes back to the full size and 60 fps within a second
@@ -377,8 +380,10 @@ that tablet's name; the cable wants with room; a menu index outside the list sen
 defaults; a session whose capture takes long to open while another tablet connects and answers a
 Ping; a message that arrives in two parts with a display change in between; on a fake display
 model, a choice resolved by id after a display was unplugged, a taken extra screen moving the
-other tablet to the main display, and on a main display of one stream, touch and the picture
-following when the first tablet leaves; a reduced software encoder full again once alone. Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
+other tablet to the main display (also when making the new one fails, and before the taker's
+capture opens), and on a main display of one stream, touch and the picture following when the
+first tablet leaves or chooses another display; a reduced software encoder full again once alone.
+Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
 

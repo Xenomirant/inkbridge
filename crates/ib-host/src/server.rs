@@ -1704,6 +1704,9 @@ impl Host {
                 if !offer {
                     return self.send_displays(ctl, session).await;
                 }
+                // A failed offer may still have taken the extra screen
+                // from another tablet, or removed it: that one looks again.
+                self.displays_changed(owner);
                 // Capture was stopped for the offer: it starts again on
                 // the display shown, or on the main one if that went.
                 if !displays.still_shows(owner, session.capture_on) {
@@ -1716,15 +1719,20 @@ impl Host {
         tracing::info!(name = %chosen.name, bounds = ?chosen.bounds, "tablet chose a display");
         let extend = chosen.name == crate::platform::EXTRA_NAME;
         displays.set_extend_wanted(owner, extend);
+        // Capture stops first: it may be running on the extra display, or
+        // on a main display of one stream that another tablet may take now.
+        Self::stop_video(session);
         if !extend {
-            // Capture stops first: it may be running on the extra display.
-            Self::stop_video(session);
             blocking(|| displays.stop_extending(owner));
         }
-        self.show(session, &chosen);
-        self.remap(ctl, session).await?;
+        if !chosen.primary {
+            self.release_main_stream(session.pen);
+        }
+        // The other tablets follow the change now, not after this one's
+        // capture has started again.
         self.displays_changed(owner);
-        Ok(())
+        self.show(session, &chosen);
+        self.remap(ctl, session).await
     }
 
     /// Another session changed the displays or ended: if this tablet's
@@ -1918,8 +1926,8 @@ impl Host {
                     session.aspect = f64::from(width.max(1)) / f64::from(height.max(1));
                     session.viewport = (width, height);
                     if self.reshape_extra_display(session) {
-                        self.remap(ctl, session).await?;
                         self.displays_changed(session.owner);
+                        self.remap(ctl, session).await?;
                     } else {
                         let region = self
                             .apply_viewport(ctl, pen, session.display, width, height)
@@ -3216,18 +3224,23 @@ mod tests {
         assert_eq!(names(&host), ["Pad A"]);
     }
 
+    /// The fake OS under [`fake_display_host`].
+    struct FakeOs {
+        /// The displays plugged in, to change them.
+        plugged: crate::displays::tests::Live,
+        /// Set: virtual displays are refused.
+        refuse: crate::displays::tests::Refuse,
+        /// While set, opening capture waits.
+        hold_capture: Arc<std::sync::atomic::AtomicBool>,
+    }
+
     /// A host of up to `max` sessions on a fake display model (a main
     /// display of 3000x2000 and the real displays in `plugged`), streaming
-    /// a fake screen. Returns the displays plugged in, to change them.
+    /// a fake screen.
     fn fake_display_host(
         max: usize,
         plugged: &[(u64, (u32, u32))],
-    ) -> (
-        Arc<Host>,
-        Identity,
-        SocketAddr,
-        crate::displays::tests::Live,
-    ) {
+    ) -> (Arc<Host>, Identity, SocketAddr, FakeOs) {
         let identity = Identity::generate().unwrap();
         let config = HostConfig {
             host_name: "Host".into(),
@@ -3247,15 +3260,25 @@ mod tests {
         let (pen, pen_rx) = std::sync::mpsc::channel();
         std::mem::forget(pen_rx); // nobody reads the pen in these tests
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
-        let (displays, plugged) = crate::displays::tests::fake(plugged);
+        let (displays, plugged, refuse) = crate::displays::tests::fake(plugged);
         host.use_displays(displays);
-        host.use_capture(Arc::new(|_| {
+        let hold_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold = hold_capture.clone();
+        host.use_capture(Arc::new(move |_| {
+            while hold.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             Box::new(ib_capture::FakeScreenSource::still_after(3))
                 as Box<dyn ib_capture::ScreenSource>
         }));
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));
-        (host, identity, addr, plugged)
+        let os = FakeOs {
+            plugged,
+            refuse,
+            hold_capture,
+        };
+        (host, identity, addr, os)
     }
 
     /// The display menu a tablet is sent, and which entry it shows.
@@ -3284,7 +3307,7 @@ mod tests {
     /// tablet yet): it gets the display it chose, by its id.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_choice_is_resolved_against_the_menu_sent() {
-        let (host, identity, addr, plugged) =
+        let (host, identity, addr, os) =
             fake_display_host(2, &[(3, (1280, 1024)), (2, (1920, 1080))]);
         let a = paired_as(&host, &identity, addr, "Pad A").await;
         let (_conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
@@ -3292,7 +3315,7 @@ mod tests {
         assert_eq!(current, 0);
         assert_eq!(menu[2].bounds.width, 1920, "{menu:?}");
 
-        plugged.lock().unwrap().retain(|d| d.0 != 3);
+        os.plugged.lock().unwrap().retain(|d| d.0 != 3);
         ctl.send(&ControlMessage::SelectDisplay { index: 2 })
             .await
             .unwrap();
@@ -3313,7 +3336,7 @@ mod tests {
     /// displays, then answers the message.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_split_by_a_display_change_is_read_whole() {
-        let (host, identity, addr, plugged) = fake_display_host(2, &[(2, (1920, 1080))]);
+        let (host, identity, addr, os) = fake_display_host(2, &[(2, (1920, 1080))]);
         let a = paired_as(&host, &identity, addr, "Pad A").await;
         let (_conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
         let (menu, _) = wait_for(&mut ctl, displays_msg).await;
@@ -3323,7 +3346,7 @@ mod tests {
         ctl.send_raw(&frame[..3]).await.unwrap();
         // The host reads the first part before the displays change.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        plugged.lock().unwrap().clear();
+        os.plugged.lock().unwrap().clear();
         host.displays_changed(ib_transport::Fingerprint([0; 32]));
         let fewer = |m| displays_msg(m).filter(|(d, _)| d.len() < menu.len());
         wait_for(&mut ctl, fewer).await;
@@ -3383,6 +3406,87 @@ mod tests {
         assert_eq!(names(&host), ["Pad A", "Pad B"]);
     }
 
+    /// A tablet whose extra screen is taken is told at once, not after
+    /// the taker's capture has opened (held here).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tablet_losing_the_extra_screen_is_told_before_the_taker_captures() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        ctl_a
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        // B's capture is open (touch is set up after it): the next waits.
+        assert!(wait_for(&mut ctl_b, touch_msg).await);
+        os.hold_capture
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(current, 0, "{menu:?}");
+        os.hold_capture
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+    }
+
+    /// B asks for A's extra screen as the other kind, and the OS fails to
+    /// make it after A's screen was removed: A is told and moves to the
+    /// main display, and both stay in session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_take_of_the_extra_screen_moves_the_other_tablet() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        let fill = extra_offer(&menu);
+        assert!(menu[usize::from(fill)].name.contains("fill"), "{menu:?}");
+        ctl_a
+            .send(&ControlMessage::SelectDisplay { index: fill })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        let sharp = menu
+            .iter()
+            .position(|d| d.name.contains("sharpest"))
+            .unwrap();
+        os.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: u8::try_from(sharp).unwrap(),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(current, 0, "B stays on the main display: {menu:?}");
+
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(current, 0, "{menu:?}");
+        assert!(menu.iter().all(|d| d.name != crate::platform::EXTRA_NAME));
+        let region = wait_for(&mut ctl_a, set_region_msg).await;
+        assert!(region.width <= 3000 && region.height <= 2000, "{region:?}");
+        assert_eq!(names(&host), ["Pad A", "Pad B"]);
+    }
+
     #[expect(clippy::needless_pass_by_value, reason = "the shape `wait_for` takes")]
     fn touch_msg(m: ControlMessage) -> Option<bool> {
         match m {
@@ -3410,6 +3514,29 @@ mod tests {
             .await
             .unwrap();
         assert!(wait_for(&mut ctl_b, touch_msg).await, "B has one now");
+    }
+
+    /// On a main display of one stream, a tablet that chooses another
+    /// display gives the main one to the tablet without a picture, which
+    /// is told before the first opens its new capture.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_main_display_given_up_goes_to_the_tablet_without_a_picture() {
+        let (host, identity, addr, _) = fake_display_host(2, &[(2, (1920, 1080))]);
+        host.limit_main_stream();
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has the picture");
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        assert!(!wait_for(&mut ctl_b, touch_msg).await, "B has none");
+
+        ctl_a
+            .send(&ControlMessage::SelectDisplay { index: 1 })
+            .await
+            .unwrap();
+        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has it now");
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(current, 1, "{menu:?}");
     }
 
     /// On a main display of one stream, a second tablet there gets the
