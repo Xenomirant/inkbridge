@@ -277,7 +277,8 @@ enum Event {
     Connected(Connection),
     /// An authentication (or the answer to `InUse`, or a rejection)
     /// finished: the tablet to place.
-    Done(anyhow::Result<Option<Admitted>>),
+    /// Boxed: an admitted tablet is large, the other events are small.
+    Done(Box<anyhow::Result<Option<Admitted>>>),
     /// The endpoint closed.
     Closed,
 }
@@ -767,7 +768,7 @@ impl Host {
                 Some(conn) = dialed.recv() => Event::Connected(conn),
                 Some(done) = authenticating.join_next(), if !authenticating.is_empty() => {
                     match done {
-                        Ok(result) => Event::Done(result),
+                        Ok(result) => Event::Done(Box::new(result)),
                         Err(e) => {
                             tracing::warn!("authentication task failed: {e}");
                             continue;
@@ -817,12 +818,14 @@ impl Host {
                         host.authenticate(conn).await
                     });
                 }
-                Event::Done(Ok(Some(admitted))) => {
-                    self.place(admitted, &mut sessions, &mut authenticating, on_paired)
-                        .await;
-                }
-                Event::Done(Ok(None)) => {}
-                Event::Done(Err(e)) => tracing::warn!("connection not admitted: {e:#}"),
+                Event::Done(done) => match *done {
+                    Ok(Some(admitted)) => {
+                        self.place(admitted, &mut sessions, &mut authenticating, on_paired)
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("connection not admitted: {e:#}"),
+                },
             }
         }
     }
@@ -1852,9 +1855,10 @@ impl Host {
     ) -> anyhow::Result<Option<Stop>> {
         let pen = session.pen;
         loop {
-            // Waiting for a message is the only place the loop stops: a
-            // half-read message doesn't matter once the session ends, a
-            // half-sent one would.
+            // Waiting for a message is the only place a command breaks
+            // in. Receiving is cancel-safe: a message half there when a
+            // command wins is read whole on the next turn. Sending is never
+            // raced, a half-sent message would break the stream.
             let msg = tokio::select! {
                 msg = ctl.recv() => msg?,
                 command = commands.recv() => match command {
@@ -3301,6 +3305,36 @@ mod tests {
         );
         let region = wait_for(&mut ctl, set_region_msg).await;
         assert!(region.width <= 1920 && region.height <= 1080, "{region:?}");
+        assert_eq!(names(&host), ["Pad A"]);
+    }
+
+    /// A tablet's message that arrives in two parts, with the displays
+    /// changing in between, is still read whole: the session follows the
+    /// displays, then answers the message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_split_by_a_display_change_is_read_whole() {
+        let (host, identity, addr, plugged) = fake_display_host(2, &[(2, (1920, 1080))]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let (_conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl, displays_msg).await;
+        let body = ib_protocol::encode(&ControlMessage::Ping { t0_us: 7 }).unwrap();
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        ctl.send_raw(&frame[..3]).await.unwrap();
+        // The host reads the first part before the displays change.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        plugged.lock().unwrap().clear();
+        host.displays_changed(ib_transport::Fingerprint([0; 32]));
+        let fewer = |m| displays_msg(m).filter(|(d, _)| d.len() < menu.len());
+        wait_for(&mut ctl, fewer).await;
+
+        ctl.send_raw(&frame[3..]).await.unwrap();
+        let t0 = wait_for(&mut ctl, |m| match m {
+            ControlMessage::Pong { t0_us, .. } => Some(t0_us),
+            _ => None,
+        })
+        .await;
+        assert_eq!(t0, 7);
         assert_eq!(names(&host), ["Pad A"]);
     }
 

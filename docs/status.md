@@ -353,7 +353,9 @@ ADR-0013, as before. On, the limit is 2 unless set.
 - While there is room, the cable links dial the paired tablets not in session, and every tablet in
   session over Wi-Fi to move onto the cable. Cables that carry a session are not dialled.
 - `SelectDisplay` is resolved against the menu last sent to that session, by the display's id. A
-  session that changes the displays, or ends, tells the others (`DisplaysChanged`). One whose
+  session that changes the displays, or ends, tells the others (`DisplaysChanged`). The command
+  may come while a message from the tablet is half there: reading the control stream keeps what it
+  read, so the message is read whole after the command. One whose
   display was taken (its extra screen) or is gone moves to the main display, restarts its capture
   there and sends the new list. It is never closed for this. One without a picture tries again (the
   main display's one stream may be free now) and sets up touch for the picture. Nothing watches for
@@ -373,10 +375,10 @@ fake screen and both pens injected through the real pen thread in turn; one more
 asks takes over the session whose pen touched longest ago, and an automatic connection is told
 that tablet's name; the cable wants with room; a menu index outside the list sent; the setting's
 defaults; a session whose capture takes long to open while another tablet connects and answers a
-Ping; on a fake display model, a choice resolved by id after a display was unplugged, a taken extra
-screen moving the other tablet to the main display, and on a main display of one stream, touch and
-the picture following when the first tablet leaves; a reduced software encoder full again once
-alone. Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
+Ping; a message that arrives in two parts with a display change in between; on a fake display
+model, a choice resolved by id after a display was unplugged, a taken extra screen moving the
+other tablet to the main display, and on a main display of one stream, touch and the picture
+following when the first tablet leaves; a reduced software encoder full again once alone. Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
 
