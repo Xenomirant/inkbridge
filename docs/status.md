@@ -513,7 +513,7 @@ arrangement, and the second one is named "Inkbridge tablet 2". A screen can't be
 another tablet, as its serial is the old tablet's: the tablet taking it gets a new one, made once
 the old one is gone. The old shared serials (1 and 2) are no longer used, so each tablet's first
 extra screen after the update starts at macOS's default place. Not built: the guard against
-FB17797423 (see ADR-0014, step 7). Tested on the fake backend: two tablets with an extra screen
+FB17797423 (see ADR-0014, step 7). Whether to build it awaits the maintainer's choice. Tested on the fake backend: two tablets with an extra screen
 each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
 flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
 renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use, the session limit capping the screens, routes per screen
@@ -523,7 +523,8 @@ Step 7 on Windows (2026-12-08): the backend makes two extra screens (`max_screen
 monitor of the Virtual Display Driver, which is installed with two monitors. The slot's place picks
 a free monitor (its own by number first) and where it goes: the first right of the computer's
 monitors, the second left of them. Each touches only the computer's monitors, so one coming, going
-or turning never moves the other, as Windows closes gaps in the desktop by moving monitors.
+or turning never moves the other, as Windows closes gaps in the desktop by moving monitors. This
+placement (`vdd_settings::place`) is provisional and awaits the maintainer's choice.
 Dropping a screen detaches only its own monitor. The host keeps the monitors its screens hold under
 one lock, so two screens made at once can't pick the same monitor, and a monitor Windows put on the
 desktop by itself counts as free. If showing a monitor fails, it is detached again. An older

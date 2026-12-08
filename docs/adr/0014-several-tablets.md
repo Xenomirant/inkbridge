@@ -230,7 +230,8 @@ Consequences if accepted:
    that tablet doesn't get the pen, while finger gestures don't.
 9. **Linux main display (step 6):** built. One portal stream, shared by every tablet that mirrors
    the main display, each with its own crop.
-10. **An extra screen per tablet (step 7):** built on macOS, Windows and Linux. Windows: the virtual
+10. **An extra screen per tablet (step 7):** built on macOS, Windows and Linux (Linux not yet
+    compiled or tried on GNOME, see step 7). Windows: the virtual
     display driver is installed with two monitors, and an existing install is moved over with one
     driver reload, which Windows logs once as a user-mode driver crash. Linux: one consent dialog
     per tablet the first time, each tablet with its own restore token.

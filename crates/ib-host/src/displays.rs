@@ -1331,6 +1331,9 @@ mod mac {
 
     /// An extra screen per tablet, each with its tablet's own serial
     /// ([`mac_serial`]), so macOS keeps each tablet's arrangement.
+    ///
+    /// No guard against FB17797423 (ADR-0014 step 7): whether to build one,
+    /// and how, is open for the maintainer.
     pub struct Backend;
 
     struct Screen {
