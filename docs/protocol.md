@@ -57,9 +57,9 @@ later; older ones keep drawing their ink, as before.
   remembers each tablet's choice and starts its next session there. The list holds the displays and
   the tablet's own extra screen, not another tablet's. With several tablets in session, the host
   resolves a `SelectDisplay` index against the list it last sent to that tablet. Each tablet that
-  asks gets an extra screen of its own while the host can make one more. When it can't (so far
-  after the second extra screen on Windows, after the first on macOS and Linux), one tablet's
-  choice can change another's display: a
+  asks gets an extra screen of its own while the host can make one more. When it can't (on Windows
+  after the second extra screen, on macOS and Linux once every tablet the host serves at once has
+  one), one tablet's choice can change another's display: a
   tablet that asks for an extra screen takes one, and the tablet that had it gets `Displays` with
   the main display as the current one, then `SetRegion`, and its session goes on there (it is never
   closed for this). A tablet whose display was unplugged

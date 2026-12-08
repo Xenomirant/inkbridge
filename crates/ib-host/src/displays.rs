@@ -24,7 +24,7 @@ mod memory;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use ib_capture::Display;
@@ -291,6 +291,8 @@ impl Drop for Lease {
 struct Placed {
     /// Declared before `_lease`, so it is dropped first.
     screen: Box<dyn VirtualScreen>,
+    /// Lives as long as the screen: see [`Displays::extra_alive`].
+    alive: Arc<()>,
     _lease: Lease,
 }
 
@@ -316,6 +318,9 @@ struct Extra {
     id: u64,
     listing: Option<(u32, u32)>,
     own_input: bool,
+    /// [`Placed::alive`], kept here so that asking for it never waits
+    /// for a reshape.
+    alive: Weak<()>,
     made_for: ExtraScreen,
     owner: Owner,
     /// Its [`Slot::index`].
@@ -859,6 +864,17 @@ impl Displays {
             .map(|e| e.slot)
     }
 
+    /// While extra screen `id` exists, this upgrades: once it is gone from
+    /// the OS, what the pen sink keeps for it can go. `None` if `id` is no
+    /// extra screen now.
+    pub fn extra_alive(&self, id: u64) -> Option<Weak<()>> {
+        self.state()
+            .extras
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.alive.clone())
+    }
+
     /// Capture of display `id` through its extra screen's own session,
     /// when `id` is an extra screen and it needs that (Linux).
     pub fn extra_capture(&self, id: u64) -> Option<Box<dyn ib_capture::ScreenSource>> {
@@ -1005,8 +1021,10 @@ impl Displays {
         };
         let made = Placed {
             screen: self.backend.create(&wanted, slot)?,
+            alive: Arc::new(()),
             _lease: lease,
         };
+        let alive = Arc::downgrade(&made.alive);
         let (id, listing, own_input) = (made.id(), made.own_listing(), made.has_input_sink());
         let mut state = self.state();
         if let Err(e) = state.ensure_newest(request) {
@@ -1020,6 +1038,7 @@ impl Displays {
             id,
             listing,
             own_input,
+            alive,
             made_for: wanted,
             owner,
             slot: request.slot,
@@ -1089,6 +1108,7 @@ impl Displays {
                 id,
                 listing,
                 own_input,
+                alive: Arc::downgrade(&locked.alive),
                 made_for: wanted,
                 owner,
                 slot: request.slot,
@@ -1431,48 +1451,55 @@ mod windows {
     }
 }
 
+/// The id a GNOME extra screen at place `index` is listed under: the main
+/// display is 0, and the screens that exist at once have different places.
+#[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
+fn linux_extra_id(index: usize) -> u64 {
+    1 + u64::try_from(index).unwrap_or(u64::MAX - 1)
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 mod linux {
     use super::{Display, DisplayBackend, ExtraScreen, Slot, VirtualScreen};
 
-    /// The main display only; on GNOME (Wayland) a virtual monitor as the
-    /// extra screen. One at a time so far (the default `max_screens`): it
-    /// is always listed as `EXTRA_ID` and has one restore token, so the
-    /// slot is not needed yet.
+    /// The main display only; on GNOME (Wayland) a virtual monitor per
+    /// tablet as its extra screen, each in a portal session of its own,
+    /// with the tablet's own restore token, and with a uinput pen and
+    /// touchscreen per place (see `crate::linux_sink`).
     pub struct Backend;
 
-    /// Its id in the display list (the main display is 0).
     #[cfg(all(target_os = "linux", feature = "wayland"))]
-    const EXTRA_ID: u64 = 1;
-
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    struct Screen(crate::wayland::ExtraMonitor);
+    struct Screen {
+        monitor: crate::wayland::ExtraMonitor,
+        id: u64,
+    }
 
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     impl VirtualScreen for Screen {
         fn id(&self) -> u64 {
-            EXTRA_ID
+            self.id
         }
 
-        /// Another shape needs a new monitor.
+        /// Another shape needs a new monitor. Another tablet may take it
+        /// as it is: its token was saved when it was made.
         fn reshape(&mut self, wanted: &ExtraScreen, _slot: Slot) -> anyhow::Result<bool> {
-            Ok(self.0.size() == wanted.area)
+            Ok(self.monitor.size() == wanted.area)
         }
 
         fn own_listing(&self) -> Option<(u32, u32)> {
-            Some(self.0.size())
+            Some(self.monitor.size())
         }
 
         fn input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
-            self.0.input_sink()
+            self.monitor.input_sink()
         }
 
         fn has_input_sink(&self) -> bool {
-            self.0.has_input_sink()
+            self.monitor.has_input_sink()
         }
 
         fn capture(&self) -> Option<Box<dyn ib_capture::ScreenSource>> {
-            Some(self.0.capture())
+            Some(self.monitor.capture())
         }
     }
 
@@ -1496,19 +1523,27 @@ mod linux {
             }
         }
 
+        /// One per tablet, as many as there are uinput pen sets for.
+        fn max_screens(&self) -> usize {
+            ib_inject::uinput_ids::EXTRA_SCREENS
+        }
+
         fn create(
             &self,
             wanted: &ExtraScreen,
-            _slot: Slot,
+            slot: Slot,
         ) -> anyhow::Result<Box<dyn VirtualScreen>> {
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             {
                 let (w, h) = wanted.area;
-                Ok(Box::new(Screen(crate::wayland::ExtraMonitor::new(w, h)?)))
+                Ok(Box::new(Screen {
+                    monitor: crate::wayland::ExtraMonitor::new(w, h, &slot.owner, slot.index)?,
+                    id: super::linux_extra_id(slot.index),
+                }))
             }
             #[cfg(not(all(target_os = "linux", feature = "wayland")))]
             {
-                let _ = wanted;
+                let _ = (wanted, slot);
                 anyhow::bail!(
                     "using the tablet as an extra screen works on macOS, Windows and GNOME only so far"
                 )
@@ -2834,6 +2869,38 @@ pub(crate) mod tests {
         d.extra_input_sink(a).unwrap().emit(&sample, at).unwrap();
         assert_eq!(*os.inputs.lock().unwrap(), [b, a]);
         assert!(d.extra_input_sink(1).is_none(), "the main display");
+    }
+
+    /// GNOME's extra screens are listed apart from the main display (0)
+    /// and from each other, place 0 under the id of the one before.
+    #[test]
+    fn linux_extra_screens_have_ids_of_their_own() {
+        let ids: Vec<u64> = (0..ib_inject::uinput_ids::EXTRA_SCREENS)
+            .map(linux_extra_id)
+            .collect();
+        assert_eq!(ids[0], 1);
+        assert!(!ids.contains(&0));
+        let distinct: HashSet<&u64> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len());
+    }
+
+    /// An extra screen's life handle lasts while the screen does, also
+    /// through a reshape, and ends once it is gone, so the Linux pen sink
+    /// can free that screen's devices. Another screen's goes on.
+    #[test]
+    fn an_extra_screens_life_ends_when_it_is_gone() {
+        let (d, os) = several(2, Duration::from_secs(60), false);
+        let a = extra_for(d, A, (1920, 1200), &|| {});
+        let b = extra_for(d, B, (2560, 1600), &|| {});
+        let (life_a, life_b) = (d.extra_alive(a).unwrap(), d.extra_alive(b).unwrap());
+        assert!(d.extra_alive(1).is_none(), "the main display");
+        let index = d.extend(A, wanted((1200, 1920), false), &|| {}).unwrap();
+        assert_eq!(d.for_tablet(A)[index].id, a, "reshaped");
+        assert!(life_a.upgrade().is_some());
+        d.stop_extending(A);
+        assert!(life_a.upgrade().is_none());
+        assert!(life_b.upgrade().is_some());
+        assert_eq!(*os.live.lock().unwrap(), [(b, (2560, 1600))]);
     }
 
     /// Starts dropping a screen on a thread of its own and holds the drop,

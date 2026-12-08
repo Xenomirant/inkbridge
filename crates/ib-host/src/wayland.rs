@@ -6,10 +6,14 @@
 //! until the user revokes it in the desktop settings.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use ib_capture::{PipeWireScreenSource, ScreenSource, SharedSource};
 use ib_inject::{PenSink, PortalPointerSink};
+
+use crate::displays::Owner;
+use crate::extra_tokens;
+use crate::linux_sink::gnome;
 
 /// The granted desktop share for this process (set once at startup).
 pub struct WaylandDesktop {
@@ -173,30 +177,48 @@ pub struct ExtraMonitor {
     grant: ib_portal::Grant,
     capture: PipeWireScreenSource,
     size: (u32, u32),
+    /// Its place among the host's extra screens.
+    place: usize,
+    /// The monitor's connector (`Meta-…`), if it was told apart from the
+    /// others when it was added.
+    connector: Option<String>,
 }
 
 impl std::fmt::Debug for ExtraMonitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExtraMonitor")
             .field("size", &self.size)
+            .field("place", &self.place)
+            .field("connector", &self.connector)
             .finish_non_exhaustive()
     }
 }
 
+/// Held while a virtual monitor is added, so the new one can be told
+/// apart from another tablet's. Not held while the desktop's dialog waits.
+static ADDING: Mutex<()> = Mutex::new(());
+
+/// The virtual monitor added since `before`. Asks Mutter a few times, as
+/// the monitor may show up in its display config a moment after the
+/// stream starts, and not at all where Mutter can't be asked.
+fn added_monitor(before: &[gnome::Monitor]) -> Option<String> {
+    gnome::wait_for_added(before, 10, gnome::current_monitors, || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    })
+}
+
 impl ExtraMonitor {
-    /// Asks the desktop for a `width`×`height` virtual monitor (its dialog
-    /// the first time; the saved token skips it later) and waits until the
-    /// monitor exists.
-    pub fn new(width: u32, height: u32) -> anyhow::Result<Self> {
+    /// Asks the desktop for a `width`×`height` virtual monitor for tablet
+    /// `owner`, at `place` among the extra screens, and waits until the
+    /// monitor exists. The desktop's dialog comes the first time each
+    /// tablet asks: the tablet's own saved token skips it later.
+    pub fn new(width: u32, height: u32, owner: &Owner, place: usize) -> anyhow::Result<Self> {
         let dir = CONFIG_DIR
             .get()
             .ok_or_else(|| anyhow::anyhow!("no Wayland session"))?;
-        let path = dir.join("wayland-extra-screen-token");
-        let saved = std::fs::read_to_string(&path)
-            .ok()
-            .map(|t| t.trim().to_owned());
+        let saved = extra_tokens::load(dir, owner);
         if saved.is_none() {
-            println!("Your desktop will ask to add a screen for the tablet (only this once).");
+            println!("Your desktop will ask to add a screen for this tablet (only this once).");
         }
         let (stream, grant) = ib_portal::request(ib_portal::Request {
             restore_token: saved,
@@ -204,17 +226,41 @@ impl ExtraMonitor {
             virtual_monitor: true,
         })?;
         if let Some(t) = &grant.restore_token {
-            std::fs::create_dir_all(dir)?;
-            std::fs::write(&path, t)?;
+            extra_tokens::save(dir, owner, t)?;
+        }
+        let mut adding = Some(
+            ADDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let before = gnome::current_monitors();
+        let mutter = !before.is_empty();
+        if !mutter {
+            // Not GNOME (Mutter can't be asked): nothing to tell apart, so
+            // other tablets' screens needn't wait for this one.
+            adding = None;
         }
         let capture = PipeWireScreenSource::new_sized(stream, Some((width, height)))?;
         // The monitor appears once the stream has its size.
         let shown = capture.displays()?;
-        tracing::info!(?shown, "extra screen added");
+        let connector = added_monitor(&before);
+        drop(adding);
+        match &connector {
+            Some(c) => gnome::virtual_monitors().add(place, c.clone()),
+            None if !mutter => {}
+            None => tracing::warn!(
+                place,
+                "could not tell the new virtual monitor apart: its pen may be mapped to another \
+                 extra screen"
+            ),
+        }
+        tracing::info!(?shown, place, ?connector, "extra screen added");
         Ok(Self {
             grant,
             capture,
             size: (width, height),
+            place,
+            connector,
         })
     }
 
@@ -240,6 +286,14 @@ impl ExtraMonitor {
             pointer,
             self.capture.logical_scale(),
         )))
+    }
+}
+
+impl Drop for ExtraMonitor {
+    fn drop(&mut self) {
+        if let Some(c) = &self.connector {
+            gnome::virtual_monitors().remove(self.place, c);
+        }
     }
 }
 

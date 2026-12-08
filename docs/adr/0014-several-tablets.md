@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8, decision 8, the shared part of step 7, its Windows part and macOS serials done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4, 6 and 8, decision 8, the shared part of step 7, its Windows part and macOS serials done, step 7 on Linux built but not yet compiled or tried on GNOME, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -185,14 +185,16 @@ Steps, each one approvable on its own:
    against FB17797423 (restart the other capture after a virtual display comes or goes, check the
    first frame size). The guard is not built. The forum thread says the bug hits a stream started
    after the change, so a restart may cause it, and the frame keeps the size the stream was set
-   to, so the size can't show it. Open for the maintainer. Linux: a token file per
-   tablet, and a uinput pen and touchscreen per extra screen with distinct product ids, cleaned up on
-   exit. With step 4's one extra screen, Linux already has two pairs: the main one, mapped to the
-   primary monitor, and one for the extra screen (`494b:0005`, `494b:0006`), made on its first use
-   and mapped once when a tablet shows it, on a thread of its own. Hand-over between the main
-   display and the extra screen only switches pairs. Remapping one pair at each hand-over would
-   start `gdbus` and `gsettings` on the pen thread and, since GNOME applies the setting later, put
-   the start of a stroke on the other display. Step 7 adds a pair per further extra screen.
+   to, so the size can't show it. Open for the maintainer. Linux built, not yet
+   compiled or tried on GNOME (CI and a GNOME run confirm it): a token file per tablet, a portal
+   session per extra screen, and a uinput pen and touchscreen per extra screen with product ids
+   per place (`494b:0005`/`0006`, then `0007`/`0008`, …), freed when the screen goes and on exit,
+   each mapped to its own monitor once when a tablet shows it, on a thread of its own. Hand-over
+   only switches pairs. Remapping one pair at each hand-over would start `gdbus` and `gsettings`
+   on the pen thread and, since GNOME applies the setting later, put the start of a stroke on the
+   other display. Open on Linux, for the maintainer (built for now as said): at most 8 extra
+   screens, a screen's devices freed at the next display change after it goes, and an older
+   host's shared token moved to the first tablet that asks.
 8. **Optional, later minor:** tell the tablet without the pen that the pen is on the other tablet,
    so it hides its local ink and shows a hint. Only to clients that speak that minor. Done:
    protocol 0.7 `PenElsewhere`, sent at hand-over (`docs/protocol.md`).
@@ -265,6 +267,7 @@ Claims in the three studies to verify before building, weakest first:
   portal refuses every absolute position today (#2077, `docs/linux.md`). This only works for real
   monitors.
 - **GNOME with two virtual-monitor sessions.** Unverified on GNOME 50. A test item before step 7.
+  Step 7 on Linux was built before this check, so it is still to do before that step counts as done.
 - **VDD monitor count.** "No hard cap" rests on reading `Driver.cpp` at 25.7.23 and a third-party
   "1–5". Also unchecked: whether two monitors with one shared EDID and mode list keep both tablets'
   shapes, and how the reload affects an existing arrangement.

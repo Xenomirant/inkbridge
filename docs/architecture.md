@@ -120,8 +120,8 @@ inkbridge/
   by itself, and takes such monitors off the desktop. macOS makes one per tablet, each
   `CGVirtualDisplay` with a serial of its tablet and kind, from the fingerprint, as macOS keeps a
   display's arrangement by its serial. So a macOS screen is never reshaped for another tablet: the
-  tablet taking it gets a new one. The Linux backend makes one so far, so there the newer request
-  takes it. A reshape may give
+  tablet taking it gets a new one. GNOME makes one per tablet (a portal session and restore token
+  each). A reshape may give
   a screen another id (Windows' driver restarts for a new shape), and the model takes that id. A
   new kind needs a new screen, so the old one goes first, and if making the new one fails, the
   tablet has none. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
@@ -178,8 +178,9 @@ Hand-over takes the old holder's pen out of proximity, puts the sink on the new 
 differs, and then injects the new sample. A session tells the sink what its display is (which
 extra screen, with its own input on Linux) when it starts showing it, so hand-over looks nothing up
 and starts no process. The sink keeps what it was told per extra screen, so each tablet's pen
-reaches its own. On Linux with uinput the extra screen has its own pen and touchscreen devices,
-mapped once by GNOME, so switching displays is switching devices. A session that leaves releases the sink only if it held the
+reaches its own. On Linux with uinput each extra screen has its own pen and touchscreen devices
+(product ids per place, freed once the screen is gone), mapped once by GNOME off the pen thread,
+so switching displays is switching devices. A session that leaves releases the sink only if it held the
 pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
 A session of a tablet of protocol 0.7 or later watches the pen: after the input that moved the pen
 is handled, the pen thread tells each watching session whether another session holds it, and the

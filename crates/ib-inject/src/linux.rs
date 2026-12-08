@@ -35,29 +35,42 @@ fn device_id(product: u16) -> InputId {
 /// One set of pen and touchscreen devices: names and product ids.
 #[derive(Debug)]
 struct DeviceSet {
-    pen: (&'static str, u16),
-    touch: (&'static str, u16),
+    pen: (String, u16),
+    touch: (String, u16),
     /// The main set also has the keyboard.
     keyboard: bool,
 }
 
-const MAIN_SET: DeviceSet = DeviceSet {
-    pen: ("Inkbridge Pen", uinput_ids::PEN),
-    touch: ("Inkbridge Touch", uinput_ids::TOUCH),
-    keyboard: true,
-};
+impl DeviceSet {
+    fn main() -> Self {
+        Self {
+            pen: ("Inkbridge Pen".into(), uinput_ids::PEN),
+            touch: ("Inkbridge Touch".into(), uinput_ids::TOUCH),
+            keyboard: true,
+        }
+    }
 
-const EXTRA_SET: DeviceSet = DeviceSet {
-    pen: ("Inkbridge Pen (extra screen)", uinput_ids::EXTRA_PEN),
-    touch: ("Inkbridge Touch (extra screen)", uinput_ids::EXTRA_TOUCH),
-    keyboard: false,
-};
+    /// The set of the extra screen at `place`, if it can have one.
+    fn extra(place: usize) -> Option<Self> {
+        let (pen, touch) = uinput_ids::extra_pair(place)?;
+        let which = if place == 0 {
+            "extra screen".to_owned()
+        } else {
+            format!("extra screen {}", place + 1)
+        };
+        Some(Self {
+            pen: (format!("Inkbridge Pen ({which})"), pen),
+            touch: (format!("Inkbridge Touch ({which})"), touch),
+            keyboard: false,
+        })
+    }
+}
 
 /// Fingers the virtual touchscreen tracks at once (multitouch slots).
 const TOUCH_SLOTS: u8 = 10;
 
 pub struct UinputPenSink {
-    set: &'static DeviceSet,
+    set: DeviceSet,
     pen: VirtualDevice,
     wheel: Option<VirtualDevice>,
     desktop: Region,
@@ -100,18 +113,22 @@ impl UinputPenSink {
     /// Creates the virtual tablet covering `desktop` (the bounding box of all
     /// monitors, in physical pixels).
     pub fn new(desktop: Region) -> Result<Self, InjectError> {
-        Self::with_set(desktop, &MAIN_SET)
+        Self::with_set(desktop, DeviceSet::main())
     }
 
-    /// A second pen and touchscreen for the extra screen, with product ids
-    /// of their own, so the desktop maps them to that monitor while the
-    /// main ones stay on the primary monitor. Keys and scrolling go
-    /// through the main set: this one has no keyboard.
-    pub fn for_extra_screen(desktop: Region) -> Result<Self, InjectError> {
-        Self::with_set(desktop, &EXTRA_SET)
+    /// A pen and touchscreen for the extra screen at `place` (see
+    /// [`uinput_ids::extra_pair`]), with product ids of their own, so the
+    /// desktop maps them to that monitor while the main ones stay on the
+    /// primary monitor. Keys and scrolling go through the main set: this
+    /// one has no keyboard.
+    pub fn for_extra_screen(desktop: Region, place: usize) -> Result<Self, InjectError> {
+        let set = DeviceSet::extra(place).ok_or_else(|| {
+            InjectError::Unavailable(format!("no pen devices for extra screen {place}"))
+        })?;
+        Self::with_set(desktop, set)
     }
 
-    fn with_set(desktop: Region, set: &'static DeviceSet) -> Result<Self, InjectError> {
+    fn with_set(desktop: Region, set: DeviceSet) -> Result<Self, InjectError> {
         let axis = |code, min: i32, max: i32, res: i32| {
             UinputAbsSetup::new(code, AbsInfo::new(0, min, max, 0, 0, res))
         };
@@ -130,7 +147,7 @@ impl UinputPenSink {
         props.insert(PropType::DIRECT); // a display tablet: positions are on the screen
         let pen = VirtualDevice::builder()
             .map_err(|e| unavailable(&e))?
-            .name(set.pen.0)
+            .name(set.pen.0.as_str())
             .input_id(device_id(set.pen.1))
             .with_keys(&keys)
             .and_then(|b| b.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X, 0, w - 1, 10)))
@@ -250,7 +267,7 @@ impl UinputPenSink {
             props.insert(PropType::DIRECT);
             let dev = VirtualDevice::builder()
                 .map_err(|e| unavailable(&e))?
-                .name(self.set.touch.0)
+                .name(self.set.touch.0.as_str())
                 .input_id(device_id(self.set.touch.1))
                 .with_keys(&keys)
                 .and_then(|b| b.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X, w)))

@@ -503,7 +503,6 @@ rule is provisional: the ADR does not decide it, and it awaits the maintainer's 
 Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
 The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
 sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
-The Linux backend still makes one screen (`max_screens` 1).
 macOS makes one per tablet (step 7, macOS part): each `CGVirtualDisplay` has a serial of its own
 tablet and kind, taken from the fingerprint (`mac_serial`), so macOS keeps each tablet's
 arrangement, and the second one is named "Inkbridge tablet 2". A screen can't be reshaped for
@@ -531,6 +530,27 @@ its turn, settings already right, one retry per count for monitors that didn't c
 monitor (also one Windows attached), the strays, and the places. Not checked on Windows yet: two
 monitors of the driver at once, the migration's reload, and the ignored test
 `two_virtual_monitors_live_side_by_side`.
+
+Step 7 on Linux (GNOME) built, not yet compiled or tried on GNOME: an extra screen per tablet, up to
+8 (`max_screens`), each a virtual monitor in a portal session of its own, listed as display
+`1 + place`. Each tablet has its own restore token file (`ib-host/src/extra_tokens.rs`), so GNOME asks
+once per tablet. An older host's one token goes to the first tablet that asks. With uinput each
+place has its own pen and touchscreen (`uinput_ids::extra_pair`: `0005`/`0006`, `0007`/`0008`, …),
+made on the pen thread when a screen there is first shown (as before), reused by the next screen at
+that place, and freed once the pen sink learns the screen is gone (`DisplayRoute::alive`, at the
+next display a session describes) or the host exits. The host tells the virtual monitors apart by
+the connector each one adds (`gnome::added_virtual`, one monitor added at a time, not during the
+dialog), and the mapper thread maps each place's pair onto its monitor and the main pair onto the
+primary one, never on the pen thread. A place whose screen is gone is not mapped again. Off GNOME
+(no Mutter display config) the host doesn't wait for a connector. The cap of 8, freeing at the next
+display change and where the old token goes are provisional and await the maintainer's choice.
+Tested with fakes on every OS: token files per tablet and the old token's hand-over, product ids per
+place, routing per screen in the Linux sink (pen and fingers to the place's devices, keys and
+scrolling to the main ones), reuse and freeing per place, devices that can't be made, the mapping
+plan per place, a gone place left out of it, the connector of a new monitor, and no waiting for one
+off GNOME. Not compiled here (CI builds it) and not checked on a real GNOME desktop: two
+virtual-monitor sessions at once on GNOME 50, the connector found for each, and two pens mapped to
+their own monitors.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
