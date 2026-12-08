@@ -1306,6 +1306,48 @@ mod tests {
         );
     }
 
+    /// The pen touching down (not only hovering) wins too.
+    #[test]
+    fn the_pen_touching_down_cancels_a_direct_touch() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), LATER, &out);
+        let pen = RawPen {
+            t_us: LATER + 10,
+            ..pen_at(10.0, 300.0, PenContact::Contact)
+        };
+        p.pen(&[pen], &out);
+        assert_eq!(
+            frames(&out),
+            [[(0, FingerPhase::Down)], [(0, FingerPhase::Cancel)]]
+        );
+    }
+
+    /// The OS cancelling a finger that is no contact (a sixth one, or one
+    /// it never reported) sends nothing, and the contacts go on.
+    #[test]
+    fn cancelling_a_finger_that_is_no_contact_sends_nothing() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        let hand = [
+            (10, 100.0, 500.0),
+            (11, 200.0, 500.0),
+            (12, 300.0, 500.0),
+            (13, 400.0, 500.0),
+            (14, 500.0, 500.0),
+            (15, 600.0, 500.0),
+        ];
+        p.fingers(&at(&hand), LATER, &out);
+        p.finger_cancelled(15, LATER + 10, &out);
+        p.finger_cancelled(99, LATER + 10, &out);
+        assert_eq!(frames(&out).len(), 1, "nothing after the first frame");
+        p.fingers(&at(&hand[..5]), LATER + 20, &out);
+        assert_eq!(
+            frames(&out)[1],
+            (0..5).map(|id| (id, FingerPhase::Move)).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn a_sixth_finger_is_ignored_and_ids_stay_with_their_fingers() {
         let out = Recorder::default();

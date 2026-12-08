@@ -107,6 +107,17 @@ mod tests {
         assert_eq!(p.frame(&frame(&[(1, Down)])), [true]);
     }
 
+    /// A contact whose `Down` never came (dropped before this sink saw
+    /// it) is never primary, and still counts as down.
+    #[test]
+    fn a_contact_without_its_down_is_not_primary() {
+        let mut p = PrimaryTouch::default();
+        assert_eq!(p.frame(&frame(&[(0, Move)])), [false]);
+        assert_eq!(p.frame(&frame(&[(0, Move), (1, Down)])), [false, false]);
+        p.frame(&frame(&[(0, Up), (1, Up)]));
+        assert_eq!(p.frame(&frame(&[(1, Down)])), [true]);
+    }
+
     /// Frames re-sent to keep resting fingers alive change nothing.
     #[test]
     fn repeated_moves_keep_the_primary() {
