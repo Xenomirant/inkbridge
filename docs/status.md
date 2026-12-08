@@ -441,7 +441,8 @@ reads them before each frame (the same pacing as the reduced software encoder). 
 delivers every frame; only encoding and sending are halved. Finger gestures don't count as use.
 Tested on fake time (30 fps measured on the frames' encode times, every frame again from the
 first hover, a single tablet never held back) and on loopback with two fake tablets. Not checked
-on devices yet.
+on devices yet. The 3 s, the 30 fps and what counts as use are provisional and await the
+maintainer's choice (`IDLE_AFTER`, `IDLE_FPS` and `counts_as_use` in `idle.rs`).
 
 Step 8 done (decision 11): protocol 0.7 adds `PenElsewhere`. The pen thread tells each session of a
 0.7 tablet whether another session holds the pen, after the input that moved it, and only when that

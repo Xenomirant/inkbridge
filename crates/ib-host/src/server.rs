@@ -1301,11 +1301,7 @@ impl Host {
         tokio::spawn(async move {
             while let Ok(batch) = pen_rx.recv().await {
                 let touches = batch.samples.iter().any(|s| s.state == PenState::Contact);
-                // Touching or hovering: nearly always the first sample.
-                let in_use = batch
-                    .samples
-                    .iter()
-                    .any(|s| s.state != PenState::OutOfRange);
+                let in_use = crate::idle::counts_as_use(&batch.samples);
                 // The batch goes first: noting the touch can wait.
                 if pen_tx
                     .send(PenInput::Session(pen, Input::Batch(batch)))

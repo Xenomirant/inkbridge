@@ -10,12 +10,19 @@
 //! batch went to the pen thread, writes two atomics. The video thread reads
 //! them before each frame. Times are microseconds of [`ib_clock::now_us`],
 //! passed in, so tests run on fake time.
+//!
+//! The values here ([`IDLE_AFTER`], [`IDLE_FPS`], and what counts as use in
+//! [`counts_as_use`]) are provisional: the maintainer has not chosen them
+//! yet.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ib_protocol::{PenSample, PenState};
+
 /// A tablet whose pen hasn't touched or hovered for this long is idle.
+/// Provisional (see the module docs).
 ///
 /// Long enough for the pauses of drawing on one tablet (the pen leaves
 /// range between strokes, the user looks at what was drawn), so its
@@ -26,8 +33,17 @@ use std::time::Duration;
 pub const IDLE_AFTER: Duration = Duration::from_secs(3);
 
 /// The frame rate of an idle tablet's picture: half the full rate, smooth
-/// enough to follow what the other tablet draws.
+/// enough to follow what the other tablet draws. Provisional (see the
+/// module docs).
 pub const IDLE_FPS: u16 = 30;
+
+/// Whether a pen batch counts as its tablet's use: any sample touching or
+/// hovering, also when the pen thread doesn't give that tablet the pen.
+/// Finger gestures don't come here, so they don't count. Provisional (see
+/// the module docs).
+pub fn counts_as_use(samples: &[PenSample]) -> bool {
+    samples.iter().any(|s| s.state != PenState::OutOfRange)
+}
 
 /// The pen use of every session on a host.
 #[derive(Debug)]
@@ -191,6 +207,23 @@ mod tests {
         assert!(resting.idle(14 * S));
         drop(drawing);
         assert!(!resting.idle(14 * S), "alone again");
+    }
+
+    /// A touching or hovering sample counts as use, a pen out of range
+    /// doesn't.
+    #[test]
+    fn touching_or_hovering_counts_as_use() {
+        let sample = |state| PenSample {
+            state,
+            ..PenSample::default()
+        };
+        assert!(counts_as_use(&[sample(PenState::Hover)]));
+        assert!(counts_as_use(&[
+            sample(PenState::OutOfRange),
+            sample(PenState::Contact)
+        ]));
+        assert!(!counts_as_use(&[sample(PenState::OutOfRange)]));
+        assert!(!counts_as_use(&[]));
     }
 
     #[test]

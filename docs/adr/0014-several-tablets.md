@@ -226,6 +226,8 @@ Consequences if accepted:
    lower frame rate while another tablet's pen is in use, and goes back to full rate at its first
    touch or hover. The tablet being drawn on keeps the encoder nearly to itself. Built
    (`ib-host/src/idle.rs`): idle after 3 s, then 30 fps, full rate again from the next frame.
+   Provisional, for the maintainer: the 3 s, the 30 fps, and that a hover counts as use also when
+   that tablet doesn't get the pen, while finger gestures don't.
 9. **Linux main display (step 6):** built. One portal stream, shared by every tablet that mirrors
    the main display, each with its own crop.
 10. **An extra screen per tablet (step 7):** built on macOS, Windows and Linux. Windows: the virtual
