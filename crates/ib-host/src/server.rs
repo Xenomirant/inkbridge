@@ -3390,7 +3390,11 @@ mod tests {
                 tokio::time::sleep(ms(20)).await;
             }
         });
-        tokio::time::sleep(ms(300)).await;
+        // A has rested for longer than the idle time, so it is idle as soon
+        // as B's first hover is noted (A's pen wasn't used). Every frame
+        // whose wait is decided after that is held back. The one frame that
+        // may already be on its way follows a frame encoded before `from`.
+        until(|| host.pen_activity.used_yet()).await;
         let from = crate::clock::now_us();
         tokio::time::sleep(ms(600)).await;
         let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
@@ -3400,9 +3404,16 @@ mod tests {
         );
 
         // Its own pen hovers once: every frame again.
+        // A few batches, as one datagram may be lost.
         let from = crate::clock::now_us();
-        conn_a.pen().send(&hover_batch(1, 1_000, 0.25)).unwrap();
-        tokio::time::sleep(ms(600)).await;
+        for seq in 1..=3 {
+            conn_a
+                .pen()
+                .send(&hover_batch(seq, u64::from(seq) * 1_000, 0.25))
+                .unwrap();
+            tokio::time::sleep(ms(20)).await;
+        }
+        tokio::time::sleep(ms(560)).await;
         let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
         assert!(
             gap < capped,

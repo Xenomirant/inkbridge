@@ -62,6 +62,12 @@ impl PenActivity {
             .store(duration_us(after), Ordering::Relaxed);
     }
 
+    /// Whether any session's pen touched or hovered yet (tests).
+    #[cfg(test)]
+    pub fn used_yet(&self) -> bool {
+        self.last_us.load(Ordering::Acquire) != 0
+    }
+
     /// The pen use of a session that starts at `now_us`. It counts as
     /// running while the returned value lives.
     pub fn join(self: &Arc<Self>, now_us: u64) -> TabletActivity {
