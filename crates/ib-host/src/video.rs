@@ -547,7 +547,9 @@ fn run(
     out: &tokio::sync::mpsc::Sender<VideoChunk>,
     problems: &Problems,
 ) -> anyhow::Result<()> {
-    // The screen is captured: a problem from an earlier try is solved.
+    // The screen is captured: this session's capture problem from an
+    // earlier try is solved (another session's stays). So is a missing
+    // Screen Recording permission, which is the process's.
     problems.clear(ProblemKind::ScreenCapture);
     problems.clear(ProblemKind::ScreenRecording);
     loop {

@@ -4,12 +4,16 @@
 //!
 //! A problem is raised where the host finds it (capture, the encoder, the
 //! pen backend, the desktop's portal) and cleared when it is solved: the
-//! ones of a session ([`ProblemKind::per_session`]) when it ends, a missing
+//! ones of a session ([`ProblemKind::per_session`]), kept apart for each
+//! session, when its capture works again or it ends, a missing
 //! permission that applies at once when the OS grants it
 //! ([`Problems::recheck`]), one that needs a restart once the work it
 //! blocked succeeds.
 
+use std::sync::{Arc, Mutex};
+
 use crate::HostStatus;
+use crate::pen_thread::SessionId;
 
 /// Who runs the host: the fixes name what the user allows in the OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,8 +89,8 @@ impl ProblemKind {
         Self::ALL.into_iter().find(|k| k.id() == id)
     }
 
-    /// Whether it belongs to a session: cleared when the session ends
-    /// (the next one tries again).
+    /// Whether it belongs to a session: each session has its own, cleared
+    /// when the session ends (the next one tries again).
     pub fn per_session(self) -> bool {
         matches!(self, Self::ScreenCapture | Self::SoftwareEncoder)
     }
@@ -220,11 +224,26 @@ impl HostProblem {
 }
 
 /// Raises and clears the problems in the host's status. Clones share it.
+///
+/// A handle [`for_session`](Self::for_session) raises that session's own
+/// problems ([`ProblemKind::per_session`]) apart from the other sessions':
+/// the status shows a kind while any session has it, and a session clears
+/// only its own. The other kinds are the host's, whoever raises them.
 #[derive(Debug, Clone)]
 pub struct Problems {
     status: tokio::sync::watch::Sender<HostStatus>,
     runner: Runner,
+    /// The session this handle raises session problems for (`None`: the
+    /// host).
+    session: Option<SessionId>,
+    /// Every problem raised and not cleared, with the session that raised
+    /// it, the latest last. The status shows the latest of each kind.
+    raised: Arc<Mutex<Raised>>,
 }
+
+/// Raised problems, each with the session that raised it (`None`: the
+/// host).
+type Raised = Vec<(Option<SessionId>, HostProblem)>;
 
 impl Default for Problems {
     fn default() -> Self {
@@ -238,6 +257,18 @@ impl Problems {
         Self {
             status: tokio::sync::watch::Sender::new(HostStatus::default()),
             runner,
+            session: None,
+            raised: Arc::default(),
+        }
+    }
+
+    /// The same problems, raising and clearing those of a session for
+    /// `session`.
+    #[must_use]
+    pub fn for_session(&self, session: SessionId) -> Self {
+        Self {
+            session: Some(session),
+            ..self.clone()
         }
     }
 
@@ -250,42 +281,60 @@ impl Problems {
         self.runner
     }
 
-    /// Adds `problem`, replacing one of its kind. Returns whether it is
-    /// news (the status changed).
-    pub fn raise(&self, problem: HostProblem) -> bool {
+    /// Who a problem of `kind` raised here belongs to.
+    fn owner(&self, kind: ProblemKind) -> Option<SessionId> {
+        self.session.filter(|_| kind.per_session())
+    }
+
+    /// Changes the raised problems with `change` and shows the result in
+    /// the status. Returns whether the status changed.
+    fn update(&self, change: impl FnOnce(&mut Raised)) -> bool {
+        let mut raised = self
+            .raised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut raised);
+        // `ALL` is in the kinds' order: the status lists them sorted.
+        let shown: Vec<HostProblem> = ProblemKind::ALL
+            .into_iter()
+            .filter_map(|kind| raised.iter().rev().find(|(_, p)| p.kind == kind))
+            .map(|(_, p)| p.clone())
+            .collect();
         self.status.send_if_modified(|s| {
-            match s.problems.iter_mut().find(|p| p.kind == problem.kind) {
-                Some(same) if *same == problem => return false,
-                Some(same) => *same = problem,
-                None => {
-                    s.problems.push(problem);
-                    s.problems.sort_by_key(|p| p.kind);
-                }
+            if s.problems == shown {
+                return false;
             }
+            s.problems = shown;
             true
         })
     }
 
-    /// The problem of `kind` is solved.
-    pub fn clear(&self, kind: ProblemKind) {
-        self.status.send_if_modified(|s| {
-            let before = s.problems.len();
-            s.problems.retain(|p| p.kind != kind);
-            s.problems.len() != before
-        });
+    /// Adds `problem`, replacing one of its kind raised by the same owner
+    /// (this session, or the host). Returns whether it is news (the status
+    /// changed).
+    pub fn raise(&self, problem: HostProblem) -> bool {
+        let owner = self.owner(problem.kind);
+        self.update(|raised| {
+            raised.retain(|(by, p)| !(*by == owner && p.kind == problem.kind));
+            raised.push((owner, problem));
+        })
     }
 
-    /// Whether a problem of `kind` is raised.
+    /// The problem of `kind` is solved: this session's, or the host's.
+    pub fn clear(&self, kind: ProblemKind) {
+        let owner = self.owner(kind);
+        self.update(|raised| raised.retain(|(by, p)| !(*by == owner && p.kind == kind)));
+    }
+
+    /// Whether a problem of `kind` is raised, by any session or the host.
     pub fn has(&self, kind: ProblemKind) -> bool {
         self.status.borrow().problems.iter().any(|p| p.kind == kind)
     }
 
-    /// A session ended: its problems go with it.
+    /// A session ended: its problems go with it. The other sessions' stay.
     pub fn session_ended(&self) {
-        self.status.send_if_modified(|s| {
-            let before = s.problems.len();
-            s.problems.retain(|p| !p.kind.per_session());
-            s.problems.len() != before
+        self.update(|raised| {
+            raised.retain(|(by, p)| !(*by == self.session && p.kind.per_session()));
         });
     }
 
@@ -294,19 +343,9 @@ impl Problems {
     /// grants outside Inkbridge. One whose fix needs a restart
     /// ([`ProblemKind::needs_restart`]) stays: granted isn't solved yet.
     pub fn recheck(&self, granted: impl Fn(ProblemKind) -> Option<bool>) {
-        let raised: Vec<ProblemKind> = self
-            .status
-            .borrow()
-            .problems
-            .iter()
-            .map(|p| p.kind)
-            .filter(|k| !k.needs_restart())
-            .collect();
-        for kind in raised {
-            if granted(kind) == Some(true) {
-                self.clear(kind);
-            }
-        }
+        self.update(|raised| {
+            raised.retain(|(_, p)| p.kind.needs_restart() || granted(p.kind) != Some(true));
+        });
     }
 
     /// Screen capture failed with `e`: a missing permission (macOS) or
@@ -418,6 +457,46 @@ mod tests {
             kinds(&problems),
             [ProblemKind::Accessibility, ProblemKind::WaylandPortal]
         );
+    }
+
+    /// With several tablets, a session's capture that works doesn't hide
+    /// another's that failed: the problem shows while any session has it.
+    #[test]
+    fn each_session_clears_only_its_own_problems() {
+        let problems = Problems::default();
+        let a = problems.for_session(SessionId(1));
+        let b = problems.for_session(SessionId(2));
+        a.raise(HostProblem::screen_capture("no display"));
+        b.raise(HostProblem::software_encoder("no driver"));
+        b.raise(HostProblem::screen_capture("display gone"));
+        let summary = || problems.status().borrow().problems[0].summary.clone();
+        assert!(summary().contains("display gone"), "the latest shows");
+        // B's capture works again: A's failure stays.
+        b.clear(ProblemKind::ScreenCapture);
+        assert_eq!(
+            kinds(&problems),
+            [ProblemKind::ScreenCapture, ProblemKind::SoftwareEncoder]
+        );
+        assert!(summary().contains("no display"), "{}", summary());
+        b.session_ended();
+        assert_eq!(kinds(&problems), [ProblemKind::ScreenCapture]);
+        a.session_ended();
+        assert_eq!(kinds(&problems), []);
+    }
+
+    /// A Screen Recording grant is the process's: a capture that works in
+    /// any session solves it, and a session's end doesn't (it needs a
+    /// restart).
+    #[test]
+    fn screen_recording_is_the_hosts_not_a_sessions() {
+        let problems = Problems::new(Runner::App);
+        let a = problems.for_session(SessionId(1));
+        let b = problems.for_session(SessionId(2));
+        a.raise(HostProblem::screen_recording(Runner::App));
+        a.session_ended();
+        assert_eq!(kinds(&problems), [ProblemKind::ScreenRecording]);
+        b.clear(ProblemKind::ScreenRecording);
+        assert_eq!(kinds(&problems), []);
     }
 
     #[test]

@@ -375,8 +375,9 @@ ADR-0013, as before. On, the limit is 2 unless set.
 - Linux on Wayland: one session at a time captures the main portal stream. A second session on the
   main display has no picture until it chooses another display (the extra screen) or the first
   leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
-- Session problems (screen capture, software encoder) clear when the last session ends, not when
-  any one does.
+- Session problems (screen capture, software encoder) are kept per session: the status shows one
+  while any session has it, and a session clears only its own, when its capture works again or it
+  ends.
 - The pen moving between tablets on different displays waits for nothing. A session tells the pen
   thread what its display is (the extra screen, and on Linux its own portal input) when it shows
   it, so hand-over doesn't lock the display model. On Linux with uinput the extra screen has its own
@@ -394,7 +395,8 @@ Ping; a message that arrives in two parts with a display change in between; on a
 model, a choice resolved by id after a display was unplugged, a taken extra screen moving the
 other tablet to the main display (also when making the new one fails, and before the taker's
 capture opens), and on a main display of one stream, touch and the picture following when the
-first tablet leaves or chooses another display; a reduced software encoder full again once alone.
+first tablet leaves or chooses another display; a reduced software encoder full again once alone;
+one tablet's capture problem listed while the other has a picture, until its own session ends.
 Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
@@ -404,7 +406,7 @@ latency with two pipelines (step 5).
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
   picture, the hardware encoder falling back to the CPU, a pen backend that can't be used, the
   Wayland portal, and the macOS Screen Recording and Accessibility permissions. A session's problems
-  clear when it ends (with several tablets, when the last session ends), Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
+  are its own and clear when it ends (with several tablets, the others' stay), Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
   once capture works (its grant applies only to a new process), a pen backend's once a sample gets
   through. The desktop window's status card and the tray tooltip show them; on macOS
   with "Open System Settings" (the pane of the permission) and, for Screen Recording, which needs a

@@ -629,22 +629,19 @@ impl Host {
     /// Session `pen` of tablet `owner` is over: it leaves the session map
     /// and the status, and the other sessions look again at what they
     /// show (one without a picture may get the main display it ended).
-    /// Once no session runs, the session problems go too: the next session
+    /// Its problems go too (the other sessions' stay): the next session
     /// tries capture and the encoder again.
     fn session_over(&self, owner: Owner, pen: SessionId) {
-        let none_left = {
+        {
             let mut sessions = self.sessions();
             if sessions.get(&owner).is_some_and(|e| e.pen == pen) {
                 sessions.remove(&owner);
             }
-            sessions.is_empty()
-        };
+        }
         self.release_main_stream(pen);
         self.displays_changed(owner);
         self.publish_tablets();
-        if none_left {
-            self.problems.session_ended();
-        }
+        self.problems.for_session(pen).session_ended();
     }
 
     /// Follows the host's status (tablets connected, pairing open, problems).
@@ -1289,13 +1286,14 @@ impl Host {
     }
 
     /// Starts the session's picture of `region` on the display it shows,
-    /// if it has video. A problem is raised when the screen can't be
-    /// captured.
+    /// if it has video. A problem of the session's is raised when the
+    /// screen can't be captured.
     fn restart_video(&self, session: &mut SessionState, region: Region) {
         Self::stop_video(session);
         let Some((out, client_max)) = &session.video_out else {
             return;
         };
+        let problems = self.problems.for_session(session.pen);
         if !self.claim_capture(session.pen, session.capture_on) {
             tracing::warn!(
                 "another tablet shows the main display, which only one tablet can show here so far: no picture"
@@ -1311,21 +1309,21 @@ impl Host {
                 region,
                 *client_max,
                 out.clone(),
-                &self.problems,
+                &problems,
             ),
             None => VideoPipeline::start(
                 session.capture_on,
                 region,
                 *client_max,
                 out.clone(),
-                &self.problems,
+                &problems,
             ),
         });
         match pipeline {
             Ok(p) => session.video = Some(p),
             Err(e) => {
                 tracing::warn!("screen streaming unavailable: {e:#}");
-                self.problems.capture_failed(&e);
+                problems.capture_failed(&e);
             }
         }
     }
@@ -3074,6 +3072,48 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// With two tablets, one session's capture that works doesn't hide the
+    /// other's that failed: the status lists the problem until the session
+    /// that has it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_capture_problem_stays_until_its_own_session_ends() {
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        let (host, identity, addr, _sink) = several_host_capturing(
+            2,
+            Arc::new(move |_| {
+                // The first capture (A's) fails, the others work.
+                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Box::new(ib_capture::FakeScreenSource::unavailable(
+                        "no display connected",
+                    )) as Box<dyn ib_capture::ScreenSource>
+                } else {
+                    Box::new(ib_capture::FakeScreenSource::still_after(3))
+                }
+            }),
+        );
+        let has_capture_problem = || host.problems().has(crate::ProblemKind::ScreenCapture);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, _ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        in_session(&host, "Pad A").await;
+        until(has_capture_problem).await;
+
+        let (conn_b, _ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        in_session(&host, "Pad B").await;
+        let mut video = within(conn_b.accept_video()).await.unwrap();
+        within(video.recv()).await.unwrap();
+        assert!(
+            has_capture_problem(),
+            "B's picture doesn't hide A's failure"
+        );
+
+        conn_a.close("done");
+        until(|| names(&host) == ["Pad B"]).await;
+        until(|| !has_capture_problem()).await;
+        assert_eq!(host.status().borrow().problems, []);
     }
 
     /// A session that waits for something slow (here its capture, which
