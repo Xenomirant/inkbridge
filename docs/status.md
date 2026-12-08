@@ -420,6 +420,19 @@ Not checked yet: two real tablets, the taken extra screen on a real Mac (an igno
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
 
+Decision 8 done: an idle tablet streams at a lower frame rate (`ib-host/src/idle.rs`). While
+another tablet's pen touched or hovered in the last 3 s, a tablet whose own pen hasn't for 3 s (or
+since its session started) gets at most 30 frames a second. Its first touch or hover brings the
+full rate back with the next frame, with no timer to wait for. With one session nothing changes.
+3 s covers the pauses of drawing on one tablet (the pen leaves range between strokes), and the
+tablet the user just left frees the encoder soon after. The pen path only notes the time: after a
+batch went to the pen thread, the session's datagram task writes two atomics, and the video thread
+reads them before each frame (the same pacing as the reduced software encoder). Capture still
+delivers every frame; only encoding and sending are halved. Finger gestures don't count as use.
+Tested on fake time (30 fps measured on the frames' encode times, every frame again from the
+first hover, a single tablet never held back) and on loopback with two fake tablets. Not checked
+on devices yet.
+
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
