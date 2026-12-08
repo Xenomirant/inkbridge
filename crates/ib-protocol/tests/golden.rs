@@ -17,7 +17,7 @@ use ib_protocol::{
 /// The protocol version these bytes were checked against. A version bump
 /// fails [`goldens_were_checked_at_this_protocol_version`] until the list
 /// below has been looked over for it.
-const CHECKED_AT: ProtocolVersion = ProtocolVersion { major: 0, minor: 6 };
+const CHECKED_AT: ProtocolVersion = ProtocolVersion { major: 0, minor: 7 };
 
 /// The version carried in the hellos and `Reject` below: fixed, so their
 /// bytes stay when [`CHECKED_AT`] moves on.
@@ -232,6 +232,7 @@ fn control_goldens() -> Vec<(ControlMessage, &'static str)> {
         (M::InUse { by: "Pad".into() }, "17 03 50 61 64"),
         (M::TakeOver, "18"),
         (M::TakenOver { by: "iPad".into() }, "19 04 69 50 61 64"),
+        (M::PenElsewhere { elsewhere: true }, "1a 01"),
     ]
 }
 
@@ -267,6 +268,7 @@ fn kind(msg: &ControlMessage) -> usize {
         M::InUse { .. } => 23,
         M::TakeOver => 24,
         M::TakenOver { .. } => 25,
+        M::PenElsewhere { .. } => 26,
     }
 }
 

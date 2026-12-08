@@ -130,7 +130,8 @@ pub fn raise_thread_priority() {
 
 /// The screen capture backend for a new tablet session showing `display`
 /// (`None`: the main one): on Wayland the extra screen's own stream, or the
-/// portal stream granted at startup, otherwise the OS default.
+/// portal stream granted at startup, which every session on the main
+/// display shares; otherwise the OS default.
 pub fn capture_source(
     display: Option<u64>,
 ) -> Result<Box<dyn ib_capture::ScreenSource>, ib_capture::CaptureError> {
@@ -235,8 +236,8 @@ pub fn pen_sink(
         sink.map(|s| {
             use crate::linux_sink::{DisplaySink, GnomeMapper, Uinput};
             let uinput = (s.name() == "linux-uinput").then(|| Uinput {
-                make_extra: Box::new(move || {
-                    ib_inject::UinputPenSink::for_extra_screen(desktop)
+                make_extra: Box::new(move |place| {
+                    ib_inject::UinputPenSink::for_extra_screen(desktop, place)
                         .map(|d| Box::new(d) as Box<dyn ib_inject::PenSink>)
                 }),
                 mapper: Box::new(GnomeMapper::default()),

@@ -199,13 +199,24 @@ Still to do for M4:
 - **The tablet as an extra screen on Windows (Advanced, one admin prompt):**
   `--install-virtual-display` installs the third-party Virtual Display Driver (MIT, signed by SignPath
   Foundation; pinned release and SHA-256, signature checked), rendering on the GPU of the main
-  monitor, with the common tablet shapes; `--remove-virtual-display` undoes it. The driver always has
-  one monitor (a count of 0 is invalid to it); the host **attaches** it to the desktop with the
-  tablet's shape while the tablet is an extra screen and **detaches** it otherwise (also at start-up,
-  and `--detach-virtual-display` by hand). Adding a new shape needs `RELOAD_DRIVER`, and this driver
-  version's process crashes and is restarted by Windows then (Windows allows a few restarts in a
-  while), so the common shapes are written at install. Note: the driver's pipe accepts commands from
-  any local program. Checked: install on the PC, the ignored test
+  monitor, with the common tablet shapes; `--remove-virtual-display` undoes it. The driver has two
+  monitors since 2026-12-08, one per tablet that is an extra screen at the same time (a count of 0
+  is invalid to it). The host **attaches** one that no other extra screen holds to the desktop with
+  the tablet's shape while the tablet is an extra screen and **detaches** only that one otherwise.
+  Windows may put a monitor on the desktop by itself (one that arrives after a reload or an
+  install), so the host keeps track of the monitors its extra screens hold and takes the others off
+  the desktop: before it places one, for 2 s after a reload or an install (the log says when they
+  came), at start-up, and with `--detach-virtual-display` by hand. Adding a new shape needs
+  `RELOAD_DRIVER`, and this driver version's process crashes and is restarted by Windows then
+  (Windows allows a few restarts in a while), so the common shapes and their turns are written at
+  install, and a new shape is added with its turn. A reload takes all monitors away for a moment, so
+  the host reloads only while no other tablet's extra screen holds a monitor (otherwise a new shape
+  fails with a message until the other one closes). An install by an older version has one monitor:
+  the first extra screen raises it to two with one reload, which Windows logs once as a crash of a
+  user-mode driver, and the host's log says so. If that reload can't happen, the host goes on with
+  one monitor. If Windows lists fewer monitors than the settings have, the host reloads once per
+  count (it notes the count next to the settings), not at every start. Note: the driver's pipe
+  accepts commands from any local program. Checked: install on the PC, the ignored test
   `a_virtual_monitor_appears_and_goes_away` (no crash), and on the tablet over USB: the sharp extra
   screen (1920x1088) with the pen, 30 ms screen latency. x64 only. Windows display scaling for the
   monitor is Windows' default (change it in Settings > Display; Windows remembers it).
@@ -381,17 +392,16 @@ ADR-0013, as before. On, the limit is 2 unless set.
   A host stop also drops a screen still being made. Tested on the fake backend with a create that
   waits. One whose display was taken (its extra
   screen) or is gone moves to the main display, restarts its capture there and sends the new list.
-  It is never closed for this. One without a picture tries again (the main display's one stream may
-  be free now) and sets up touch for the picture. Nothing watches for displays plugged in or out:
+  It is never closed for this. One without a picture tries again (its capture may work now) and
+  sets up touch for the picture. Nothing watches for displays plugged in or out:
   an unplugged display is noticed at the next change by another session, or when the tablet
   chooses again.
 - Without a hardware encoder, while two software encoders run, the one that started later gets a
   1280×720 pixel budget and 30 fps (decision 6). A pipeline keeps its place when it rebuilds its
   encoder for a new region, and a reduced one goes back to the full size and 60 fps within a second
   once it runs alone. Hardware encoders are not limited.
-- Linux on Wayland: one session at a time captures the main portal stream. A second session on the
-  main display has no picture until it chooses another display (the extra screen) or the first
-  leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
+- Linux on Wayland: every session may show the main display (step 6, below). On X11 each session
+  captures on its own.
 - Session problems (screen capture, software encoder) are kept per session: the status shows one
   while any session has it, and a session clears only its own, when its capture works again or it
   ends.
@@ -413,12 +423,145 @@ defaults; a session whose capture takes long to open while another tablet connec
 Ping; a message that arrives in two parts with a display change in between; on a fake display
 model, a choice resolved by id after a display was unplugged, a taken extra screen moving the
 other tablet to the main display (also when making the new one fails, and before the taker's
-capture opens), and on a main display of one stream, touch and the picture following when the
-first tablet leaves or chooses another display; a reduced software encoder full again once alone;
+capture opens), and touch following the picture when a tablet without one chooses another display
+or tries again after another tablet left; a reduced software encoder full again once alone;
 one tablet's capture problem listed while the other has a picture, until its own session ends.
 Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
 `a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
 latency with two pipelines (step 5).
+
+Decision 8 done: an idle tablet streams at a lower frame rate (`ib-host/src/idle.rs`). While
+another tablet's pen touched or hovered in the last 3 s, a tablet whose own pen hasn't for 3 s (or
+since its session started) gets at most 30 frames a second. Its first touch or hover brings the
+full rate back with the next frame, with no timer to wait for. With one session nothing changes.
+3 s covers the pauses of drawing on one tablet (the pen leaves range between strokes), and the
+tablet the user just left frees the encoder soon after. The pen path only notes the time: after a
+batch went to the pen thread, the session's datagram task writes two atomics, and the video thread
+reads them before each frame (the same pacing as the reduced software encoder). Capture still
+delivers every frame; only encoding and sending are halved. Finger gestures don't count as use.
+Tested on fake time (30 fps measured on the frames' encode times, every frame again from the
+first hover, a single tablet never held back) and on loopback with two fake tablets. Not checked
+on devices yet. The 3 s, the 30 fps and what counts as use (`IDLE_AFTER`, `IDLE_FPS` and
+`counts_as_use` in `idle.rs`) are the maintainer's choice (2026-12-08).
+
+Step 8 done (decision 11): protocol 0.7 adds `PenElsewhere`. The pen thread tells each session of a
+0.7 tablet whether another session holds the pen, after the input that moved it, and only when that
+changes for the session (`ib-host/src/pen_thread.rs`, `Input::WatchPen`). The session sends it to its
+tablet. Older apps get nothing and keep drawing their ink. In the core, `Session.penElsewhere()`
+follows it and `InkTrail.visible()` is empty meanwhile. The trail keeps its points, so a stroke that
+takes the pen back shows its trail about a round trip later, when the computer says so. Until then
+the first part of that stroke has no local ink. Both apps also hide the prediction and add "pen on
+another tablet" to the status line. The pen thread's time per pen batch stays at 40–58 ns in
+release on the MacBook. Tested with simulated tablets in the pen thread (told once per change, the
+holder first, after the taking sample is injected, a tablet starting while another holds the pen
+told at once), on loopback (two 0.7 tablets told at hand-over, a 0.6 app never), in the core (a fake
+computer saying the pen is elsewhere and back), and the apps' rules in unit tests. Not checked yet
+on two real tablets. "Elsewhere" means that another tablet holds the pen, not only while its
+stroke runs (`tell_where_the_pen_is` in `pen_thread.rs`), as the maintainer chose (2026-12-08).
+
+Step 6 done: the Wayland main display is shared (ADR-0014 decision 9). The portal gives the host
+one stream of it. Every session showing the main display reads it through one
+`ib_capture::SharedSource` (`ib-capture/src/shared.rs`), which wraps any `ScreenSource`:
+- One capture, opened when the first session starts and dropped with the last. It captures the
+  rectangle around every session's region, so a session alone gets exactly its own region, as
+  before.
+- The newest frame is kept behind an `Arc`, with no queue. Each session cuts its own region out of
+  it on its own video thread, at its own pace. A session busy encoding misses frames and then gets
+  the newest one, and holds up no other.
+- No thread of its own: the session that waits for a frame while no other reads pulls it for all.
+  A frame passes no extra thread. A session alone takes the frame without a copy: the sharing adds
+  about 0.2–0.3 µs per frame on the MacBook (release, `time_per_shared_frame`, an ignored timing
+  test). With two, each copies its region: 1.3–1.8 ms per 2560×1440 frame and session on the
+  MacBook, to be measured on a Linux host with step 5.
+- A session that starts while two others read gets the newest frame at once, also on a still
+  screen. One that joins a single session waits for the next change (moving the pen moves the
+  cursor, which is drawn into the frames).
+- The portal stream itself stays granted for the whole run (it also carries the no-setup pointer).
+  While no session shows the main display, PipeWire's thread copies nothing out of it.
+
+X11 is unchanged: each session captures on its own. Tested with fake and pattern screens: two
+consumers each get their own region, a consumer alone gets the frames without a copy, a slow
+consumer gets the newest frame, a long wait holds up no one, a consumer that moves, the source
+closing with the last consumer and opening again, and on loopback two tablets on one shared fake
+capture (both get frames, one capture open at a time, closed after both left). Not compiled here
+(macOS): the PipeWire and Wayland glue (`ib-capture/src/pipewire.rs`, `ib-host/src/wayland.rs`),
+which CI builds. Not checked on a real GNOME desktop yet: run `--self-test` (its capture now goes
+through the shared source) and two tablets on the main display.
+
+Step 7, the shared part done (decision 10): an extra screen per tablet in the display model
+(`ib-host/src/displays.rs`). Each tablet that asks gets its own, up to as many as the backend can
+make at once (`DisplayBackend::max_screens`, 1 by default) and the host serves tablets
+(`Displays::set_session_limit`, set from `max_sessions` when the host runs). The backend makes and
+reshapes each screen for a `Slot`: a place below `max_screens`, and the tablet's fingerprint, so a
+backend can pick a monitor, serial or restore token per screen. A place has one screen at a time:
+a new one there is made only once the last one is gone from the OS, also when a grace, a stopped
+extra screen or an overtaken request drops it on another thread, and a free place whose last screen
+is gone comes first.
+Within that number one tablet's screen is never taken by another. Each screen has its own grace,
+remembered choice and request: of two requests from the same tablet the newer wins, other tablets'
+screens are not touched, and a host stop drops every screen, also one being made. When every
+screen is in use, a tablet that asks takes one (that of a tablet not in session first, else that
+of the tablet whose pen touched its screen longest ago, as decision 2 orders sessions), and the
+tablet that had it is told and moves to the main display, as in step 4. Each session gives the
+display model its last pen touch (`InSession::pen_used_by`, the time admission reads), which the
+model reads only when a screen is taken.
+Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
+The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
+sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
+macOS makes one per tablet (step 7, macOS part): each `CGVirtualDisplay` has a serial of its own
+tablet and kind, taken from the fingerprint (`mac_serial`), so macOS keeps each tablet's
+arrangement, and the second one is named "Inkbridge tablet 2". A screen can't be reshaped for
+another tablet, as its serial is the old tablet's: the tablet taking it gets a new one, made once
+the old one is gone. The old shared serials (1 and 2) are no longer used, so each tablet's first
+extra screen after the update starts at macOS's default place. Two screens with no guard against
+FB17797423, as the maintainer chose (ADR-0014 decision 10). The ignored test
+`each_of_two_virtual_displays_shows_its_own_after_one_comes_back` (`ib-capture`) makes two virtual
+displays, removes and adds one again, captures each anew and moves the pointer onto each in turn:
+each capture must change only with the pointer on its own display. Not run yet. Tested on the fake backend: two tablets with an extra screen
+each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
+flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
+renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use (the pen used longest ago losing its screen), the session limit capping the screens, routes per screen
+id, a screen that stays its tablet's made anew for the tablet taking it, and the macOS serials; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
+
+Step 7 on Windows (2026-12-08): the backend makes two extra screens (`max_screens` 2), one per
+monitor of the Virtual Display Driver, which is installed with two monitors. The slot's place picks
+a free monitor (its own by number first) and where it goes: the first right of the computer's
+monitors, the second left of them. Each touches only the computer's monitors, so one coming, going
+or turning never moves the other, as Windows closes gaps in the desktop by moving monitors
+(`vdd_settings::place`, ADR-0014 decision 10).
+Dropping a screen detaches only its own monitor. The host keeps the monitors its screens hold under
+one lock, so two screens made at once can't pick the same monitor, and a monitor Windows put on the
+desktop by itself counts as free. If showing a monitor fails, it is detached again. An older
+install is moved to two monitors by one reload, as above. The decisions (settings, the free monitor,
+the monitors to take off the desktop, the place) are platform-neutral functions in
+`ib-capture/src/vdd_settings.rs`, tested on every OS: an older install's settings, a new shape with
+its turn, settings already right, one retry per count for monitors that didn't come back, the free
+monitor (also one Windows attached), the strays, and the places. Not checked on Windows yet: two
+monitors of the driver at once, the migration's reload, and the ignored test
+`two_virtual_monitors_live_side_by_side`.
+
+Step 7 on Linux (GNOME) built, not yet compiled or tried on GNOME: an extra screen per tablet, up to
+8 (`max_screens`), each a virtual monitor in a portal session of its own, listed as display
+`1 + place`. Each tablet has its own restore token file (`ib-host/src/extra_tokens.rs`), so GNOME asks
+once per tablet. An older host's one token goes to the first tablet that asks. With uinput each
+place has its own pen and touchscreen (`uinput_ids::extra_pair`: `0005`/`0006`, `0007`/`0008`, …),
+made on the pen thread when a screen there is first shown (as before), reused by the next screen at
+that place, and freed once the pen sink learns the screen is gone (`DisplayRoute::alive`, at the
+next display a session describes) or the host exits. The host tells the virtual monitors apart by
+the connector each one adds (`gnome::added_virtual`, one monitor added at a time, not during the
+dialog), and the mapper thread maps each place's pair onto its monitor and the main pair onto the
+primary one, never on the pen thread. A place whose screen is gone is not mapped again. Off GNOME
+(no Mutter display config) the host doesn't wait for a connector. The cap of 8, freeing at the next
+display change and where the old token goes are the maintainer's choice (ADR-0014 decision 10).
+Two virtual-monitor sessions on GNOME 50 are checked after merging, while "Several tablets at once"
+stays off by default.
+Tested with fakes on every OS: token files per tablet and the old token's hand-over, product ids per
+place, routing per screen in the Linux sink (pen and fingers to the place's devices, keys and
+scrolling to the main ones), reuse and freeing per place, devices that can't be made, the mapping
+plan per place, a gone place left out of it, the connector of a new monitor, and no waiting for one
+off GNOME. Not compiled here (CI builds it) and not checked on a real GNOME desktop: two
+virtual-monitor sessions at once on GNOME 50, the connector found for each, and two pens mapped to
+their own monitors.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with

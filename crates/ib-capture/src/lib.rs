@@ -21,16 +21,24 @@ pub use macos::{MacScreenSource, mac_displays, screen_access_granted};
 mod macos_virtual;
 #[cfg(target_os = "macos")]
 pub use macos_virtual::{MacVirtualDisplay, SIZE_STEPS, points_at, virtual_modes};
+#[cfg(any(windows, test))]
+mod vdd_settings;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use vdd_settings::{
+    COMMON_MODES, MONITORS as VDD_MONITORS, settings_modes as vdd_settings_modes,
+    settings_xml as vdd_settings_xml,
+};
 #[cfg(windows)]
 mod windows_virtual;
 #[cfg(windows)]
 pub use windows_virtual::{
-    COMMON_MODES, WindowsVirtualDisplay, detach_virtual_monitor,
-    monitor_present as vdd_monitor_present, render_gpu as vdd_render_gpu,
-    settings_modes as vdd_settings_modes, settings_xml as vdd_settings_xml,
+    WindowsVirtualDisplay, detach_virtual_monitor, render_gpu as vdd_render_gpu,
+    settle_new_monitors as vdd_settle_new_monitors,
 };
+mod shared;
+pub use shared::{SharedCapture, SharedSource};
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(windows)]

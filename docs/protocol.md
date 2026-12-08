@@ -23,13 +23,25 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
 A peer that hasn't opened its control stream and passed step 2 (pairing included, and its answer to `InUse` below) within 5 s of connecting is dropped. Peers authenticate while a session runs, so a silent connection keeps nobody out. At most one unpaired peer is authenticated at a time: another one arriving meanwhile is closed as `busy`, and paired tablets never wait for unpaired ones. A peer arriving while the host's pairing store is busy for a moment (a tablet being saved) can't be told apart yet: at most two of those authenticate at a time, so strangers don't get around the cap that way and paired tablets aren't turned away for it.
 
 ## Another tablet in session (0.6)
-By default the host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. With the host setting "Several tablets at once" (ADR-0014) it serves up to N tablets (2 unless set), each in a session of its own. A paired tablet that passes step 2 while the host has room gets `HostHello` and its session starts beside the others; nothing changes on the wire. The rules below apply when the host is full (with the setting off: while one tablet is in session), and the session a newcomer would take over is the one whose pen touched its screen longest ago (a pen not used yet first, then the oldest session). When a paired tablet has passed step 2 while the host is full:
+By default the host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. With the host setting "Several tablets at once" (ADR-0014) it serves up to N tablets (2 unless set), each in a session of its own. A paired tablet that passes step 2 while the host has room gets `HostHello` and its session starts beside the others; nothing changes on the wire. A tablet whose pen hasn't touched or hovered for 3 s gets at most 30 frames a second while another tablet's pen is in use, and the full rate again from its next touch or hover. The rules below apply when the host is full (with the setting off: while one tablet is in session), and the session a newcomer would take over is the one whose pen touched its screen longest ago (a pen not used yet first, then the oldest session). When a paired tablet has passed step 2 while the host is full:
 - **The same tablet** (same certificate) replaces its own session without being asked: the app restarted, the network changed, or the session moves onto the USB cable.
 - **A client of 0.6 or later** gets `InUse { by }`, the name of the tablet whose session it would take over, instead of `HostHello`. If its user asked for this connection (tapped the computer, or scanned its code), it answers `TakeOver`. The host then sends `TakenOver { by }` with the new tablet's name to the old tablet (only if it is 0.6 or later, older apps just see the session end), waits up to a second for that tablet to close the connection (closing it first could drop the message unread), ends the session and continues the handshake with `HostHello`. Connections the app makes on its own (waiting for a computer on the cable, reconnecting, moving onto the cable) answer `Goodbye` and close, and the app tells its user that the computer is in use by `by`. The old tablet's reconnects are of that kind, so it doesn't take the computer back.
 - **A client before 0.6** can't say whether its user asked. It gets `Reject { Busy }` at once, unless it paired with the code on screen in this connection, which counts as asking. Treating its reconnects as asking would let two tablets take the computer from each other in a loop.
 - **Pairing** with the valid secret is asking, whatever the version: the host doesn't send `InUse` then.
 
 Older hosts send no `InUse`: a 0.6 client there waits until the other session ends, as before. Older clients never get the new messages.
+
+## The pen on another tablet (0.7)
+With several tablets in session the computer has still one pen, and one tablet holds it (ADR-0014,
+`docs/architecture.md` §5.5). A tablet whose pen touches its screen while another tablet's stroke
+runs is not drawn, and its local ink would show a stroke that never lands. So the host sends
+`PenElsewhere { elsewhere: true }` to a tablet when the pen moves to another tablet (or another
+tablet takes the free pen), and `PenElsewhere { elsewhere: false }` when its own pen takes it back or
+the tablet holding it leaves. It is sent at hand-over, never with a sample. A session starts as
+`false`, and a tablet that starts while another holds the pen is told at once. While `elsewhere`,
+the tablet draws no local ink (it keeps the points, so a stroke that takes the pen back shows its
+trail once `false` arrives) and may say so in its status line. Only sent to clients of 0.7 or
+later; older ones keep drawing their ink, as before.
 
 ## Running session
 - **Pen:** the client sends `PenBatch` datagrams as soon as samples arrive. Each `PenSample` has coordinates normalised to the streamed region (`0..=1`), pressure, tilt, rotation, state (`Hover`/`Contact`/`OutOfRange`), tool and buttons. Every change of state, tool or buttons is **also** sent as `ControlMessage::PenTransition` on the reliable stream, so a lost datagram can never leave the pen "stuck down". The host sanitises every sample before injecting it.
@@ -44,16 +56,19 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
   choosing one adds a display, which then appears in the list as the current one. The host
   remembers each tablet's choice and starts its next session there. The list holds the displays and
   the tablet's own extra screen, not another tablet's. With several tablets in session, the host
-  resolves a `SelectDisplay` index against the list it last sent to that tablet, and one tablet's
-  choice can change another's display: a tablet that asks for the extra screen takes it, and the
-  tablet that had it gets `Displays` with the main display as the current one, then `SetRegion`,
-  and its session goes on there (it is never closed for this). A tablet whose display was unplugged
+  resolves a `SelectDisplay` index against the list it last sent to that tablet. Each tablet that
+  asks gets an extra screen of its own while the host can make one more. When it can't (on Windows
+  after the second extra screen, on macOS and Linux once every tablet the host serves at once has
+  one), one tablet's choice can change another's display: a
+  tablet that asks for an extra screen takes one, and the tablet that had it gets `Displays` with
+  the main display as the current one, then `SetRegion`, and its session goes on there (it is never
+  closed for this). A tablet whose display was unplugged
   moves there too, when another tablet next changes the displays or leaves (the host doesn't watch
   for displays plugged in or out yet), or when it chooses again.
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning
-`PROTOCOL_VERSION` (currently 0.6). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
+`PROTOCOL_VERSION` (currently 0.7). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
 
 ### Golden bytes
 `crates/ib-protocol/tests/golden.rs` holds the encoded bytes of one message of each kind (every

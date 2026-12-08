@@ -25,7 +25,7 @@ use tracing::Instrument;
 
 use crate::clock::now_us;
 use crate::displays::{Displays, Owner};
-use crate::pen_thread::{Input, PenInput, SessionId};
+use crate::pen_thread::{Input, PenInput, PenWatch, SessionId};
 use crate::touch::TouchMapping;
 use crate::video::VideoPipeline;
 
@@ -82,27 +82,13 @@ impl Drop for Slot {
 /// latency; when it's full the pipeline skips to a keyframe instead.
 const VIDEO_QUEUE: usize = 3;
 
-/// Whether only one session at a time may capture the main display: when
-/// it comes from the Wayland portal, which gives this process one stream
-/// of it that one capture reads at a time (`ib-capture/src/pipewire.rs`).
-/// Until the host shares its frames (ADR-0014 step 6), a second session on
-/// the main display gets no picture there. macOS, Windows and X11 capture
-/// a display as often as asked.
-fn one_main_stream() -> bool {
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    {
-        crate::wayland::desktop().is_some()
-    }
-    #[cfg(not(all(target_os = "linux", feature = "wayland")))]
-    {
-        false
-    }
-}
-
 /// Makes a capture source of a display (`None`: the main one), in place of
-/// the OS's (tests).
-pub type CaptureFactory =
-    Arc<dyn Fn(Option<u64>) -> Box<dyn ib_capture::ScreenSource> + Send + Sync>;
+/// the OS's (tests). Fails as the OS's can (no screen-sharing permission).
+pub type CaptureFactory = Arc<
+    dyn Fn(Option<u64>) -> Result<Box<dyn ib_capture::ScreenSource>, ib_capture::CaptureError>
+        + Send
+        + Sync,
+>;
 
 /// An entry of the tablet's display menu that isn't a display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,10 +157,15 @@ enum Command {
     /// taken or is gone, try the picture again if there is none, and send
     /// the menu again if it changed.
     DisplaysChanged,
+    /// The pen thread's arbiter gave the computer's pen to another tablet
+    /// (`true`), or this one has it again or it is free (`false`): tell the
+    /// tablet (protocol 0.7 `PenElsewhere`), so it hides its local ink.
+    PenElsewhere(bool),
 }
 
 /// When a session's pen last touched its screen, for the rule "the pen used
-/// longest ago goes" ([`admission::admit`]). The session's datagram task
+/// longest ago goes" ([`admission::admit`], and the extra screen taken when
+/// every one is in use, [`crate::displays`]). The session's datagram task
 /// writes it, one store per batch that touches.
 #[derive(Debug)]
 struct PenUse {
@@ -314,6 +305,9 @@ struct SessionState {
     /// Whether touch was last set up for a session with a picture (see
     /// [`Host::set_up_touch`]).
     touch_video: bool,
+    /// Its pen use, which holds its picture to a lower frame rate while
+    /// it rests and another tablet's pen is in use ([`crate::idle`]).
+    activity: Arc<crate::idle::TabletActivity>,
 }
 
 /// Logs what the network did to the video every couple of seconds (debug
@@ -463,19 +457,15 @@ pub struct Host {
     /// The last session id given to the pen thread; each session gets the
     /// next.
     pen_session: std::sync::atomic::AtomicU64,
+    /// The pen use of the sessions, to tell idle tablets
+    /// ([`crate::idle`]).
+    pen_activity: Arc<crate::idle::PenActivity>,
     /// The tablets in session, by fingerprint.
     sessions: std::sync::Mutex<HashMap<ib_transport::Fingerprint, Entry>>,
-    /// The session capturing the main display, where only one may
-    /// ([`one_main_stream`]).
-    main_stream: std::sync::Mutex<Option<SessionId>>,
     /// Capture in place of the OS's (tests).
     capture: std::sync::OnceLock<CaptureFactory>,
     /// The display model in place of this computer's (tests).
     displays: std::sync::OnceLock<&'static Displays>,
-    /// One session at a time captures the main display, as on the portal
-    /// stream (tests).
-    #[cfg(test)]
-    main_stream_limited: std::sync::atomic::AtomicBool,
     /// What brings tablets on a cable here (tethering, usbmuxd, adb).
     links: std::sync::Mutex<Vec<Arc<dyn crate::links::CableLink>>>,
     /// Tablets reached by dialling over USB, handed to the accept loop,
@@ -538,17 +528,15 @@ impl Host {
             store: Mutex::new(store),
             pairing: Mutex::new(None),
             sessions: std::sync::Mutex::new(HashMap::new()),
-            main_stream: std::sync::Mutex::new(None),
             capture: std::sync::OnceLock::new(),
             displays: std::sync::OnceLock::new(),
-            #[cfg(test)]
-            main_stream_limited: std::sync::atomic::AtomicBool::new(false),
             links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
             hurry: tokio::sync::Notify::new(),
             pen,
             pen_session: std::sync::atomic::AtomicU64::new(0),
+            pen_activity: Arc::default(),
         }))
     }
 
@@ -652,9 +640,9 @@ impl Host {
 
     /// Session `pen` of tablet `owner` is over: it leaves the session map
     /// and the status, and the other sessions look again at what they
-    /// show (one without a picture may get the main display it ended).
-    /// Its problems go too (the other sessions' stay): the next session
-    /// tries capture and the encoder again.
+    /// show (one without a picture tries again). Its problems go too (the
+    /// other sessions' stay): the next session tries capture and the
+    /// encoder again.
     fn session_over(&self, owner: Owner, pen: SessionId) {
         {
             let mut sessions = self.sessions();
@@ -662,7 +650,6 @@ impl Host {
                 sessions.remove(&owner);
             }
         }
-        self.release_main_stream(pen);
         self.displays_changed(owner);
         self.publish_tablets();
         self.problems.for_session(pen).session_ended();
@@ -691,19 +678,18 @@ impl Host {
         let _ = self.capture.set(factory);
     }
 
+    /// A tablet counts as idle after `after` instead of
+    /// [`crate::idle::IDLE_AFTER`] (tests).
+    #[cfg(test)]
+    fn set_idle_after(&self, after: std::time::Duration) {
+        self.pen_activity.set_idle_after(after);
+    }
+
     /// Uses `displays` instead of this computer's display model (tests);
     /// once, before the host runs.
     #[cfg(test)]
     fn use_displays(&self, displays: &'static Displays) {
         let _ = self.displays.set(displays);
-    }
-
-    /// Lets one session at a time capture the main display, as on the
-    /// portal stream (tests).
-    #[cfg(test)]
-    fn limit_main_stream(&self) {
-        self.main_stream_limited
-            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The display model the sessions share: this computer's
@@ -746,6 +732,8 @@ impl Host {
     /// Wi-Fi, and tablets on a cable, which this host dials. `on_paired`
     /// runs when a tablet has paired, e.g. to show a new QR code.
     pub async fn run(self: Arc<Self>, on_paired: impl Fn(&str) + Send + Sync + 'static) {
+        // An extra screen per tablet in session, as many as the OS can make.
+        self.displays().set_session_limit(self.max_sessions());
         let on_paired: OnPaired = Arc::new(on_paired);
         tokio::join!(self.accept_loop(&on_paired), self.links_loop());
     }
@@ -1109,6 +1097,11 @@ impl Host {
         // Ends the session in the display model also when this task is
         // aborted (the host stops).
         let (shown, in_session) = self.displays().session_started(owner);
+        let pen_use = Arc::clone(&last_pen);
+        in_session.pen_used_by(Arc::new(move || pen_use.last()));
+        if admitted.hello.version.minor >= ib_protocol::PEN_ELSEWHERE_MINOR {
+            self.watch_pen(owner, pen);
+        }
         let started = Started {
             transport,
             shown,
@@ -1249,6 +1242,7 @@ impl Host {
             sent: Vec::new(),
             minor: hello.version.minor,
             touch_video: false,
+            activity: Arc::new(self.pen_activity.join(crate::clock::now_us())),
         };
         self.publish_tablet(&session, conn, &hello.device_name, transport);
         // The pen thread learns where this tablet starts before an extra
@@ -1279,25 +1273,7 @@ impl Host {
 
         self.set_up_touch(&mut ctl, &mut session).await?;
 
-        // Datagrams → pen thread, on their own task.
-        let pen_rx = conn.pen();
-        let pen_tx = self.pen.clone();
-        let datagrams = tokio::spawn(async move {
-            while let Ok(batch) = pen_rx.recv().await {
-                let touches = batch.samples.iter().any(|s| s.state == PenState::Contact);
-                // The batch goes first: noting the touch can wait.
-                if pen_tx
-                    .send(PenInput::Session(pen, Input::Batch(batch)))
-                    .is_err()
-                {
-                    break;
-                }
-                if touches {
-                    last_pen.touched();
-                }
-            }
-        });
-
+        let datagrams = self.forward_pen(conn, pen, last_pen, Arc::clone(&session.activity));
         let result = self.control_loop(&mut ctl, &mut session, commands).await;
         if let Ok(Some(why)) = &result {
             Self::tell_why(conn, &mut ctl, why, hello.version.minor).await;
@@ -1313,6 +1289,39 @@ impl Host {
         result
     }
 
+    /// Hands the session's pen datagrams to the pen thread, on a task of
+    /// their own. After each batch went, it notes when the pen touched
+    /// (`last_pen`) and when it touched or hovered (`activity`).
+    fn forward_pen(
+        &self,
+        conn: &Connection,
+        pen: SessionId,
+        last_pen: Arc<PenUse>,
+        activity: Arc<crate::idle::TabletActivity>,
+    ) -> tokio::task::JoinHandle<()> {
+        let pen_rx = conn.pen();
+        let pen_tx = self.pen.clone();
+        tokio::spawn(async move {
+            while let Ok(batch) = pen_rx.recv().await {
+                let touches = batch.samples.iter().any(|s| s.state == PenState::Contact);
+                let in_use = crate::idle::counts_as_use(&batch.samples);
+                // The batch goes first: noting the touch can wait.
+                if pen_tx
+                    .send(PenInput::Session(pen, Input::Batch(batch)))
+                    .is_err()
+                {
+                    break;
+                }
+                if in_use {
+                    activity.used(crate::clock::now_us());
+                }
+                if touches {
+                    last_pen.touched();
+                }
+            }
+        })
+    }
+
     /// Starts the session's picture of `region` and the task sending it.
     fn start_video(
         &self,
@@ -1323,9 +1332,9 @@ impl Host {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VideoChunk>(VIDEO_QUEUE);
         let client_max = session.client_max;
         session.video_out = Some((tx, client_max));
-        // Without a picture now (capture failed, or the main display is
-        // another session's) the stream still opens: the picture starts
-        // when the tablet chooses another display.
+        // Without a picture now (capture failed) the stream still opens:
+        // the picture starts when capture works again, or when the tablet
+        // chooses another display.
         self.restart_video(session, region);
         let conn = conn.clone();
         tokio::spawn(async move {
@@ -1349,23 +1358,21 @@ impl Host {
             return;
         };
         let problems = self.problems.for_session(session.pen);
-        if !self.claim_capture(session.pen, session.capture_on) {
-            tracing::warn!(
-                "another tablet shows the main display, which only one tablet can show here so far: no picture"
-            );
-            return;
-        }
         // Opening capture can take a while (macOS asks the system for the
         // display's stream).
         let pipeline = blocking(|| match self.capture.get() {
-            Some(make) => VideoPipeline::start_with(
-                make(session.capture_on),
-                None,
-                region,
-                *client_max,
-                out.clone(),
-                &problems,
-            ),
+            Some(make) => make(session.capture_on)
+                .map_err(anyhow::Error::from)
+                .and_then(|source| {
+                    VideoPipeline::start_with(
+                        source,
+                        None,
+                        region,
+                        *client_max,
+                        out.clone(),
+                        &problems,
+                    )
+                }),
             None => VideoPipeline::start(
                 session.capture_on,
                 region,
@@ -1375,7 +1382,10 @@ impl Host {
             ),
         });
         match pipeline {
-            Ok(p) => session.video = Some(p),
+            Ok(p) => {
+                p.pace_by(Arc::clone(&session.activity));
+                session.video = Some(p);
+            }
             Err(e) => {
                 tracing::warn!("screen streaming unavailable: {e:#}");
                 problems.capture_failed(&e);
@@ -1388,35 +1398,6 @@ impl Host {
     fn stop_video(session: &mut SessionState) {
         if let Some(video) = session.video.take() {
             blocking(|| drop(video));
-        }
-    }
-
-    /// Whether session `pen` may capture `display` (`None`: the main one):
-    /// always, except the main display where only one session may
-    /// ([`one_main_stream`]). Taking another display gives the main one
-    /// back.
-    fn claim_capture(&self, pen: SessionId, display: Option<u64>) -> bool {
-        let mut main = self
-            .main_stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let one = one_main_stream();
-        #[cfg(test)]
-        let one = one
-            || self
-                .main_stream_limited
-                .load(std::sync::atomic::Ordering::Relaxed);
-        claim_main_stream(&mut main, one, pen, display)
-    }
-
-    /// Session `pen` ended: another may capture the main display.
-    fn release_main_stream(&self, pen: SessionId) {
-        let mut main = self
-            .main_stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *main == Some(pen) {
-            *main = None;
         }
     }
 
@@ -1560,8 +1541,8 @@ impl Host {
 
     /// A session starts while the tablet should be an extra display
     /// (`--extend`, or it was one in its last session): make it one again,
-    /// unless another tablet in session is the extra screen. Returns
-    /// whether it became one.
+    /// unless that takes an extra screen from another tablet in session.
+    /// Returns whether it became one.
     fn restore_extra_display(&self, session: &mut SessionState) -> bool {
         let displays = self.displays();
         let owner = session.owner;
@@ -1569,7 +1550,9 @@ impl Host {
             return false;
         }
         if displays.extra_taken(owner) {
-            tracing::info!("another tablet is the extra screen, this one shows a display");
+            tracing::info!(
+                "every extra screen is another tablet's in session, this one shows a display"
+            );
             return false;
         }
         // One left from the last session keeps its shape: the drawing
@@ -1778,14 +1761,10 @@ impl Host {
         tracing::info!(name = %chosen.name, bounds = ?chosen.bounds, "tablet chose a display");
         let extend = chosen.name == crate::platform::EXTRA_NAME;
         displays.set_extend_wanted(owner, extend);
-        // Capture stops first: it may be running on the extra display, or
-        // on a main display of one stream that another tablet may take now.
+        // Capture stops first: it may be running on the extra display.
         Self::stop_video(session);
         if !extend {
             blocking(|| displays.stop_extending(owner));
-        }
-        if !chosen.primary {
-            self.release_main_stream(session.pen);
         }
         // The other tablets follow the change now, not after this one's
         // capture has started again.
@@ -1797,9 +1776,8 @@ impl Host {
     /// Another session changed the displays or ended: if this tablet's
     /// display was taken (another tablet took its extra screen) or is gone,
     /// it moves to the main display, and the session goes on there.
-    /// Otherwise a session without a picture tries again (the main
-    /// display's one stream may be free now), and the menu is sent again
-    /// if it changed.
+    /// Otherwise a session without a picture tries again (its capture may
+    /// work now), and the menu is sent again if it changed.
     async fn follow_displays(
         &self,
         ctl: &mut ib_transport::Control,
@@ -1880,6 +1858,27 @@ impl Host {
         }
     }
 
+    /// Asks the pen thread to tell session `pen` of tablet `owner` whether
+    /// the pen is on another tablet, through the session's commands. The
+    /// pen thread holds only a weak sender, so the session still ends when
+    /// the host drops its own.
+    fn watch_pen(&self, owner: Owner, pen: SessionId) {
+        let Some(commands) = self
+            .sessions()
+            .get(&owner)
+            .filter(|e| e.pen == pen)
+            .map(|e| e.commands.downgrade())
+        else {
+            return;
+        };
+        let watch = PenWatch(Box::new(move |elsewhere| {
+            if let Some(commands) = commands.upgrade() {
+                let _ = commands.send(Command::PenElsewhere(elsewhere));
+            }
+        }));
+        self.to_pen(pen, Input::WatchPen(watch));
+    }
+
     /// Picks the region of `display` (its bounds) for the tablet's current
     /// viewport and tells both the pen thread and the tablet.
     async fn apply_viewport(
@@ -1912,6 +1911,30 @@ impl Host {
         Ok(())
     }
 
+    /// Carries out a command to the session (`None`: every sender is
+    /// gone). Returns why the session stops, if it does.
+    async fn obey(
+        &self,
+        ctl: &mut ib_transport::Control,
+        session: &mut SessionState,
+        command: Option<Command>,
+    ) -> anyhow::Result<Option<Stop>> {
+        match command {
+            Some(Command::DisplaysChanged) => self.follow_displays(ctl, session).await?,
+            Some(Command::PenElsewhere(elsewhere)) => {
+                tracing::debug!(
+                    elsewhere,
+                    "telling the tablet whether the pen is on another one"
+                );
+                ctl.send(&ControlMessage::PenElsewhere { elsewhere })
+                    .await?;
+            }
+            Some(Command::Stop(why)) => return Ok(Some(why)),
+            None => return Ok(Some(Stop::Replaced)),
+        }
+        Ok(None)
+    }
+
     /// Handles the tablet's messages until it leaves or a command stops the
     /// session; then returns why it was stopped.
     async fn control_loop(
@@ -1928,13 +1951,9 @@ impl Host {
             // raced, a half-sent message would break the stream.
             let msg = tokio::select! {
                 msg = ctl.recv() => msg?,
-                command = commands.recv() => match command {
-                    Some(Command::DisplaysChanged) => {
-                        self.follow_displays(ctl, session).await?;
-                        continue;
-                    }
-                    Some(Command::Stop(why)) => return Ok(Some(why)),
-                    None => return Ok(Some(Stop::Replaced)),
+                command = commands.recv() => match self.obey(ctl, session, command).await? {
+                    Some(why) => return Ok(Some(why)),
+                    None => continue,
                 },
             };
             match msg {
@@ -2037,19 +2056,18 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// How the pen reaches display `id`: whether it is the extra screen, and
-/// that screen's own input session (Linux portal). Looked up by the
-/// session, so the pen thread never waits for the display model. Waits for
-/// no reshape of the extra screen (see [`Displays::extra_input_sink`]).
+/// How the pen reaches display `id`: whether it is an extra screen (and
+/// which), that screen's own input session (Linux portal) and how long it
+/// lives (so the Linux sink frees its pen devices once it goes). Looked up
+/// by the session, so the pen thread never waits for the display model.
+/// Waits for no reshape of an extra screen (see
+/// [`Displays::extra_input_sink`]).
 fn display_route(displays: &Displays, id: u64) -> ib_inject::DisplayRoute {
-    let extra_screen = displays.is_extra(id);
+    let extra_screen = displays.extra_index(id);
     ib_inject::DisplayRoute {
         extra_screen,
-        own_input: if extra_screen {
-            displays.extra_input_sink()
-        } else {
-            None
-        },
+        own_input: extra_screen.and_then(|_| displays.extra_input_sink(id)),
+        alive: extra_screen.and_then(|_| displays.extra_alive(id)),
     }
 }
 
@@ -2061,34 +2079,6 @@ struct Started {
     /// The session, as the pen thread knows it.
     pen: SessionId,
     last_pen: Arc<PenUse>,
-}
-
-/// Whether session `pen` may capture `display` (`None`: the main one),
-/// `main` being the session that captures the main display where only one
-/// may (`one`). A session that takes another display gives the main one
-/// back.
-fn claim_main_stream(
-    main: &mut Option<SessionId>,
-    one: bool,
-    pen: SessionId,
-    display: Option<u64>,
-) -> bool {
-    if !one {
-        return true;
-    }
-    if display.is_some() {
-        if *main == Some(pen) {
-            *main = None;
-        }
-        return true;
-    }
-    match *main {
-        Some(holder) if holder != pen => false,
-        _ => {
-            *main = Some(pen);
-            true
-        }
-    }
 }
 
 impl crate::links::LinkHost for Host {
@@ -3135,7 +3125,7 @@ mod tests {
     /// streaming from a fake screen and the real pen thread (its arbiter)
     /// injecting into a [`Recording`].
     fn several_host(max: usize) -> (Arc<Host>, Identity, SocketAddr, Recording) {
-        several_host_capturing(max, Arc::new(|_| fake_screen()))
+        several_host_capturing(max, Arc::new(|_| Ok(fake_screen())))
     }
 
     /// [`several_host`] capturing through `capture`.
@@ -3184,6 +3174,18 @@ mod tests {
         tablet: &Identity,
         name: &str,
     ) -> (Connection, ib_transport::Control) {
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        connect_with_video_at(identity, addr, tablet, name, minor).await
+    }
+
+    /// [`connect_with_video`] with an app of protocol 0.`minor`.
+    async fn connect_with_video_at(
+        identity: &Identity,
+        addr: SocketAddr,
+        tablet: &Identity,
+        name: &str,
+        minor: u16,
+    ) -> (Connection, ib_transport::Control) {
         let endpoint = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
         let conn = within(endpoint.connect(addr, identity.fingerprint()))
             .await
@@ -3191,7 +3193,10 @@ mod tests {
         std::mem::forget(endpoint);
         let mut ctl = conn.open_control().await.unwrap();
         let hello = ib_protocol::ClientHello {
-            version: ib_protocol::PROTOCOL_VERSION,
+            version: ib_protocol::ProtocolVersion {
+                minor,
+                ..ib_protocol::PROTOCOL_VERSION
+            },
             device_name: name.into(),
             caps: Capabilities {
                 video_codecs: vec![VideoCodec::H264],
@@ -3279,6 +3284,222 @@ mod tests {
         );
     }
 
+    /// A small fake screen that changes every 10 ms.
+    struct BusyScreen(ib_capture::FakeScreenSource);
+
+    impl ib_capture::ScreenSource for BusyScreen {
+        fn name(&self) -> &'static str {
+            "busy fake"
+        }
+
+        fn displays(&self) -> Result<Vec<ib_capture::Display>, ib_capture::CaptureError> {
+            self.0.displays()
+        }
+
+        fn start(&mut self, region: Region) -> Result<(), ib_capture::CaptureError> {
+            self.0.start(region)
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<Option<ib_capture::Frame>, ib_capture::CaptureError> {
+            std::thread::sleep(timeout.min(std::time::Duration::from_millis(10)));
+            self.0.next_frame(std::time::Duration::ZERO)
+        }
+    }
+
+    /// One pen batch of a sample hovering at `x`.
+    fn hover_batch(seq: u32, t_us: u64, x: f32) -> ib_protocol::PenBatch {
+        ib_protocol::PenBatch {
+            seq,
+            samples: vec![ib_protocol::PenSample {
+                t_us,
+                x,
+                y: 0.5,
+                state: PenState::Hover,
+                ..ib_protocol::PenSample::default()
+            }],
+        }
+    }
+
+    /// When the frames of a session's picture were encoded, on the
+    /// host's clock, as they arrive.
+    fn encode_times(mut video: ib_transport::VideoReceiver) -> Arc<std::sync::Mutex<Vec<u64>>> {
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&times);
+        tokio::spawn(async move {
+            while let Ok(chunk) = video.recv().await {
+                seen.lock().unwrap().push(chunk.encode_done_t_us);
+            }
+        });
+        times
+    }
+
+    /// The shortest gap between the frames encoded from `from_us` to
+    /// `to_us`, and how many there were.
+    fn shortest_gap(times: &std::sync::Mutex<Vec<u64>>, from_us: u64, to_us: u64) -> (u64, usize) {
+        let times = times.lock().unwrap();
+        let within: Vec<u64> = times
+            .iter()
+            .copied()
+            .filter(|t| (from_us..to_us).contains(t))
+            .collect();
+        let shortest = within.windows(2).map(|w| w[1] - w[0]).min();
+        (shortest.unwrap_or(u64::MAX), within.len())
+    }
+
+    /// A tablet whose pen rests streams at 30 frames a second while the
+    /// other tablet's pen is in use, and at the full rate again from its
+    /// first hover. Alone it is never held back (ADR-0014, decision 8).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_tablet_streams_at_30_fps_while_the_other_draws() {
+        let ms = |n: u64| std::time::Duration::from_millis(n);
+        let busy: CaptureFactory = Arc::new(|_| {
+            Ok(Box::new(BusyScreen(
+                ib_capture::FakeScreenSource::default().frames_within(320, 200),
+            )))
+        });
+        let (host, identity, addr, _sink) = several_host_capturing(2, busy);
+        host.set_idle_after(ms(1_000));
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, _ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        in_session(&host, "Pad A").await;
+        let times = encode_times(within(conn_a.accept_video()).await.unwrap());
+        // 30 fps: at least this far apart (a tenth less, for rounding).
+        let capped = 1_000_000 / u64::from(crate::idle::IDLE_FPS) * 9 / 10;
+
+        // Alone, its pen rests for longer than the idle time: every frame.
+        let start = crate::clock::now_us();
+        tokio::time::sleep(ms(1_500)).await;
+        let (gap, frames) = shortest_gap(&times, start + 1_100_000, crate::clock::now_us());
+        assert!(
+            gap < capped,
+            "alone: {gap} µs apart at least, {frames} frames"
+        );
+
+        // The other tablet's pen hovers on and on.
+        let (conn_b, _ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        in_session(&host, "Pad B").await;
+        let pen_b = conn_b.pen();
+        let hovering = tokio::spawn(async move {
+            for seq in 1..=u32::MAX {
+                let _ = pen_b.send(&hover_batch(seq, u64::from(seq) * 20_000, 0.75));
+                tokio::time::sleep(ms(20)).await;
+            }
+        });
+        // A has rested for longer than the idle time, so it is idle as soon
+        // as B's first hover is noted (A's pen wasn't used). Every frame
+        // whose wait is decided after that is held back. The one frame that
+        // may already be on its way follows a frame encoded before `from`.
+        until(|| host.pen_activity.used_yet()).await;
+        let from = crate::clock::now_us();
+        tokio::time::sleep(ms(600)).await;
+        let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
+        assert!(
+            gap >= capped && frames >= 5,
+            "idle: {gap} µs apart at least, {frames} frames"
+        );
+
+        // Its own pen hovers once: every frame again.
+        // A few batches, as one datagram may be lost.
+        let from = crate::clock::now_us();
+        for seq in 1..=3 {
+            conn_a
+                .pen()
+                .send(&hover_batch(seq, u64::from(seq) * 1_000, 0.25))
+                .unwrap();
+            tokio::time::sleep(ms(20)).await;
+        }
+        tokio::time::sleep(ms(560)).await;
+        let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
+        assert!(
+            gap < capped,
+            "after its hover: {gap} µs apart at least, {frames} frames"
+        );
+        hovering.abort();
+    }
+
+    /// The `PenElsewhere` messages the tablet on `ctl` gets within `wait`,
+    /// skipping the others.
+    async fn pen_elsewhere_within(
+        ctl: &mut ib_transport::Control,
+        wait: std::time::Duration,
+    ) -> Vec<bool> {
+        let mut told = Vec::new();
+        let deadline = tokio::time::Instant::now() + wait;
+        while let Ok(Ok(msg)) = tokio::time::timeout_at(deadline, ctl.recv()).await {
+            if let ControlMessage::PenElsewhere { elsewhere } = msg {
+                told.push(elsewhere);
+            }
+        }
+        told
+    }
+
+    /// The next `PenElsewhere` message the tablet on `ctl` gets.
+    async fn next_pen_elsewhere(ctl: &mut ib_transport::Control) -> bool {
+        within(async {
+            loop {
+                if let ControlMessage::PenElsewhere { elsewhere } = ctl.recv().await.unwrap() {
+                    return elsewhere;
+                }
+            }
+        })
+        .await
+    }
+
+    /// The tablets of protocol 0.7 hear when the pen moves to another
+    /// tablet and back, an older app hears nothing, and the tablet drawing
+    /// isn't told anything while it keeps the pen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tablets_are_told_when_the_pen_is_on_another_tablet() {
+        let (host, identity, addr, sink) = several_host(3);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let old = paired_as(&host, &identity, addr, "Old pad").await;
+        let (conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        in_session(&host, "Pad A").await;
+        let (conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        in_session(&host, "Pad B").await;
+        let old_minor = ib_protocol::PEN_ELSEWHERE_MINOR - 1;
+        let (_conn_old, mut ctl_old) =
+            connect_with_video_at(&identity, addr, &old, "Old pad", old_minor).await;
+        in_session(&host, "Old pad").await;
+
+        // A takes the free pen and draws a stroke.
+        for (seq, t_us) in [(1, 1_000), (2, 2_000)] {
+            conn_a
+                .pen()
+                .send(&pen_batch(seq, t_us, 0.25, Some(0.3)))
+                .unwrap();
+        }
+        conn_a.pen().send(&pen_batch(3, 3_000, 0.25, None)).unwrap();
+        until(|| sink.pressures().contains(&0.3)).await;
+        assert!(next_pen_elsewhere(&mut ctl_b).await, "B: the pen is on A");
+
+        // B's pen takes it.
+        conn_b
+            .pen()
+            .send(&pen_batch(1, 7_200_000_000, 0.75, Some(0.7)))
+            .unwrap();
+        until(|| sink.pressures().contains(&0.7)).await;
+        assert!(!next_pen_elsewhere(&mut ctl_b).await, "B has the pen again");
+        assert!(next_pen_elsewhere(&mut ctl_a).await, "A: the pen is on B");
+
+        let quiet = std::time::Duration::from_millis(300);
+        let more = pen_elsewhere_within(&mut ctl_a, quiet).await;
+        assert!(
+            more.is_empty(),
+            "once per hand-over, not per sample: {more:?}"
+        );
+        let old = pen_elsewhere_within(&mut ctl_old, quiet).await;
+        assert!(
+            old.is_empty(),
+            "an app before 0.7 is never sent it: {old:?}"
+        );
+    }
+
     /// The size of [`SmallScreen`]'s frames.
     const SMALL_SCREEN: (u32, u32) = (300, 200);
 
@@ -3351,8 +3572,10 @@ mod tests {
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
         host.use_displays(crate::displays::tests::fake(&[]).0);
         host.use_capture(Arc::new(|_| {
-            Box::new(SmallScreen(ib_capture::FakeScreenSource::still_after(5)))
-                as Box<dyn ib_capture::ScreenSource>
+            Ok(
+                Box::new(SmallScreen(ib_capture::FakeScreenSource::still_after(5)))
+                    as Box<dyn ib_capture::ScreenSource>,
+            )
         }));
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));
@@ -3430,13 +3653,15 @@ mod tests {
             2,
             Arc::new(move |_| {
                 // The first capture (A's) fails, the others work.
-                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    Box::new(ib_capture::FakeScreenSource::unavailable(
-                        "no display connected",
-                    )) as Box<dyn ib_capture::ScreenSource>
-                } else {
-                    fake_screen()
-                }
+                Ok(
+                    if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Box::new(ib_capture::FakeScreenSource::unavailable(
+                            "no display connected",
+                        )) as Box<dyn ib_capture::ScreenSource>
+                    } else {
+                        fake_screen()
+                    },
+                )
             }),
         );
         let has_capture_problem = || host.problems().has(crate::ProblemKind::ScreenCapture);
@@ -3480,7 +3705,7 @@ mod tests {
                     entered.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = wait.recv_timeout(TEST_TIMEOUT);
                 }
-                fake_screen()
+                Ok(fake_screen())
             }),
         );
         let a = paired_as(&host, &identity, addr, "Pad A").await;
@@ -3637,8 +3862,12 @@ mod tests {
         renumber: crate::displays::tests::Renumber,
         /// Set: the next virtual display made waits.
         hold_create: crate::displays::tests::Hold,
+        /// How many virtual displays it can have at once (0: one).
+        screens: crate::displays::tests::Screens,
         /// While set, opening capture waits.
         hold_capture: Arc<std::sync::atomic::AtomicBool>,
+        /// Set: the main display can't be captured.
+        main_broken: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// A host of up to `max` sessions on a fake display model (a main
@@ -3671,11 +3900,18 @@ mod tests {
         host.use_displays(displays);
         let hold_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hold = hold_capture.clone();
-        host.use_capture(Arc::new(move |_| {
+        let main_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broken = main_broken.clone();
+        host.use_capture(Arc::new(move |display| {
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            fake_screen()
+            if display.is_none() && broken.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ib_capture::CaptureError::Unavailable(
+                    "no screen-sharing permission".into(),
+                ));
+            }
+            Ok(fake_screen())
         }));
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));
@@ -3684,7 +3920,9 @@ mod tests {
             refuse: switches.refuse,
             renumber: switches.renumber,
             hold_create: switches.hold,
+            screens: switches.screens,
             hold_capture,
+            main_broken,
         };
         (host, identity, addr, os)
     }
@@ -3983,6 +4221,99 @@ mod tests {
         assert_eq!(names(&host), ["Pad A", "Pad B"]);
     }
 
+    /// With an OS that makes two extra screens, two tablets are extra
+    /// screens at once: neither is moved for the other, each lists only
+    /// its own, and the one that leaves removes only its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tablets_are_extra_screens_at_once() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        os.screens.store(2, std::sync::atomic::Ordering::SeqCst);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        ctl_a
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        assert!(menu.iter().all(|d| d.name != crate::platform::EXTRA_NAME));
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+        let extras = menu
+            .iter()
+            .filter(|d| d.name == crate::platform::EXTRA_NAME)
+            .count();
+        assert_eq!(extras, 1, "B lists its own only: {menu:?}");
+
+        // A keeps its own: it is not moved.
+        let moved = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            wait_for(&mut ctl_a, displays_msg),
+        )
+        .await;
+        assert!(moved.is_err(), "{moved:?}");
+        let displays = host.displays();
+        let (fa, fb) = (a.fingerprint(), b.fingerprint());
+        let shown = (displays.chosen(fa), displays.chosen(fb));
+        assert!(shown.0.is_some_and(|id| displays.is_extra(id)));
+        assert!(shown.1.is_some_and(|id| displays.is_extra(id)));
+        assert_ne!(shown.0, shown.1);
+
+        ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
+        until(|| displays.extra_screen(fb).is_none()).await;
+        assert!(displays.extra_screen(fa).is_some());
+        assert!(displays.still_shows(fa, shown.0));
+        assert_eq!(names(&host), ["Pad A"]);
+    }
+
+    /// The pen's route to each extra screen is that screen's own: its
+    /// place, and its own input (Linux).
+    #[test]
+    fn each_extra_screen_has_its_own_pen_route() {
+        use std::sync::atomic::Ordering;
+        let (displays, os) = crate::displays::tests::fake(&[]);
+        os.screens.store(2, Ordering::SeqCst);
+        os.own_input.store(true, Ordering::SeqCst);
+        displays.set_session_limit(2);
+        let wanted = crate::platform::ExtraScreen {
+            viewport: (1920, 1200),
+            area: (1920, 1200),
+            picture: (1920, 1200),
+            sharp: false,
+            step: 0,
+        };
+        let extra_for = |owner| {
+            let index = displays.extend(owner, wanted, &|| {}).unwrap();
+            displays.switch(owner, index).unwrap().id
+        };
+        let a = extra_for(ib_transport::Fingerprint([1; 32]));
+        let b = extra_for(ib_transport::Fingerprint([2; 32]));
+
+        let at = ib_geometry::DesktopPoint { x: 1.0, y: 1.0 };
+        let sample = ib_protocol::PenSample::default();
+        for (id, place) in [(b, 1), (a, 0)] {
+            let route = display_route(displays, id);
+            assert_eq!(route.extra_screen, Some(place));
+            route.own_input.unwrap().emit(&sample, at).unwrap();
+        }
+        assert_eq!(*os.inputs.lock().unwrap(), [b, a]);
+        let main = display_route(displays, displays.all()[0].id);
+        assert!(main.extra_screen.is_none() && main.own_input.is_none());
+    }
+
     #[expect(clippy::needless_pass_by_value, reason = "the shape `wait_for` takes")]
     fn touch_msg(m: ControlMessage) -> Option<bool> {
         match m {
@@ -3991,90 +4322,132 @@ mod tests {
         }
     }
 
-    /// A session that gets its picture later (here a second tablet on a
-    /// main display of one stream, which then chooses another display)
-    /// sets up touch for the picture: real touch where the fingers are.
+    /// A session that gets its picture later (here a tablet whose main
+    /// display can't be captured, which then chooses another display) sets
+    /// up touch for the picture: real touch where the fingers are.
     #[tokio::test(flavor = "multi_thread")]
     async fn touch_follows_the_picture() {
-        let (host, identity, addr, _) = fake_display_host(2, &[(2, (1920, 1080))]);
-        host.limit_main_stream();
+        let (host, identity, addr, os) = fake_display_host(2, &[(2, (1920, 1080))]);
+        os.main_broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let a = paired_as(&host, &identity, addr, "Pad A").await;
-        let b = paired_as(&host, &identity, addr, "Pad B").await;
         let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
-        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has the picture");
-        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
-        assert!(!wait_for(&mut ctl_b, touch_msg).await, "B has none");
-
-        ctl_b
-            .send(&ControlMessage::SelectDisplay { index: 1 })
-            .await
-            .unwrap();
-        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has one now");
-    }
-
-    /// On a main display of one stream, a tablet that chooses another
-    /// display gives the main one to the tablet without a picture, which
-    /// is told before the first opens its new capture.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_main_display_given_up_goes_to_the_tablet_without_a_picture() {
-        let (host, identity, addr, _) = fake_display_host(2, &[(2, (1920, 1080))]);
-        host.limit_main_stream();
-        let a = paired_as(&host, &identity, addr, "Pad A").await;
-        let b = paired_as(&host, &identity, addr, "Pad B").await;
-        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
-        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has the picture");
-        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
-        assert!(!wait_for(&mut ctl_b, touch_msg).await, "B has none");
+        assert!(!wait_for(&mut ctl_a, touch_msg).await, "no picture");
 
         ctl_a
             .send(&ControlMessage::SelectDisplay { index: 1 })
             .await
             .unwrap();
-        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has it now");
-        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
-        assert_eq!(current, 1, "{menu:?}");
+        assert!(wait_for(&mut ctl_a, touch_msg).await, "a picture now");
     }
 
-    /// On a main display of one stream, a second tablet there gets the
-    /// picture once the first tablet leaves.
+    /// A tablet without a picture tries again when another tablet's
+    /// session ends: its capture may work now.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_main_display_freed_goes_to_the_tablet_without_a_picture() {
-        let (host, identity, addr, _) = fake_display_host(2, &[]);
-        host.limit_main_stream();
+    async fn a_tablet_without_a_picture_tries_again() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        os.main_broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let a = paired_as(&host, &identity, addr, "Pad A").await;
         let b = paired_as(&host, &identity, addr, "Pad B").await;
         let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
-        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has the picture");
-        let (conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
-        assert!(!wait_for(&mut ctl_b, touch_msg).await, "B has none");
+        assert!(!wait_for(&mut ctl_a, touch_msg).await, "no picture");
 
-        ctl_a.send(&ControlMessage::Goodbye).await.unwrap();
-        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has it now");
-        let mut video = within(conn_b.accept_video()).await.unwrap();
-        let first = within(video.recv()).await.unwrap();
-        assert_eq!(first.kind, ib_protocol::FrameKind::Key);
-        assert_eq!(names(&host), ["Pad B"]);
+        os.main_broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        assert!(wait_for(&mut ctl_b, touch_msg).await, "B has a picture");
+        ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
+        assert!(wait_for(&mut ctl_a, touch_msg).await, "A has one now");
+        assert_eq!(names(&host), ["Pad A"]);
     }
 
-    /// Where the main display is one stream for the process (Linux), one
-    /// session captures it at a time; on other displays any may. On macOS
-    /// and Windows every session may capture the main display.
-    #[test]
-    fn one_session_at_a_time_captures_a_main_display_of_one_stream() {
-        let (a, b) = (SessionId(1), SessionId(2));
-        let mut main = None;
-        assert!(claim_main_stream(&mut main, true, a, None));
-        assert!(claim_main_stream(&mut main, true, a, None), "again");
-        assert!(!claim_main_stream(&mut main, true, b, None));
-        assert!(claim_main_stream(&mut main, true, b, Some(7)));
-        // A moves to another display: B may have the main one.
-        assert!(claim_main_stream(&mut main, true, a, Some(8)));
-        assert!(claim_main_stream(&mut main, true, b, None));
-        assert_eq!(main, Some(b));
+    /// A fake screen that changes every 20 ms, as a desktop in use, and
+    /// counts the ones open in `live`.
+    struct Ticking {
+        screen: ib_capture::FakeScreenSource,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
-        let mut shared = None;
-        assert!(claim_main_stream(&mut shared, false, a, None));
-        assert!(claim_main_stream(&mut shared, false, b, None));
+    impl Drop for Ticking {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl ib_capture::ScreenSource for Ticking {
+        fn name(&self) -> &'static str {
+            "ticking fake"
+        }
+
+        fn displays(&self) -> Result<Vec<ib_capture::Display>, ib_capture::CaptureError> {
+            self.screen.displays()
+        }
+
+        fn start(&mut self, region: Region) -> Result<(), ib_capture::CaptureError> {
+            self.screen.start(region)
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<Option<ib_capture::Frame>, ib_capture::CaptureError> {
+            std::thread::sleep(timeout.min(std::time::Duration::from_millis(20)));
+            self.screen.next_frame(timeout)
+        }
+    }
+
+    /// Two tablets on the main display read one shared capture, as the
+    /// Wayland portal's one stream is read: both get pictures, one capture
+    /// is open at a time, and it closes once both have left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tablets_share_one_capture_of_the_main_display() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (opened, highest) = (Arc::clone(&live), Arc::clone(&most));
+        let shared = ib_capture::SharedSource::new("shared fake", move || {
+            let now = opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            highest.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(Ticking {
+                screen: ib_capture::FakeScreenSource::default().frames_within(320, 200),
+                live: Arc::clone(&opened),
+            }) as Box<dyn ib_capture::ScreenSource>)
+        });
+        let main = shared.clone();
+        let (host, identity, addr, _sink) = several_host_capturing(
+            2,
+            Arc::new(move |display| {
+                Ok(match display {
+                    None => Box::new(main.consumer()) as Box<dyn ib_capture::ScreenSource>,
+                    Some(_) => fake_screen(),
+                })
+            }),
+        );
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let mut videos = Vec::new();
+        for conn in [&conn_a, &conn_b] {
+            let mut video = within(conn.accept_video()).await.unwrap();
+            let first = within(video.recv()).await.unwrap();
+            assert_eq!(first.kind, ib_protocol::FrameKind::Key);
+            videos.push(video);
+        }
+        // Both go on getting frames from the one capture.
+        for video in &mut videos {
+            for _ in 0..3 {
+                within(video.recv()).await.unwrap();
+            }
+        }
+        assert_eq!(shared.consumers(), 2);
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        ctl_a.send(&ControlMessage::Goodbye).await.unwrap();
+        ctl_b.send(&ControlMessage::Goodbye).await.unwrap();
+        // The source is dropped after the hub's lock is let go, so it may
+        // still live a moment after the hub shows it closed.
+        until(|| !shared.is_open() && live.load(std::sync::atomic::Ordering::SeqCst) == 0).await;
     }
 
     /// With several tablets, one that takes the extra screen from the

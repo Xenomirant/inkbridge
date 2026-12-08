@@ -219,4 +219,13 @@ pub enum ControlMessage {
     TakenOver {
         by: String,
     },
+    /// Host → client (protocol 0.7+): whether the computer's one pen is on
+    /// another tablet (`elsewhere`), so this tablet's strokes don't land
+    /// until its pen takes it back, and the tablet draws no local ink. Sent
+    /// when the pen moves to another tablet and when it comes back or is
+    /// free, not with every sample; a session starts with `false`. Only sent
+    /// to clients of 0.7 or later.
+    PenElsewhere {
+        elsewhere: bool,
+    },
 }

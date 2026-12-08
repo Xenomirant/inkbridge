@@ -51,22 +51,39 @@ pub mod uinput_ids {
     pub const TOUCH: u16 = 0x0002;
     pub const KEYBOARD: u16 = 0x0003;
     pub const SCROLL: u16 = 0x0004;
-    /// The pen and touchscreen on the extra screen. A set of its own stays
-    /// mapped to that monitor, so the pen moving between the displays
-    /// needs no new mapping.
-    pub const EXTRA_PEN: u16 = 0x0005;
-    pub const EXTRA_TOUCH: u16 = 0x0006;
+    /// How many extra screens can have a pen and touchscreen of their own.
+    pub const EXTRA_SCREENS: usize = 8;
+
+    /// The pen and touchscreen product ids of the extra screen at `place`
+    /// (its [`DisplayRoute::extra_screen`](crate::DisplayRoute)): `0005`
+    /// and `0006` at place 0, then the next two per place. Each extra
+    /// screen has a set of its own, mapped to its monitor, so the pen
+    /// moving between the displays needs no new mapping. `None` from
+    /// [`EXTRA_SCREENS`] on.
+    pub fn extra_pair(place: usize) -> Option<(u16, u16)> {
+        if place >= EXTRA_SCREENS {
+            return None;
+        }
+        let pen = 0x0005 + 2 * u16::try_from(place).ok()?;
+        Some((pen, pen + 1))
+    }
 }
 
 /// How input reaches a display, as the host knows it. See
 /// [`PenSink::describe_display`].
 #[derive(Default)]
 pub struct DisplayRoute {
-    /// The display is the host's extra screen (a virtual monitor it made).
-    pub extra_screen: bool,
+    /// The display is one of the host's extra screens (a virtual monitor
+    /// it made, one per tablet): its place among them, from 0. Two extra
+    /// screens that exist at once have different places, so a backend can
+    /// keep input devices per place.
+    pub extra_screen: Option<usize>,
     /// The display's own input backend, when input has to go through one
     /// (Linux: the portal session of the virtual monitor).
     pub own_input: Option<Box<dyn PenSink>>,
+    /// For an extra screen: upgrades while the screen exists. Once it
+    /// can't, a backend may free what it keeps for that screen.
+    pub alive: Option<std::sync::Weak<()>>,
 }
 
 impl std::fmt::Debug for DisplayRoute {
@@ -74,6 +91,7 @@ impl std::fmt::Debug for DisplayRoute {
         f.debug_struct("DisplayRoute")
             .field("extra_screen", &self.extra_screen)
             .field("own_input", &self.own_input.as_ref().map(|s| s.name()))
+            .field("alive", &self.alive.as_ref().map(|a| a.strong_count() > 0))
             .finish()
     }
 }
@@ -312,5 +330,32 @@ impl KeySink for FakePenSink {
     fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<(), InjectError> {
         self.keys.push((key, modifiers));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uinput_ids;
+
+    /// Each extra screen's pen and touchscreen have ids of their own, apart
+    /// from the main devices' and from every other extra screen's, and
+    /// place 0 keeps the ids of the one extra screen before.
+    #[test]
+    fn each_extra_screen_has_its_own_product_ids() {
+        assert_eq!(uinput_ids::extra_pair(0), Some((0x0005, 0x0006)));
+        let mut seen = vec![
+            uinput_ids::PEN,
+            uinput_ids::TOUCH,
+            uinput_ids::KEYBOARD,
+            uinput_ids::SCROLL,
+        ];
+        for place in 0..uinput_ids::EXTRA_SCREENS {
+            let (pen, touch) = uinput_ids::extra_pair(place).unwrap();
+            for id in [pen, touch] {
+                assert!(!seen.contains(&id), "{id:04x} at place {place}");
+                seen.push(id);
+            }
+        }
+        assert_eq!(uinput_ids::extra_pair(uinput_ids::EXTRA_SCREENS), None);
     }
 }

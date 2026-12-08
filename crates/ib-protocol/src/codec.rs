@@ -164,6 +164,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pen_elsewhere_round_trips() {
+        for elsewhere in [true, false] {
+            let msg = ControlMessage::PenElsewhere { elsewhere };
+            let bytes = encode(&msg).unwrap();
+            assert_eq!(decode::<ControlMessage>(&bytes).unwrap(), msg);
+        }
+    }
+
     /// postcard tags enum variants by position: messages that older peers
     /// know must keep their bytes, and new messages go after them. An
     /// older peer then fails only on a message it was never meant to get
@@ -189,6 +198,11 @@ mod tests {
         assert_eq!(tag(&ControlMessage::InUse { by: String::new() }), 23);
         assert_eq!(tag(&ControlMessage::TakeOver), 24);
         assert_eq!(tag(&ControlMessage::TakenOver { by: String::new() }), 25);
+        assert_eq!(
+            encode(&ControlMessage::PenElsewhere { elsewhere: true }).unwrap(),
+            [26, 1],
+            "protocol 0.7 adds PenElsewhere after the messages of 0.6"
+        );
     }
 
     /// A full batch must fit in a single QUIC datagram (conservative 1200 B).
