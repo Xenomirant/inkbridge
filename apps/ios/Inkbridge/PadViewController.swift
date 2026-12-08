@@ -375,11 +375,11 @@ extension PadViewController {
     /// Turns one-finger touch over if `toggle`; the Touch button is tinted while it is on.
     private func showTouchChoice(toggle: Bool = false) {
         guard let client = model?.client else { return }
-        let enabled = client.fingerTouch() != toggle
         if toggle {
-            try? client.setFingerTouch(on: enabled)
-            input.setFingerTouch(on: enabled)
+            try? client.setFingerTouch(on: !client.fingerTouch())
+            input.setFingerTouch(on: client.fingerTouch()) // what was saved
         }
+        let enabled = client.fingerTouch()
         touchButton.tintColor = enabled ? view.tintColor : .secondaryLabel
     }
 
