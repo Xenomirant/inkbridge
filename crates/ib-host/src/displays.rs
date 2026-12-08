@@ -18,7 +18,7 @@
 //! tablet's extra screen is never taken by another. Only when every one is
 //! in use does a tablet that asks take one: that of a tablet not in
 //! session first, else the one held longest, and the tablet that had it
-//! shows the main display.
+//! shows the main display. That rule is provisional (see `State::to_take`).
 
 mod memory;
 
@@ -433,8 +433,8 @@ impl State {
     /// The slot for `owner`'s request among the first `capacity`: the one
     /// of its screen or of its request in flight, else a free one (one
     /// whose last screen is gone from the OS first, see `going`), else the
-    /// one to take from another tablet (returned too): of a tablet not in
-    /// session first, else the one held longest.
+    /// one to take from another tablet (returned too, see
+    /// [`to_take`](Self::to_take)).
     fn pick(
         &self,
         owner: Owner,
@@ -453,6 +453,17 @@ impl State {
         {
             return (free, None);
         }
+        self.to_take(capacity)
+    }
+
+    /// When every one of the first `capacity` slots is in use, the one a
+    /// tablet that asks takes, and the tablet that has it: of a tablet not
+    /// in session first, else the one held longest.
+    ///
+    /// Provisional: ADR-0014 doesn't decide this rule, and the maintainer
+    /// has not chosen it yet (taking by decision 2's "pen used longest
+    /// ago", or not taking at all, are the alternatives).
+    fn to_take(&self, capacity: usize) -> (usize, Option<Owner>) {
         (0..capacity)
             .filter_map(|s| self.holder(s).map(|(o, since)| (s, o, since)))
             .min_by_key(|&(_, o, since)| (self.in_session(o), since))
