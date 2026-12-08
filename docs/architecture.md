@@ -155,6 +155,10 @@ screen, with its own input on Linux) when it starts showing it, so hand-over loo
 starts no process. On Linux with uinput the extra screen has its own pen and touchscreen devices,
 mapped once by GNOME, so switching displays is switching devices. A session that leaves releases the sink only if it held the
 pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
+A session of a tablet of protocol 0.7 or later watches the pen: after the input that moved the pen
+is handled, the pen thread tells each watching session whether another session holds it, and the
+session sends the tablet `PenElsewhere` (`docs/protocol.md`). That happens only when it changes for
+that session, so the holder's samples cost nothing more.
 
 ### 5.6 Geometry (`ib-geometry`)
 Normalised tablet coordinates → streamed region → desktop global coordinates, handling multi-monitor layouts, DPI scaling, rotation and letterboxing. Pure functions, exhaustively unit/property tested.
