@@ -3289,6 +3289,8 @@ mod tests {
         plugged: crate::displays::tests::Live,
         /// Set: virtual displays are refused.
         refuse: crate::displays::tests::Refuse,
+        /// Set: a reshaped virtual display gets a new id.
+        renumber: crate::displays::tests::Renumber,
         /// While set, opening capture waits.
         hold_capture: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -3319,7 +3321,7 @@ mod tests {
         let (pen, pen_rx) = std::sync::mpsc::channel();
         std::mem::forget(pen_rx); // nobody reads the pen in these tests
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
-        let (displays, plugged, refuse) = crate::displays::tests::fake(plugged);
+        let (displays, switches) = crate::displays::tests::fake(plugged);
         host.use_displays(displays);
         let hold_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hold = hold_capture.clone();
@@ -3333,8 +3335,9 @@ mod tests {
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));
         let os = FakeOs {
-            plugged,
-            refuse,
+            plugged: switches.plugged,
+            refuse: switches.refuse,
+            renumber: switches.renumber,
             hold_capture,
         };
         (host, identity, addr, os)
@@ -3501,6 +3504,50 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
         assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+    }
+
+    /// B takes A's extra screen and the OS numbers it anew as it reshapes
+    /// it (Windows' driver restarts): B shows it as its extra screen, and
+    /// it stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_renumbered_extra_screen_stays_the_takers_extra_screen() {
+        let (host, identity, addr, os) = fake_display_host(2, &[]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let (_conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (menu, _) = wait_for(&mut ctl_a, displays_msg).await;
+        ctl_a
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(menu[usize::from(current)].name, crate::platform::EXTRA_NAME);
+
+        let (_conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        let (menu, _) = wait_for(&mut ctl_b, displays_msg).await;
+        os.renumber.store(true, std::sync::atomic::Ordering::SeqCst);
+        ctl_b
+            .send(&ControlMessage::SelectDisplay {
+                index: extra_offer(&menu),
+            })
+            .await
+            .unwrap();
+        let (menu, current) = wait_for(&mut ctl_b, displays_msg).await;
+        assert_eq!(
+            menu[usize::from(current)].name,
+            crate::platform::EXTRA_NAME,
+            "{menu:?}"
+        );
+        let (menu, current) = wait_for(&mut ctl_a, displays_msg).await;
+        assert_eq!(current, 0, "{menu:?}");
+        let displays = host.displays();
+        assert!(displays.extend_wanted(b.fingerprint()));
+        assert!(
+            displays.extra_screen(b.fingerprint()).is_some(),
+            "not removed"
+        );
     }
 
     /// B asks for A's extra screen as the other kind, and the OS fails to

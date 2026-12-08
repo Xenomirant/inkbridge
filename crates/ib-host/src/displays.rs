@@ -707,9 +707,18 @@ impl Displays {
             Some(e) if Arc::ptr_eq(&e.screen, screen) => {
                 e.listing = listing;
                 e.made_for = wanted;
+                // Handed over while the old id is kept: the tablet losing
+                // the screen is found showing it by that id.
                 state.hand_over(owner);
                 if let Some(e) = state.extra.as_mut() {
+                    // Windows may give it another number when its driver
+                    // restarts for a new shape.
+                    let old = std::mem::replace(&mut e.id, id);
                     e.owner = owner;
+                    let choice = state.choice(owner);
+                    if old != id && choice.chosen == Some(old) {
+                        choice.chosen = Some(id);
+                    }
                 }
                 None
             }
@@ -1116,6 +1125,7 @@ pub(crate) mod tests {
         plugged: Live,
         refuse: Refuse,
         hold: Hold,
+        renumber: Renumber,
     }
 
     /// Set: the next virtual display the fake OS makes waits, as GNOME's
@@ -1126,10 +1136,15 @@ pub(crate) mod tests {
     /// Set: the fake OS refuses to make or reshape a virtual display.
     pub(crate) type Refuse = Arc<AtomicBool>;
 
+    /// Set: a virtual display the fake OS reshapes gets a new id, as
+    /// Windows may give it when its driver restarts.
+    pub(crate) type Renumber = Arc<AtomicBool>;
+
     struct FakeScreen {
         id: u64,
         live: Live,
         refuse: Refuse,
+        renumber: Renumber,
     }
 
     impl VirtualScreen for FakeScreen {
@@ -1138,6 +1153,11 @@ pub(crate) mod tests {
         }
         fn reshape(&mut self, wanted: &ExtraScreen) -> anyhow::Result<bool> {
             anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
+            let id = if self.renumber.load(Ordering::SeqCst) {
+                self.id + 1000
+            } else {
+                self.id
+            };
             for d in self
                 .live
                 .lock()
@@ -1145,8 +1165,9 @@ pub(crate) mod tests {
                 .iter_mut()
                 .filter(|d| d.0 == self.id)
             {
-                d.1 = wanted.area;
+                *d = (id, wanted.area);
             }
+            self.id = id;
             Ok(true)
         }
     }
@@ -1204,6 +1225,7 @@ pub(crate) mod tests {
                 id,
                 live: self.live.clone(),
                 refuse: self.refuse.clone(),
+                renumber: self.renumber.clone(),
             }))
         }
     }
@@ -1225,24 +1247,34 @@ pub(crate) mod tests {
     /// A second real display, plugged in.
     const SECOND: u64 = 2;
 
+    /// How the server's tests steer the fake OS.
+    pub(crate) struct Switches {
+        /// The real displays plugged in besides the main one.
+        pub(crate) plugged: Live,
+        /// Set: virtual displays are refused.
+        pub(crate) refuse: Refuse,
+        /// Set: a reshaped virtual display gets a new id.
+        pub(crate) renumber: Renumber,
+    }
+
     /// The display model over a fake OS (for the server's tests): a main
     /// display of 3000x2000, the real displays plugged in as the returned
-    /// list says (`plugged` at first), and virtual displays that show up at
-    /// once.
-    /// Also returns the switch that makes the fake OS refuse virtual
-    /// displays.
-    pub(crate) fn fake(plugged: &[(u64, (u32, u32))]) -> (&'static Displays, Live, Refuse) {
+    /// switches say (`plugged` at first), and virtual displays that show up
+    /// at once.
+    pub(crate) fn fake(plugged: &[(u64, (u32, u32))]) -> (&'static Displays, Switches) {
         let fake = Fake::default();
         fake.plugged.lock().unwrap().extend_from_slice(plugged);
-        let handle = fake.plugged.clone();
-        let refuse = fake.refuse.clone();
+        let switches = Switches {
+            plugged: fake.plugged.clone(),
+            refuse: fake.refuse.clone(),
+            renumber: fake.renumber.clone(),
+        };
         (
             Box::leak(Box::new(Displays::new(
                 Box::new(fake),
                 Duration::from_millis(50),
             ))),
-            handle,
-            refuse,
+            switches,
         )
     }
 
@@ -1456,6 +1488,40 @@ pub(crate) mod tests {
         // A leaving doesn't remove B's extra screen.
         d.stop_extending(A);
         assert!(d.extra_screen(B).is_some());
+    }
+
+    /// Windows may number the extra screen anew when it reshapes it (its
+    /// driver restarts for a new shape): the model follows, for the tablet
+    /// taking it and for the tablet rotating it.
+    #[test]
+    fn a_reshape_that_renumbers_the_extra_screen_is_followed() {
+        let fake = Fake::default();
+        let renumber = fake.renumber.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false)).unwrap();
+        let old = d.switch(A, index).unwrap().id;
+        renumber.store(true, Ordering::SeqCst);
+
+        let index = d.extend(B, wanted((2560, 1600), false)).unwrap();
+        let taken = d.switch(B, index).unwrap();
+        assert_ne!(taken.id, old);
+        assert_eq!(taken.name, EXTRA_NAME);
+        assert!(d.is_extra(taken.id) && !d.is_extra(old));
+        assert!(d.still_shows(B, Some(taken.id)));
+        assert!(!d.still_shows(A, Some(old)) && d.still_shows(A, None));
+
+        // B rotates: its choice follows the new number at once.
+        let index = d.extend(B, wanted((1600, 2560), false)).unwrap();
+        let rotated = &d.for_tablet(B)[index];
+        assert_ne!(rotated.id, taken.id);
+        assert_eq!(rotated.name, EXTRA_NAME);
+        assert_eq!(d.chosen(B), Some(rotated.id));
+        assert!(d.still_shows(B, Some(rotated.id)));
     }
 
     /// B asks for A's extra screen and the OS refuses. A reshape that

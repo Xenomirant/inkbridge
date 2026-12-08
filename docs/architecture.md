@@ -104,7 +104,8 @@ inkbridge/
   display, extra-screen kind and size step, and extra-screen grace. It starts on the display it
   showed last (kept in `displays.txt` in the config folder), or on the main display if that one is
   gone or another tablet in session shows it. There is one extra screen, and the tablet that asked
-  for it last has it. It changes hands once it was reshaped or made for that tablet. A new kind
+  for it last has it. It changes hands once it was reshaped or made for that tablet. A reshape may
+  give it another id (Windows' driver restarts for a new shape), and the model takes that id. A new kind
   needs a new screen, so the old one goes first, and if making the new one fails, neither tablet
   has it. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
   choice. When one session changes the displays (right after the model changed, also when taking
