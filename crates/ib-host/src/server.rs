@@ -3488,15 +3488,15 @@ mod tests {
         assert!(next_pen_elsewhere(&mut ctl_a).await, "A: the pen is on B");
 
         let quiet = std::time::Duration::from_millis(300);
-        assert_eq!(
-            pen_elsewhere_within(&mut ctl_a, quiet).await,
-            [],
-            "once per hand-over, not per sample"
+        let more = pen_elsewhere_within(&mut ctl_a, quiet).await;
+        assert!(
+            more.is_empty(),
+            "once per hand-over, not per sample: {more:?}"
         );
-        assert_eq!(
-            pen_elsewhere_within(&mut ctl_old, quiet).await,
-            [],
-            "an app before 0.7 is never sent it"
+        let old = pen_elsewhere_within(&mut ctl_old, quiet).await;
+        assert!(
+            old.is_empty(),
+            "an app before 0.7 is never sent it: {old:?}"
         );
     }
 
