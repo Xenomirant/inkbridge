@@ -364,7 +364,9 @@ extension PadViewController {
     private func displayMenu() -> [UIMenuElement] {
         session.displays().enumerated().map { index, display in
             UIAction(title: PadLine.title(of: display), state: display.current ? .on : .off) { [weak self] _ in
-                guard let self, !display.current else { return }
+                // Also the display shown: the computer then starts its
+                // picture again, which brings back one that stopped.
+                guard let self else { return }
                 try? self.session.selectDisplay(index: UInt32(index))
             }
         }

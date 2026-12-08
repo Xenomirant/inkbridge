@@ -379,10 +379,12 @@ class PadActivity : ComponentActivity() {
         displayDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Show which screen?")
             .setSingleChoiceItems(names, displays.indexOfFirst { it.current }) { dialog, which ->
-                if (!displays[which].current) {
-                    pad.clearInk()
-                    runCatching { session.selectDisplay(which.toUInt()) }
-                }
+                DisplayChoice.choose(
+                    which,
+                    shown = displays[which].current,
+                    select = { runCatching { session.selectDisplay(it) } },
+                    clearInk = { pad.clearInk() }
+                )
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
