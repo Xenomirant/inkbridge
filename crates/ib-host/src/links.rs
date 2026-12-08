@@ -197,7 +197,7 @@ impl<K: std::hash::Hash + Eq + Copy> CableNotes<K> {
     }
 
     /// Whether `device` is in an episode of refusing this host.
-    #[cfg(test)]
+    #[cfg(all(test, unix))] // its test needs a unix socket
     pub(crate) fn waiting(&self, device: K) -> bool {
         self.notes
             .lock()
@@ -377,7 +377,7 @@ impl UsbmuxLink {
     pub const IPAD_PORT: u16 = crate::usbmux::IPAD_PORT;
 
     /// Whether the iPad with usbmuxd's id `device` refuses this host.
-    #[cfg(test)]
+    #[cfg(all(test, unix))] // its test needs a unix socket
     pub(crate) fn waiting(&self, device: u64) -> bool {
         self.notes.waiting(device)
     }
