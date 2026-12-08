@@ -45,8 +45,13 @@ fn bind_dual_stack(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let mut taken = None;
     for _ in 0..BIND_ATTEMPTS {
         let ipv4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
-        let port = bind_udp_as_is(ipv4)?.local_addr()?.port();
-        match bind_udp_as_is(SocketAddr::new(addr.ip(), port)) {
+        // Held until the dual-stack bind is done: dropped earlier, another
+        // IPv4 socket could get the port in between.
+        let reserved = bind_udp_as_is(ipv4)?;
+        let port = reserved.local_addr()?.port();
+        let bound = bind_udp_as_is(SocketAddr::new(addr.ip(), port));
+        drop(reserved);
+        match bound {
             // Taken in between, over IPv6: try another.
             Err(e) if addr.port() == 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
                 taken = Some(e);
