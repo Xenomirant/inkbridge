@@ -241,18 +241,21 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         val i = StylusMapper.stylusIndex(ev)
         if (i < 0) return onFingers(ev)
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+        val action = ev.actionMasked
+        val contact = StylusMapper.contact(action, ev.actionIndex, i) ?: return true
+        val landed = action == MotionEvent.ACTION_DOWN ||
+            (action == MotionEvent.ACTION_POINTER_DOWN && ev.actionIndex == i)
+        if (landed) {
             onPenDown?.invoke()
             requestUnbufferedDispatch(ev) // full sample rate, no 60 Hz batching
         }
-        val contact = when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> PenContact.CONTACT
-            MotionEvent.ACTION_UP -> PenContact.HOVER
-            MotionEvent.ACTION_CANCEL -> PenContact.OUT_OF_RANGE
-            else -> return true
-        }
         // The core cancels any finger gesture when the pen touches.
         input.pen(StylusMapper.samples(ev, i, contact))
+        // Lifted: a pen that hovers sends its hover within the core's grace,
+        // one that never hovers says nothing more and is away after it.
+        val lifted = action == MotionEvent.ACTION_UP ||
+            (action == MotionEvent.ACTION_POINTER_UP && ev.actionIndex == i)
+        if (lifted) input.penAway()
         if (inkLayer != null) predictor.record(ev)
         drawLocal(ev, i, contact)
         drawPrediction(ev, i, contact)
