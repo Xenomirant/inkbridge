@@ -25,12 +25,23 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        # GitHub has few macOS runners: the macOS leg also checks the desktop
+        # app (the "Desktop app" job runs on the other systems), so a run
+        # waits for two macOS runners, not three.
+        include:
+          - os: macos-latest
+            desktop: true
+            workspaces: |-
+              . -> target
+              apps/desktop -> target
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the version; rustup installs it on first use.
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.workspaces || '. -> target' }}
       - name: Linux build packages (Wayland/PipeWire, VA-API)
         if: runner.os == 'Linux'
         run: |
@@ -45,13 +56,28 @@ jobs:
       - name: Clippy, X11-only Linux build
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --all-targets --no-default-features
+      # The desktop app's own checks (as in the "Desktop app" job); they run
+      # even when the workspace's fail, as they would in a job of their own.
+      - name: Desktop app, format
+        if: ${{ !cancelled() && matrix.desktop }}
+        working-directory: apps/desktop
+        run: cargo fmt --check
+      - name: Desktop app, clippy
+        if: ${{ !cancelled() && matrix.desktop }}
+        working-directory: apps/desktop
+        run: cargo clippy --all-targets
+      - name: Desktop app, test
+        if: ${{ !cancelled() && matrix.desktop }}
+        working-directory: apps/desktop
+        run: cargo test
 
   desktop:
     name: Desktop app (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS: in the "Rust (macos-latest)" job.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
