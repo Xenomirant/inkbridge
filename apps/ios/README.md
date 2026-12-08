@@ -18,3 +18,12 @@ open Inkbridge.xcodeproj
 In Xcode, pick your team under Signing & Capabilities (a free Apple ID works; the install then
 lasts 7 days), connect the iPad, turn on Developer Mode on it when asked (Settings > Privacy &
 Security), and run. Distribution is through GitHub only for now (`docs/plan.md`).
+
+## Tests
+Unit tests for the app's pure parts (`InkbridgeTests`) run in an iPad simulator, after
+`./build-core.sh` and `xcodegen`; CI runs them the same way:
+
+```sh
+./test.sh                                    # the first iPad simulator of the newest iOS
+INKBRIDGE_SIMULATOR="iPad (A16)" ./test.sh   # or a name or UDID from `xcrun simctl list`
+```

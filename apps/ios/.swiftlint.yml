@@ -1,6 +1,7 @@
 # SwiftLint on top of its default rules (CI: the "iPad app" job, --strict).
 included:
   - Inkbridge
+  - InkbridgeTests
 line_length:
   warning: 120
   error: 160

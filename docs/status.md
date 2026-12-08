@@ -234,6 +234,9 @@ Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:
   the app.
 - To check: the pen on the Mac, USB, first-connection delay (iPadOS asks for local-network access
   on the first connection), rotation.
+- Unit tests: `apps/ios/InkbridgeTests` (an XcodeGen target) cover the app's pure parts (the home
+  and pad texts, pressure, ink width, what typed text becomes). `apps/ios/test.sh` runs them in an
+  iPad simulator, locally and in CI.
 
 ## Shared client core (ADR-0010, 2026-12-04)
 Both tablet apps now use the core's `Client` (identity, paired computers, connecting by any link,
