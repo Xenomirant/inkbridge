@@ -178,7 +178,10 @@ the user's answer to its dialog), and of two requests at once the newer one wins
 (`server/admission.rs`), places an authenticated tablet: it starts beside the others while there is
 room, replaces its own session, takes over the session whose pen touched its screen longest ago if
 its user asked, and is told who is in session (`InUse`) or `Busy` otherwise. The cable links ask for
-the paired tablets not in session and for the tablets in session over Wi-Fi. `HostStatus::tablets`
+the paired tablets not in session and for the tablets in session over Wi-Fi. While sessions run
+they dial each device at most every 3 s, but when a paired tablet connects over the network they
+look at once and dial every device on the cable, so a tablet that holds that connection for its
+cable (§5.2) gets the cable within its head start. `HostStatus::tablets`
 lists the tablets in session, which the tray and the window show.
 
 ## 6. Permissions matrix (the "no scary setup" promise)

@@ -450,8 +450,12 @@ before the computer has dialled it on the cable, Wi-Fi is not held at all. A cab
 silent through the head start costs that wait once, then none until the computer dials it again.
 Cancel works during the wait. Tested in the core with fake cables and a host on two links: cable
 answering gives one session, over the cable; no cable means no wait; a silent cable means
-1.5 s once. Not yet tried on the devices. A host busy with another tablet dials the cable only
-every 3 s, so a take-over may still start on Wi-Fi and move to the cable.
+1.5 s once. Not yet tried on the devices.
+A host busy with another tablet dials a tablet on the cable at most every 3 s, so the head start
+caught only about half of the take-overs. Now the host's cable links look at once, unpaced, when a
+paired tablet connects over the network (`CableLink::hurry`): the held Wi-Fi connection loses to
+the cable within milliseconds on a host busy with another tablet (covered by
+`a_tablet_connecting_over_wifi_is_dialled_on_its_cable_at_once`).
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
