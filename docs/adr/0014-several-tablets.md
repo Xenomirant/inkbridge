@@ -176,7 +176,8 @@ Steps, each one approvable on its own:
 7. **Two extra screens.** Shared part done: the display model keeps an extra screen per tablet, up
    to `DisplayBackend::max_screens` and the session limit, and makes each for a `Slot` (place and
    tablet). A place has one screen at a time: a new one there waits until the last one is gone from
-   the OS. Per OS still to
+   the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use (built
+   for now: it takes that of a tablet not in session, else the one held longest). Per OS still to
    do: macOS: serial per tablet, and a guard against FB17797423 (restart the other capture after a
    virtual display comes or goes, check the first frame size). Windows: VDD count 2 at install, a
    monitor per tablet, migration for existing installs. Linux: a token file per

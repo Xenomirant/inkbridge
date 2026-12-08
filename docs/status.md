@@ -433,7 +433,8 @@ Within that number one tablet's screen is never taken by another. Each screen ha
 remembered choice and request: of two requests from the same tablet the newer wins, other tablets'
 screens are not touched, and a host stop drops every screen, also one being made. When every
 screen is in use, a tablet that asks takes one (that of a tablet not in session first, else the one
-held longest), and the tablet that had it is told and moves to the main display, as in step 4.
+held longest), and the tablet that had it is told and moves to the main display, as in step 4. This
+rule is provisional: the ADR does not decide it, and it awaits the maintainer's choice.
 Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
 The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
 sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
