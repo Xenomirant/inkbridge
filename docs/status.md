@@ -201,17 +201,22 @@ Still to do for M4:
   Foundation; pinned release and SHA-256, signature checked), rendering on the GPU of the main
   monitor, with the common tablet shapes; `--remove-virtual-display` undoes it. The driver has two
   monitors since 2026-12-08, one per tablet that is an extra screen at the same time (a count of 0
-  is invalid to it). The host **attaches** a free one to the desktop with the tablet's shape while
-  the tablet is an extra screen and **detaches** only that one otherwise (all of them at start-up,
-  and with `--detach-virtual-display` by hand). Adding a new shape needs `RELOAD_DRIVER`, and this
-  driver version's process crashes and is restarted by Windows then (Windows allows a few restarts
-  in a while), so the common shapes are written at install. A reload takes all monitors away for a
-  moment, so the host reloads only while no other tablet's extra screen is on the driver (otherwise
-  a new shape fails with a message until the other one closes). An install by an older version has
-  one monitor: the first extra screen raises it to two with one reload, which Windows logs once as
-  a crash of a user-mode driver, and the host's log says so. If that reload can't happen, the host
-  goes on with one monitor. Note: the driver's pipe accepts commands from
-  any local program. Checked: install on the PC, the ignored test
+  is invalid to it). The host **attaches** one that no other extra screen holds to the desktop with
+  the tablet's shape while the tablet is an extra screen and **detaches** only that one otherwise.
+  Windows may put a monitor on the desktop by itself (one that arrives after a reload or an
+  install), so the host keeps track of the monitors its extra screens hold and takes the others off
+  the desktop: before it places one, for 2 s after a reload or an install (the log says when they
+  came), at start-up, and with `--detach-virtual-display` by hand. Adding a new shape needs
+  `RELOAD_DRIVER`, and this driver version's process crashes and is restarted by Windows then
+  (Windows allows a few restarts in a while), so the common shapes and their turns are written at
+  install, and a new shape is added with its turn. A reload takes all monitors away for a moment, so
+  the host reloads only while no other tablet's extra screen holds a monitor (otherwise a new shape
+  fails with a message until the other one closes). An install by an older version has one monitor:
+  the first extra screen raises it to two with one reload, which Windows logs once as a crash of a
+  user-mode driver, and the host's log says so. If that reload can't happen, the host goes on with
+  one monitor. If Windows lists fewer monitors than the settings have, the host reloads once per
+  count (it notes the count next to the settings), not at every start. Note: the driver's pipe
+  accepts commands from any local program. Checked: install on the PC, the ignored test
   `a_virtual_monitor_appears_and_goes_away` (no crash), and on the tablet over USB: the sharp extra
   screen (1920x1088) with the pen, 30 ms screen latency. x64 only. Windows display scaling for the
   monitor is Windows' default (change it in Settings > Display; Windows remembers it).
@@ -455,13 +460,16 @@ monitor of the Virtual Display Driver, which is installed with two monitors. The
 a free monitor (its own by number first) and where it goes: the first right of the computer's
 monitors, the second left of them. Each touches only the computer's monitors, so one coming, going
 or turning never moves the other, as Windows closes gaps in the desktop by moving monitors.
-Dropping a screen detaches only its own monitor. The host changes the driver's monitors under one
-lock, so two screens made at once can't pick the same monitor. An older install is moved to two
-monitors by one reload, as above. The decisions (settings, the free monitor, the place) are
-platform-neutral functions in `ib-capture/src/vdd_settings.rs`, tested on every OS: an older
-install's settings, a new shape, settings already right, a retry for monitors that didn't come
-back, the free monitor, and the places. Not checked on Windows yet: two monitors of the driver at
-once, the migration's reload, and the ignored test `two_virtual_monitors_live_side_by_side`.
+Dropping a screen detaches only its own monitor. The host keeps the monitors its screens hold under
+one lock, so two screens made at once can't pick the same monitor, and a monitor Windows put on the
+desktop by itself counts as free. If showing a monitor fails, it is detached again. An older
+install is moved to two monitors by one reload, as above. The decisions (settings, the free monitor,
+the monitors to take off the desktop, the place) are platform-neutral functions in
+`ib-capture/src/vdd_settings.rs`, tested on every OS: an older install's settings, a new shape with
+its turn, settings already right, one retry per count for monitors that didn't come back, the free
+monitor (also one Windows attached), the strays, and the places. Not checked on Windows yet: two
+monitors of the driver at once, the migration's reload, and the ignored test
+`two_virtual_monitors_live_side_by_side`.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with

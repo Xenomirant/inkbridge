@@ -178,8 +178,9 @@ Steps, each one approvable on its own:
    tablet). A place has one screen at a time: a new one there waits until the last one is gone from
    the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use (built
    for now: it takes that of a tablet not in session, else the one held longest). Windows done:
-   two VDD monitors, one per tablet, placed right and left of the computer's monitors, and an older
-   install moved over by one reload (not yet checked on the PC). Per OS still to
+   two VDD monitors, one per tablet, placed right and left of the computer's monitors, held by the
+   host's extra screens rather than judged by being on the desktop, and an older install moved over
+   by one reload (not yet checked on the PC). Per OS still to
    do: macOS: serial per tablet, and a guard against FB17797423 (restart the other capture after a
    virtual display comes or goes, check the first frame size). Linux: a token file per
    tablet, and a uinput pen and touchscreen per extra screen with distinct product ids, cleaned up on

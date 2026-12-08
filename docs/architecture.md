@@ -113,9 +113,11 @@ inkbridge/
   place whose last screen is gone first. Within that number no tablet's screen is taken by another.
   When every one is in use, a tablet that asks takes one: that of a tablet not in session first,
   else the one held longest. It changes hands once it was reshaped or made for that tablet. The
-  Windows backend makes two, one per monitor of the Virtual Display Driver: the place picks a free
-  monitor and where it goes, the first right of the computer's monitors and the second left of
-  them, so one coming, going or turning never moves the other. The macOS and Linux backends make
+  Windows backend makes two, one per monitor of the Virtual Display Driver: the place picks a
+  monitor that no other extra screen holds and where it goes, the first right of the computer's
+  monitors and the second left of them, so one coming, going or turning never moves the other. The
+  host keeps track of which monitors its extra screens hold, as Windows may put one on the desktop
+  by itself, and takes such monitors off the desktop. The macOS and Linux backends make
   one so far, so there the newer request takes it. A reshape may give
   a screen another id (Windows' driver restarts for a new shape), and the model takes that id. A
   new kind needs a new screen, so the old one goes first, and if making the new one fails, the
