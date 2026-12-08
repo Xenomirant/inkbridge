@@ -105,6 +105,29 @@ impl SendHalf {
 }
 
 impl RecvHalf {
+    /// Reads what has arrived, at least one byte, into `buf` (not empty).
+    /// The end of the stream is an error, as within a frame. Cancel-safe:
+    /// nothing is read unless it returns.
+    pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        match self {
+            Self::Quic(r) => match r.read(buf).await {
+                Ok(Some(n)) => Ok(n),
+                Ok(None) => Err(quinn::ReadExactError::FinishedEarly(0).into()),
+                Err(e) => Err(quinn::ReadExactError::ReadError(e).into()),
+            },
+            Self::Tcp(r, closed) => {
+                closed
+                    .guard(async {
+                        match r.read(buf).await? {
+                            0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+                            n => Ok(n),
+                        }
+                    })
+                    .await
+            }
+        }
+    }
+
     pub(crate) async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
         match self {
             Self::Quic(r) => Ok(r.read_exact(buf).await?),

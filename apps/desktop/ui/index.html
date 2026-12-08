@@ -22,6 +22,8 @@
         <span id="status-title">Starting…</span>
       </div>
       <p class="muted" id="status-detail"></p>
+      <ul id="tablets" class="tablets" hidden></ul>
+      <ul id="problems" class="problems" hidden></ul>
     </section>
 
     <section class="card" id="pairing">
@@ -64,6 +66,16 @@
           <b>USB without tethering (adb)</b>
           <span class="muted small block">For a Mac, or when USB tethering is off. Needs Android's platform
           tools (adb) on this computer and USB debugging on the tablet.</span>
+        </span>
+      </label>
+
+      <label class="toggle">
+        <input type="checkbox" id="several-tablets">
+        <span>
+          <b>Several tablets at once</b>
+          <span class="muted small block">Two tablets stay connected, each with its own picture; the pen
+          that touches its screen draws. Off: a tablet you open takes over from the other. Without a
+          hardware video encoder the second tablet gets a smaller, slower picture.</span>
         </span>
       </label>
 

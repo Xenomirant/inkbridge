@@ -36,6 +36,9 @@ pub enum InkbridgeError {
     /// The app's own files (identity, paired computers, settings).
     #[error("Couldn't save the app's data ({0}).")]
     Storage(String),
+    /// The user stopped the attempt ([`crate::Attempt::cancel`]).
+    #[error("{0}")]
+    Cancelled(String),
 }
 
 impl InkbridgeError {
@@ -69,6 +72,11 @@ impl InkbridgeError {
         Self::Unreachable(format!(
             "Couldn't reach the computer{at}. Connect the tablet to the same network as the computer, or connect them with a USB cable."
         ))
+    }
+
+    /// The user stopped connecting.
+    pub(crate) fn cancelled() -> Self {
+        Self::Cancelled("Cancelled.".into())
     }
 
     /// Nothing answered on the USB cable.
@@ -204,6 +212,7 @@ mod tests {
             InkbridgeError::no_cable(),
             InkbridgeError::connection("timed out"),
             InkbridgeError::ended(),
+            InkbridgeError::cancelled(),
             SessionError::Unexpected("expected HostHello").into(),
             SessionError::Rejected(RejectReason::IncompatibleVersion).into(),
         ];

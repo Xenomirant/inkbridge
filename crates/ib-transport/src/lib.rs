@@ -77,4 +77,107 @@ impl TransportError {
             Self::Connection(quinn::ConnectionError::ApplicationClosed(_)) | Self::Closed
         )
     }
+
+    /// How the TLS handshake failed, if that is what failed (QUIC or TLS
+    /// over TCP). `None` for anything else: no answer, a reset, a timeout.
+    pub fn handshake_failure(&self) -> Option<HandshakeFailure> {
+        use rustls::AlertDescription::AccessDenied;
+        let tls = match self {
+            Self::Tls(e) => Some(e),
+            Self::Io(e) => e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+            _ => None,
+        };
+        if let Some(tls) = tls {
+            return Some(match tls {
+                rustls::Error::AlertReceived(AccessDenied) => HandshakeFailure::CertificateRefused,
+                other => HandshakeFailure::Other(other.to_string()),
+            });
+        }
+        // QUIC carries TLS alerts as "crypto" error codes (0x100 + alert).
+        let refused = quinn::TransportErrorCode::crypto(u8::from(AccessDenied));
+        let crypto = |code: quinn::TransportErrorCode| (0x100..0x200).contains(&u64::from(code));
+        match self {
+            Self::Connection(quinn::ConnectionError::ConnectionClosed(close))
+                if close.error_code == refused =>
+            {
+                Some(HandshakeFailure::CertificateRefused)
+            }
+            Self::Connection(quinn::ConnectionError::ConnectionClosed(close))
+                if crypto(close.error_code) =>
+            {
+                Some(HandshakeFailure::Other(close.to_string()))
+            }
+            Self::Connection(quinn::ConnectionError::TransportError(e)) if crypto(e.code) => {
+                Some(HandshakeFailure::Other(e.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Why a TLS handshake failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeFailure {
+    /// The peer refused this side's certificate (TLS alert
+    /// `access_denied`): a tablet that waits for another computer answers
+    /// so.
+    CertificateRefused,
+    /// Any other failure, as text.
+    Other(String),
+}
+
+impl std::fmt::Display for HandshakeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CertificateRefused => f.write_str("the peer refused this certificate"),
+            Self::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TLS alerts reach the host as rustls errors over TCP and as crypto
+    /// error codes over QUIC; both say when a tablet refused the host.
+    #[test]
+    fn handshake_failures_are_told_apart() {
+        let alert = |d| {
+            TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(d),
+            ))
+        };
+        assert_eq!(
+            alert(rustls::AlertDescription::AccessDenied).handshake_failure(),
+            Some(HandshakeFailure::CertificateRefused)
+        );
+        assert!(matches!(
+            alert(rustls::AlertDescription::BadCertificate).handshake_failure(),
+            Some(HandshakeFailure::Other(_))
+        ));
+        let closed = |code| {
+            TransportError::Connection(quinn::ConnectionError::ConnectionClosed(
+                quinn::ConnectionClose {
+                    error_code: code,
+                    frame_type: None,
+                    reason: bytes::Bytes::new(),
+                },
+            ))
+        };
+        assert_eq!(
+            closed(quinn::TransportErrorCode::crypto(49)).handshake_failure(),
+            Some(HandshakeFailure::CertificateRefused)
+        );
+        assert!(matches!(
+            closed(quinn::TransportErrorCode::crypto(42)).handshake_failure(),
+            Some(HandshakeFailure::Other(_))
+        ));
+        assert_eq!(TransportError::TimedOut.handshake_failure(), None);
+        assert_eq!(
+            TransportError::Io(std::io::ErrorKind::ConnectionReset.into()).handshake_failure(),
+            None
+        );
+    }
 }

@@ -23,6 +23,10 @@ subtle.workspace = true
 socket2.workspace = true
 tokio-rustls.workspace = true
 
+[features]
+# Lets other crates' tests write raw bytes on a control stream.
+test-util = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

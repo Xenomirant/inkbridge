@@ -128,18 +128,25 @@ pub fn raise_thread_priority() {
     }
 }
 
-/// The screen capture backend for a new tablet session: on Wayland the
+/// The screen capture backend for a new tablet session showing `display`
+/// (`None`: the main one): on Wayland the extra screen's own stream, or the
 /// portal stream granted at startup, otherwise the OS default.
-pub fn capture_source() -> Result<Box<dyn ib_capture::ScreenSource>, ib_capture::CaptureError> {
+pub fn capture_source(
+    display: Option<u64>,
+) -> Result<Box<dyn ib_capture::ScreenSource>, ib_capture::CaptureError> {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     {
-        if let Some(extra) = Displays::get().extra_capture() {
+        if let Some(extra) = display.and_then(|id| Displays::get().extra_capture(id)) {
             return Ok(extra);
         }
         if let Some(d) = crate::wayland::desktop() {
             return Ok(d.capture());
         }
     }
+    // The other OSes' capture is made for a display by `mac_source` and
+    // `windows_source`.
+    #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+    let _ = display;
     ib_capture::platform_source()
 }
 
@@ -153,7 +160,7 @@ pub fn video_supported() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        capture_source().is_ok()
+        capture_source(None).is_ok()
     }
 }
 
@@ -184,21 +191,29 @@ pub fn explain_permissions() {
     }
 }
 
-/// The pen backend. Linux: the uinput virtual tablet (pressure; Advanced
-/// option), else on Wayland the portal pointer (no setup, no pressure).
-pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_inject::InjectError> {
-    // A shown display that was unplugged: the pen covers the desktop until
-    // the next session falls back to the main display.
+/// The pen backend, on display `display` (`None`: the main one) until a
+/// tablet's session puts it elsewhere. Linux: the uinput virtual tablet
+/// (pressure; Advanced option), else on Wayland the portal pointer (no
+/// setup, no pressure).
+pub fn pen_sink(
+    desktop: Region,
+    display: Option<u64>,
+) -> Result<Box<dyn ib_inject::PenSink>, ib_inject::InjectError> {
+    // A display that was unplugged: the pen covers the main display.
     #[cfg(target_os = "macos")]
-    if let Some(id) = chosen_display().and_then(|id| u32::try_from(id).ok()) {
+    if let Some(id) = still_connected(display).and_then(|id| u32::try_from(id).ok()) {
         return Ok(Box::new(ib_inject::MacPenSink::on_display(id)));
     }
     #[cfg(windows)]
-    if let Some(display) = Displays::get().chosen_connected() {
+    if let Some(display) = still_connected(display)
+        .and_then(|id| Displays::get().all().into_iter().find(|d| d.id == id))
+    {
         let mut sink = ib_inject::platform_sink(desktop)?;
         sink.set_display(display.id, display.bounds);
         return Ok(sink);
     }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = display;
     let sink = ib_inject::platform_sink(desktop);
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     {
@@ -218,7 +233,15 @@ pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_injec
         };
         // Pen, touch and keys follow the display shown (the extra screen).
         sink.map(|s| {
-            Box::new(crate::linux_sink::DisplaySink::new(s)) as Box<dyn ib_inject::PenSink>
+            use crate::linux_sink::{DisplaySink, GnomeMapper, Uinput};
+            let uinput = (s.name() == "linux-uinput").then(|| Uinput {
+                make_extra: Box::new(move || {
+                    ib_inject::UinputPenSink::for_extra_screen(desktop)
+                        .map(|d| Box::new(d) as Box<dyn ib_inject::PenSink>)
+                }),
+                mapper: Box::new(GnomeMapper::default()),
+            });
+            Box::new(DisplaySink::new(s, uinput)) as Box<dyn ib_inject::PenSink>
         })
     }
     #[cfg(not(all(target_os = "linux", feature = "wayland")))]
@@ -226,48 +249,20 @@ pub fn pen_sink(desktop: Region) -> Result<Box<dyn ib_inject::PenSink>, ib_injec
 }
 
 // The displays and the extra screen: `crate::displays` (the logic and the
-// per-OS backends). These are its entry points for the rest of the host.
+// per-OS backends). These are its entry points for the host outside a
+// session; a session uses `Displays` itself, as its tablet.
 
 use crate::displays::Displays;
 pub use crate::displays::{EXTRA_NAME, ExtraScreen};
-
-/// The display shown, if not the main one and still connected (for the pen
-/// and capture on macOS and Windows; Linux routes through the display model
-/// itself).
-#[cfg(any(target_os = "macos", windows))]
-fn chosen_display() -> Option<u64> {
-    Displays::get().chosen_connected().map(|d| d.id)
-}
-
-/// Position in [`displays`] of the display being shown.
-pub fn current_display() -> usize {
-    Displays::get().current()
-}
-
-/// Makes the display at `index` of [`displays`] the one new captures and
-/// the pen use. The caller restarts capture and tells the pen thread.
-pub fn switch_display(index: usize) -> anyhow::Result<ib_capture::Display> {
-    Displays::get().switch(index)
-}
 
 /// The displays the host could show, main display first.
 pub fn displays() -> Vec<ib_capture::Display> {
     Displays::get().all()
 }
 
-/// Whether `id` is the extra screen.
-pub fn is_extra_display(id: u64) -> bool {
-    Displays::get().is_extra(id)
-}
-
-/// Input that must go through the extra screen's own session (Linux).
-pub fn extra_input_sink() -> Option<Box<dyn ib_inject::PenSink>> {
-    Displays::get().extra_input_sink()
-}
-
-/// How many size steps the extra screen has (1 where the OS scales).
-pub fn size_steps() -> usize {
-    Displays::get().size_steps()
+/// The main display, unless the OS lists none.
+pub fn main_display() -> Option<ib_capture::Display> {
+    Displays::get().all().into_iter().next()
 }
 
 /// Whether this computer can make the tablet an extra display.
@@ -275,65 +270,33 @@ pub fn extend_supported() -> bool {
     Displays::get().extend_supported()
 }
 
-/// Whether the tablet is an extra display right now.
-pub fn extending() -> bool {
-    Displays::get().extending()
+/// `--extend`: tablets start as an extra display, whatever they showed last.
+pub fn set_extend_by_default(wanted: bool) {
+    Displays::get().set_default_extend(wanted);
 }
 
-/// Whether new sessions start with the tablet as an extra display.
-pub fn extend_wanted() -> bool {
-    Displays::get().extend_wanted()
+/// Whether the command line asked for the tablet as an extra display.
+pub fn extend_by_default() -> bool {
+    Displays::get().extend_by_default()
 }
 
-/// `--extend`, or the tablet's choice in its display menu.
-pub fn set_extend_wanted(wanted: bool) {
-    Displays::get().set_extend_wanted(wanted);
+/// `--sharp`: the extra display is the pixel-for-pixel kind.
+pub fn set_sharp_by_default(wanted: bool) {
+    Displays::get().set_default_sharp(wanted);
 }
 
-/// Whether the extra display for new sessions is the pixel-for-pixel kind.
-pub fn sharp_wanted() -> bool {
-    Displays::get().sharp_wanted()
+/// Keeps what each tablet shows in `path` (the config folder), so it starts
+/// there again after a restart.
+pub fn remember_displays_in(path: &std::path::Path) -> std::io::Result<()> {
+    Displays::get().remember_in(path)
 }
 
-/// `--sharp`, or the tablet's choice in its display menu.
-pub fn set_sharp_wanted(wanted: bool) {
-    Displays::get().set_sharp_wanted(wanted);
-}
-
-/// The size step for the extra display of kind `sharp`.
-pub fn step_wanted(sharp: bool) -> usize {
-    Displays::get().step_wanted(sharp)
-}
-
-/// The tablet chose a size step; `None` goes back to the kind's default.
-pub fn set_step_wanted(step: Option<usize>) {
-    Displays::get().set_step_wanted(step);
-}
-
-/// What the extra display was made for, while there is one.
-pub fn extra_screen() -> Option<ExtraScreen> {
-    Displays::get().extra_screen()
-}
-
-/// Makes the tablet an extra display as `wanted` describes, or changes it.
-/// Returns its position in [`displays`]; the caller switches to it.
-pub fn extend(wanted: ExtraScreen) -> anyhow::Result<usize> {
-    Displays::get().extend(wanted)
-}
-
-/// Removes the extra display. Windows on it move to the other displays.
-pub fn stop_extending() {
-    Displays::get().stop_extending();
-}
-
-/// A session begins; the main display if the one shown is gone.
-pub fn session_started() -> Option<ib_capture::Display> {
-    Displays::get().session_started()
-}
-
-/// A session ended: the extra display stays a moment for a reconnect.
-pub fn session_ended() {
-    Displays::get().session_ended();
+/// Removes the extra display and stops writing down what tablets show (the
+/// host stops). Windows on it move to the other displays.
+pub fn stop_displays() {
+    let displays = Displays::get();
+    displays.stop_all();
+    displays.stop_remembering();
 }
 
 /// One line per display for `--list-displays`, numbered as `--display` counts.
@@ -341,39 +304,49 @@ pub fn describe_displays() -> String {
     Displays::get().describe()
 }
 
-/// `--display N`: display `number` (1-based, as listed) is shown and drawn
-/// on. Returns its size.
-pub fn select_display(number: usize) -> anyhow::Result<Region> {
+/// `--display N`: tablets show display `number` (1-based, as listed) and
+/// draw on it. Returns it.
+pub fn select_display(number: usize) -> anyhow::Result<ib_capture::Display> {
     let Some(index) = number.checked_sub(1) else {
         anyhow::bail!("displays are numbered from 1:\n{}", describe_displays());
     };
-    Ok(switch_display(index)?.bounds)
+    Displays::get().set_default_display(index)
 }
 
-/// macOS screen capture on the chosen display.
+/// Display `id`, unless it is gone (unplugged since it was chosen): then
+/// capture and the pen use the main display.
+#[cfg(any(target_os = "macos", windows))]
+fn still_connected(id: Option<u64>) -> Option<u64> {
+    id.filter(|&id| Displays::get().connected(id))
+}
+
+/// macOS screen capture on display `display` (`None`: the main one).
 #[cfg(target_os = "macos")]
-pub fn mac_source(gpu: bool) -> Result<ib_capture::MacScreenSource, ib_capture::CaptureError> {
+pub fn mac_source(
+    gpu: bool,
+    display: Option<u64>,
+) -> Result<ib_capture::MacScreenSource, ib_capture::CaptureError> {
     let source = if gpu {
         ib_capture::MacScreenSource::new_gpu()?
     } else {
         ib_capture::MacScreenSource::new()?
     };
-    match chosen_display() {
+    match still_connected(display) {
         Some(id) => source.on_display(id),
         None => Ok(source),
     }
 }
 
-/// Windows screen capture on the chosen display: GPU frames for the
-/// hardware encoder, CPU frames for the software one.
+/// Windows screen capture on display `display` (`None`: the main one): GPU
+/// frames for the hardware encoder, CPU frames for the software one.
 #[cfg(windows)]
-pub fn windows_source(gpu: bool) -> ib_capture::WindowsScreenSource {
+pub fn windows_source(gpu: bool, display: Option<u64>) -> ib_capture::WindowsScreenSource {
     let source = if gpu {
         ib_capture::WindowsScreenSource::new_gpu()
     } else {
         ib_capture::WindowsScreenSource::new()
     };
-    match chosen_display() {
+    match still_connected(display) {
         Some(id) => source.on_display(id),
         None => source,
     }
@@ -400,7 +373,7 @@ pub fn primary_display() -> Region {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(d) = capture_source().and_then(|s| s.displays())
+        if let Ok(d) = capture_source(None).and_then(|s| s.displays())
             && let Some(primary) = d.into_iter().find(|d| d.primary)
         {
             return primary.bounds;

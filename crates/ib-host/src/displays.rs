@@ -1,17 +1,30 @@
-//! The computer's displays as the tablet sees them: which one is shown,
-//! and the tablet as an extra screen. The logic is the same everywhere
+//! The computer's displays as the tablets see them: which one each tablet
+//! shows, and a tablet as an extra screen. The logic is the same everywhere
 //! (choosing, the two kinds of extra screen and their size steps, keeping
 //! the extra screen a moment after a session for a reconnect); what differs
 //! per OS sits behind [`DisplayBackend`]: listing the displays and making a
 //! virtual one (`CGVirtualDisplay` on macOS, the Virtual Display Driver on
 //! Windows, a GNOME virtual monitor on Linux).
+//!
+//! Each tablet, told apart by its fingerprint, has its own choice: the
+//! display it shows, and whether it is an extra screen, of which kind and
+//! size. A tablet starts on the display it showed last, also after the
+//! host restarts ([`memory`]). If that display is gone, or another tablet
+//! in session shows it, the tablet shows the main display. There is one
+//! extra screen: a tablet that asks for it takes it, and the tablet that
+//! had it shows the main display.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+mod memory;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use ib_capture::Display;
 use ib_geometry::Region;
+
+use memory::{Memory, Remembered, Shown};
 
 /// Name of the tablet's own display in the display list.
 pub const EXTRA_NAME: &str = "This tablet (extra screen)";
@@ -19,6 +32,9 @@ pub const EXTRA_NAME: &str = "This tablet (extra screen)";
 /// How long the extra display outlives a session, so a tablet that
 /// reconnects finds its windows where they were.
 const EXTRA_GRACE: Duration = Duration::from_secs(15);
+
+/// A tablet, as the display model tells tablets apart.
+pub type Owner = ib_transport::Fingerprint;
 
 /// What the extra display is made for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +75,13 @@ pub trait VirtualScreen: Send {
         None
     }
 
+    /// Whether [`input_sink`](Self::input_sink) gives one. Asked once,
+    /// when the screen is made, so a screen without input of its own is
+    /// never locked for it (a reshape holds that lock while the OS works).
+    fn has_input_sink(&self) -> bool {
+        false
+    }
+
     /// Capture that has to go through the virtual screen's own session
     /// (Linux), if any; otherwise the OS's capture of its id is used.
     fn capture(&self) -> Option<Box<dyn ib_capture::ScreenSource>> {
@@ -85,22 +108,199 @@ pub trait DisplayBackend: Send + Sync {
     fn create(&self, wanted: &ExtraScreen) -> anyhow::Result<Box<dyn VirtualScreen>>;
 }
 
-struct State {
+/// What a tablet shows and how it wants its extra screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Choice {
     /// The display shown (its id), if not the main one.
     chosen: Option<u64>,
-    extra: Option<(Box<dyn VirtualScreen>, ExtraScreen)>,
-    extend_wanted: bool,
-    sharp_wanted: bool,
+    /// It is an extra screen, or is made one again when it connects.
+    extend: bool,
+    /// The kind of extra screen: pixel for pixel, or filling the tablet.
+    sharp: bool,
     /// The size step chosen on the tablet; `None`: the kind's default.
-    step_wanted: Option<usize>,
+    step: Option<usize>,
+}
+
+impl Choice {
+    fn recalled(r: Remembered) -> Self {
+        Self {
+            chosen: match r.shown {
+                Shown::Display(id) => Some(id),
+                Shown::Main | Shown::Extra => None,
+            },
+            extend: r.shown == Shown::Extra,
+            sharp: r.sharp,
+            step: r.step,
+        }
+    }
+
+    /// The choice to keep, `extra` being the extra screen's id.
+    fn remembered(self, extra: Option<u64>) -> Remembered {
+        let shown = match self.chosen {
+            _ if self.extend => Shown::Extra,
+            Some(id) if Some(id) != extra => Shown::Display(id),
+            _ => Shown::Main,
+        };
+        Remembered {
+            shown,
+            sharp: self.sharp,
+            step: self.step,
+        }
+    }
+}
+
+/// A tablet the display model knows.
+#[derive(Debug, Default)]
+struct Tablet {
+    choice: Choice,
+    /// Its sessions running now.
+    active: usize,
+    /// Its sessions so far, so an old session's clean-up can't undo a
+    /// newer one.
+    sessions: u64,
+}
+
+/// A virtual screen, shared with an [`Displays::extend`] that reshapes it
+/// without the state lock. Its lock may be held while taking the state
+/// lock, never the other way round.
+type Shared = Arc<Mutex<Box<dyn VirtualScreen>>>;
+
+fn lock(screen: &Shared) -> MutexGuard<'_, Box<dyn VirtualScreen>> {
+    screen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The extra screen and the tablet it is.
+struct Extra {
+    screen: Shared,
+    /// The screen's id, [`VirtualScreen::own_listing`] and
+    /// [`VirtualScreen::has_input_sink`], kept here so that asking for them
+    /// never waits for a reshape.
+    id: u64,
+    listing: Option<(u32, u32)>,
+    own_input: bool,
+    made_for: ExtraScreen,
+    owner: Owner,
+}
+
+struct State {
+    /// What a tablet starts with when the command line said (`--display`,
+    /// `--extend`, `--sharp`).
+    default: Choice,
+    /// The command line chose the display (`--display`, `--extend`): it
+    /// wins over what tablets showed last.
+    default_set: bool,
+    /// The command line chose the kind of extra screen (`--sharp`): it
+    /// wins over the kind tablets had last, not over what they showed.
+    sharp_set: bool,
+    /// Counts the host's stops, so a session of an earlier run that ends
+    /// late changes nothing.
+    run: u64,
+    /// Counts the requests for the extra screen and the host's stops: a
+    /// request overtaken while the OS made or reshaped its screen gives up.
+    request: u64,
+    tablets: HashMap<Owner, Tablet>,
+    extra: Option<Extra>,
+    memory: Memory,
+}
+
+impl State {
+    /// The tablet `owner`, starting with what it showed last time.
+    fn tablet(&mut self, owner: Owner) -> &mut Tablet {
+        let Self {
+            default,
+            default_set,
+            sharp_set,
+            tablets,
+            memory,
+            ..
+        } = self;
+        tablets.entry(owner).or_insert_with(|| Tablet {
+            choice: match memory.get(owner) {
+                Some(r) if !*default_set => Choice {
+                    sharp: if *sharp_set { default.sharp } else { r.sharp },
+                    ..Choice::recalled(r)
+                },
+                _ => *default,
+            },
+            ..Tablet::default()
+        })
+    }
+
+    fn choice(&mut self, owner: Owner) -> &mut Choice {
+        &mut self.tablet(owner).choice
+    }
+
+    fn extra_id(&self) -> Option<u64> {
+        self.extra.as_ref().map(|e| e.id)
+    }
+
+    fn owns_extra(&self, owner: Owner) -> bool {
+        self.extra.as_ref().is_some_and(|e| e.owner == owner)
+    }
+
+    /// Keeps what `owner` shows now for its next session.
+    fn remember(&mut self, owner: Owner) {
+        let extra = self.extra_id();
+        let remembered = self.choice(owner).remembered(extra);
+        self.memory.set(owner, remembered);
+    }
+
+    /// Removes the extra screen; its tablet no longer shows it. Returns
+    /// it, to be dropped after the state lock: removing it from the OS
+    /// can take a while.
+    #[must_use = "drop it after the state lock"]
+    fn remove_extra(&mut self) -> Option<Extra> {
+        let gone = self.extra.take()?;
+        if let Some(t) = self.tablets.get_mut(&gone.owner)
+            && t.choice.chosen == Some(gone.id)
+        {
+            t.choice.chosen = None;
+        }
+        Some(gone)
+    }
+
+    /// `owner` takes the extra screen: the tablet that had it, if another,
+    /// shows the main display and is no longer an extra screen.
+    fn hand_over(&mut self, owner: Owner) {
+        let Some(from) = self.extra.as_ref().map(|e| e.owner).filter(|&o| o != owner) else {
+            return;
+        };
+        let id = self.extra_id();
+        let choice = self.choice(from);
+        if choice.chosen == id {
+            choice.chosen = None;
+        }
+        choice.extend = false;
+        self.remember(from);
+        tracing::info!(
+            "the extra screen goes to the tablet that asked for it, the other one shows the main display"
+        );
+    }
+
+    /// Removes the extra screen for a new one of `owner`'s, handing it
+    /// over first. Returns it, to be dropped after the state lock.
+    #[must_use = "drop it after the state lock"]
+    fn clear_for(&mut self, owner: Owner) -> Option<Extra> {
+        self.hand_over(owner);
+        self.remove_extra()
+    }
+
+    /// Whether `request` is still the newest request for the extra screen.
+    fn ensure_newest(&self, request: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.request == request,
+            "a newer request for the extra screen came first"
+        );
+        Ok(())
+    }
 }
 
 /// The displays and the extra screen of this host.
 pub struct Displays {
     backend: Box<dyn DisplayBackend>,
     state: Mutex<State>,
-    /// Counts sessions, so an old session's clean-up can't undo a newer one.
-    sessions: AtomicU64,
     grace: Duration,
 }
 
@@ -122,13 +322,15 @@ impl Displays {
         Self {
             backend,
             state: Mutex::new(State {
-                chosen: None,
+                default: Choice::default(),
+                default_set: false,
+                sharp_set: false,
+                run: 0,
+                request: 0,
+                tablets: HashMap::new(),
                 extra: None,
-                extend_wanted: false,
-                sharp_wanted: false,
-                step_wanted: None,
+                memory: Memory::default(),
             }),
-            sessions: AtomicU64::new(0),
             grace,
         }
     }
@@ -139,15 +341,39 @@ impl Displays {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Keeps what each tablet shows in the file at `path` from now on (the
+    /// config folder), and starts tablets on what it says they showed last.
+    pub fn remember_in(&self, path: &Path) -> std::io::Result<()> {
+        let memory = Memory::load(path)?;
+        self.state().memory = memory;
+        Ok(())
+    }
+
+    /// Stops writing to that file (the host stopped).
+    pub fn stop_remembering(&self) {
+        self.state().memory = Memory::default();
+    }
+
     /// The displays the host could show, main display first; the extra
     /// screen under its own name.
     pub fn all(&self) -> Vec<Display> {
+        self.listing(None)
+    }
+
+    /// The displays `owner` can choose from: the real ones and its own
+    /// extra screen, not another tablet's.
+    pub fn for_tablet(&self, owner: Owner) -> Vec<Display> {
+        self.listing(Some(owner))
+    }
+
+    fn listing(&self, owner: Option<Owner>) -> Vec<Display> {
         let mut all = self.backend.list();
         let state = self.state();
-        if let Some((extra, _)) = &state.extra {
-            let id = extra.id();
-            match extra.own_listing() {
-                Some((width, height)) => all.push(Display {
+        if let Some(extra) = &state.extra {
+            let id = extra.id;
+            let listed = owner.is_none_or(|o| o == extra.owner);
+            match extra.listing {
+                Some((width, height)) if listed => all.push(Display {
                     id,
                     name: EXTRA_NAME.into(),
                     // A stream of its own: its bounds start at 0,0.
@@ -159,47 +385,89 @@ impl Displays {
                     },
                     primary: false,
                 }),
-                None => {
+                Some(_) => {}
+                None if listed => {
                     for d in all.iter_mut().filter(|d| d.id == id) {
                         EXTRA_NAME.clone_into(&mut d.name);
                     }
                 }
+                None => all.retain(|d| d.id != id),
             }
         }
         all
     }
 
-    /// The display shown, if not the main one.
-    pub fn chosen(&self) -> Option<u64> {
-        self.state().chosen
+    /// Whether display `id` is connected (it may have been unplugged since
+    /// it was chosen).
+    pub fn connected(&self, id: u64) -> bool {
+        self.all().iter().any(|d| d.id == id)
     }
 
-    /// The display shown, if not the main one and still connected (it may
-    /// have been unplugged since it was chosen).
-    pub fn chosen_connected(&self) -> Option<Display> {
-        let id = self.chosen()?;
-        self.all().into_iter().find(|d| d.id == id)
+    /// The display `owner` shows, if not the main one.
+    pub fn chosen(&self, owner: Owner) -> Option<u64> {
+        self.state().choice(owner).chosen
     }
 
-    /// Position in [`all`](Self::all) of the display shown.
-    pub fn current(&self) -> usize {
-        let chosen = self.chosen();
-        self.all()
+    /// Position in [`for_tablet`](Self::for_tablet) of the display `owner`
+    /// shows.
+    pub fn current(&self, owner: Owner) -> usize {
+        let chosen = self.chosen(owner);
+        self.for_tablet(owner)
             .iter()
             .position(|d| Some(d.id) == chosen)
             .unwrap_or(0)
     }
 
-    /// Makes the display at `index` of [`all`](Self::all) the one new
-    /// captures and the pen use. The caller restarts capture and tells the
+    /// Makes the display at `index` of [`for_tablet`](Self::for_tablet)
+    /// the one `owner` shows. The caller restarts its capture and tells
+    /// the pen thread.
+    pub fn switch(&self, owner: Owner, index: usize) -> anyhow::Result<Display> {
+        let display = self.pick(&self.for_tablet(owner), index)?;
+        let mut state = self.state();
+        state.choice(owner).chosen = (!display.primary).then_some(display.id);
+        state.remember(owner);
+        Ok(display)
+    }
+
+    /// Makes display `id` the one `owner` shows, if it is still among
+    /// those it can choose from (it was listed to the tablet before, and
+    /// may have gone since). The caller restarts its capture and tells the
     /// pen thread.
-    pub fn switch(&self, index: usize) -> anyhow::Result<Display> {
-        let all = self.all();
+    pub fn switch_to(&self, owner: Owner, id: u64) -> anyhow::Result<Display> {
+        let index = self
+            .for_tablet(owner)
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or_else(|| anyhow::anyhow!("that display is no longer there"))?;
+        self.switch(owner, index)
+    }
+
+    /// Whether `owner` may go on showing `shown` (its id, `None`: the main
+    /// display): it is still the display its choice says and still listed
+    /// for it. Another tablet taking its extra screen, or the display going
+    /// away, ends that.
+    pub fn still_shows(&self, owner: Owner, shown: Option<u64>) -> bool {
+        let chosen = self.chosen(owner);
+        chosen == shown && chosen.is_none_or(|id| self.for_tablet(owner).iter().any(|d| d.id == id))
+    }
+
+    /// `--display`: tablets start on the display at `index` of
+    /// [`all`](Self::all), whatever they showed last.
+    pub fn set_default_display(&self, index: usize) -> anyhow::Result<Display> {
+        let display = self.pick(&self.all(), index)?;
+        let mut state = self.state();
+        state.default.chosen = (!display.primary).then_some(display.id);
+        state.default_set = true;
+        Ok(display)
+    }
+
+    /// The display at `index` of `all`, if it can be shown.
+    fn pick(&self, all: &[Display], index: usize) -> anyhow::Result<Display> {
         let Some(display) = all.get(index) else {
             anyhow::bail!(
                 "there is no display {}. Connected displays:\n{}",
                 index + 1,
-                describe(&all)
+                describe(all)
             );
         };
         if !display.primary {
@@ -208,7 +476,6 @@ impl Displays {
                 "choosing a display works on macOS and Windows only so far"
             );
         }
-        self.state().chosen = (!display.primary).then_some(display.id);
         Ok(display.clone())
     }
 
@@ -218,36 +485,63 @@ impl Displays {
     }
 
     pub fn is_extra(&self, id: u64) -> bool {
-        self.state()
-            .extra
-            .as_ref()
-            .is_some_and(|(e, _)| e.id() == id)
+        self.state().extra_id() == Some(id)
     }
 
     pub fn extend_supported(&self) -> bool {
         self.backend.virtual_supported()
     }
 
-    /// Whether the tablet is an extra display right now.
-    pub fn extending(&self) -> bool {
-        self.state().extra.is_some()
+    /// Whether `owner` is, or is made again, an extra screen.
+    pub fn extend_wanted(&self, owner: Owner) -> bool {
+        self.state().choice(owner).extend
     }
 
-    pub fn extend_wanted(&self) -> bool {
-        self.state().extend_wanted
+    /// The tablet's choice in its display menu.
+    pub fn set_extend_wanted(&self, owner: Owner, wanted: bool) {
+        let mut state = self.state();
+        state.choice(owner).extend = wanted;
+        state.remember(owner);
     }
 
-    /// `--extend`, or the tablet's choice in its display menu.
-    pub fn set_extend_wanted(&self, wanted: bool) {
-        self.state().extend_wanted = wanted;
+    /// Whether another tablet in session is the extra screen: one that
+    /// connects doesn't take it away on its own.
+    pub fn extra_taken(&self, owner: Owner) -> bool {
+        let state = self.state();
+        state.extra.as_ref().is_some_and(|e| {
+            e.owner != owner && state.tablets.get(&e.owner).is_some_and(|t| t.active > 0)
+        })
     }
 
-    pub fn sharp_wanted(&self) -> bool {
-        self.state().sharp_wanted
+    pub fn sharp_wanted(&self, owner: Owner) -> bool {
+        self.state().choice(owner).sharp
     }
 
-    pub fn set_sharp_wanted(&self, wanted: bool) {
-        self.state().sharp_wanted = wanted;
+    pub fn set_sharp_wanted(&self, owner: Owner, wanted: bool) {
+        let mut state = self.state();
+        state.choice(owner).sharp = wanted;
+        state.remember(owner);
+    }
+
+    /// `--extend`: tablets start as an extra screen, whatever they showed
+    /// last.
+    pub fn set_default_extend(&self, wanted: bool) {
+        let mut state = self.state();
+        state.default.extend = wanted;
+        state.default_set = true;
+    }
+
+    /// `--sharp`: the extra screen is the pixel-for-pixel kind. Tablets
+    /// still start on the display they showed last.
+    pub fn set_default_sharp(&self, wanted: bool) {
+        let mut state = self.state();
+        state.default.sharp = wanted;
+        state.sharp_set = true;
+    }
+
+    /// Whether the command line asked for an extra screen.
+    pub fn extend_by_default(&self) -> bool {
+        self.state().default.extend
     }
 
     pub fn size_steps(&self) -> usize {
@@ -260,9 +554,9 @@ impl Displays {
         if sharp || self.size_steps() < 3 { 0 } else { 2 }
     }
 
-    /// The size step for the extra display of kind `sharp`.
-    pub fn step_wanted(&self, sharp: bool) -> usize {
-        let wanted = self.state().step_wanted;
+    /// The size step for `owner`'s extra display of kind `sharp`.
+    pub fn step_wanted(&self, owner: Owner, sharp: bool) -> usize {
+        let wanted = self.state().choice(owner).step;
         wanted.map_or_else(
             || self.default_step(sharp),
             |s| s.min(self.size_steps() - 1),
@@ -270,128 +564,367 @@ impl Displays {
     }
 
     /// The tablet chose a size step; `None` goes back to the kind's default.
-    pub fn set_step_wanted(&self, step: Option<usize>) {
-        self.state().step_wanted = step;
+    pub fn set_step_wanted(&self, owner: Owner, step: Option<usize>) {
+        let mut state = self.state();
+        state.choice(owner).step = step;
+        state.remember(owner);
     }
 
-    /// What the extra display was made for, while there is one.
-    pub fn extra_screen(&self) -> Option<ExtraScreen> {
-        self.state().extra.as_ref().map(|(_, made_for)| *made_for)
-    }
-
-    /// Input that must go through the extra screen's own session (Linux).
-    pub fn extra_input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
+    /// What the extra display was made for, while `owner` is one.
+    pub fn extra_screen(&self, owner: Owner) -> Option<ExtraScreen> {
         self.state()
             .extra
             .as_ref()
-            .and_then(|(e, _)| e.input_sink())
+            .filter(|e| e.owner == owner)
+            .map(|e| e.made_for)
     }
 
-    /// Capture of the extra screen through its own session, when it is the
-    /// display shown and needs that (Linux).
-    pub fn extra_capture(&self) -> Option<Box<dyn ib_capture::ScreenSource>> {
-        let state = self.state();
-        let (extra, _) = state.extra.as_ref()?;
-        if state.chosen != Some(extra.id()) {
-            return None;
-        }
-        extra.capture()
+    /// Input that must go through the extra screen's own session (Linux).
+    /// Waits for no reshape unless the screen has such input (Linux, whose
+    /// reshape only compares sizes).
+    pub fn extra_input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
+        let screen = self
+            .state()
+            .extra
+            .as_ref()
+            .filter(|e| e.own_input)
+            .map(|e| e.screen.clone())?;
+        lock(&screen).input_sink()
     }
 
-    /// Makes the tablet an extra display as `wanted` describes, or changes
-    /// the existing one to that (rotated, another kind or size). Returns
-    /// its position in [`all`](Self::all); the caller switches to it.
-    pub fn extend(&self, wanted: ExtraScreen) -> anyhow::Result<usize> {
+    /// Capture of display `id` through the extra screen's own session,
+    /// when `id` is the extra screen and it needs that (Linux).
+    pub fn extra_capture(&self, id: u64) -> Option<Box<dyn ib_capture::ScreenSource>> {
+        let screen = self
+            .state()
+            .extra
+            .as_ref()
+            .filter(|e| e.id == id)
+            .map(|e| e.screen.clone())?;
+        lock(&screen).capture()
+    }
+
+    /// Makes `owner` an extra display as `wanted` describes, or changes
+    /// the existing one to that (rotated, another kind or size). Another
+    /// tablet that was the extra screen is moved to the main display in
+    /// this model once its screen is reshaped for `owner`, or removed for
+    /// a new one (also if making that one fails). If the reshape fails, it
+    /// keeps its screen. Its running session learns it from
+    /// [`still_shows`](Self::still_shows) once the server tells it the
+    /// displays changed, and restarts its capture there: `taken` runs, without
+    /// the state lock, as soon as that tablet lost the screen in this model,
+    /// before the OS makes a new one. Returns its position in
+    /// [`for_tablet`](Self::for_tablet); the caller switches to it.
+    ///
+    /// The OS makes or reshapes the screen without the state lock (GNOME
+    /// asks the user first), so other sessions go on meanwhile. Of two
+    /// requests at once the newer one wins: the older one fails.
+    pub fn extend(
+        &self,
+        owner: Owner,
+        wanted: ExtraScreen,
+        taken: &dyn Fn(),
+    ) -> anyhow::Result<usize> {
         let (width, height) = wanted.area;
         anyhow::ensure!(width > 0 && height > 0, "the tablet's size isn't known yet");
         anyhow::ensure!(
             self.backend.virtual_supported(),
             "using the tablet as an extra screen isn't available on this computer"
         );
-        let id = {
-            let mut state = self.state();
-            // Another kind is another display to the system; a shape the
-            // display can't take means a new one (the old goes first, so
-            // its windows move back).
-            let mut kept = false;
-            if let Some((screen, made_for)) = state.extra.as_mut()
-                && made_for.sharp == wanted.sharp
-                && screen.reshape(&wanted)?
-            {
-                *made_for = wanted;
-                kept = true;
-            }
-            if !kept {
-                if let Some((old, _)) = state.extra.take()
-                    && state.chosen == Some(old.id())
-                {
-                    state.chosen = None;
-                }
-                state.extra = Some((self.backend.create(&wanted)?, wanted));
-            }
-            state.extra.as_ref().map(|(e, _)| e.id())
-        };
+        let id = self.make_extra(owner, wanted, taken)?;
         // The OS adds the display, and changes its shape, a moment later.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let found = self.all().into_iter().position(|d| {
-                Some(d.id) == id && (d.bounds.width >= d.bounds.height) == (width >= height)
+            let found = self.for_tablet(owner).into_iter().position(|d| {
+                d.id == id && (d.bounds.width >= d.bounds.height) == (width >= height)
             });
             if let Some(index) = found {
                 return Ok(index);
             }
             if std::time::Instant::now() > deadline {
-                self.stop_extending();
+                self.stop_extending(owner);
                 anyhow::bail!("the extra display didn't appear");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
-    /// Removes the extra display. Windows on it move to the other displays.
-    pub fn stop_extending(&self) {
+    /// Reshapes the extra screen for `owner`, or makes a new one, and
+    /// returns its id. The state lock is held only to decide and to put
+    /// the result in place, never while the OS works. `taken` runs when
+    /// another tablet lost its screen, as [`extend`](Self::extend) says.
+    fn make_extra(
+        &self,
+        owner: Owner,
+        wanted: ExtraScreen,
+        taken: &dyn Fn(),
+    ) -> anyhow::Result<u64> {
+        // A screen removed for `owner`'s: the tablet that had it is told
+        // before it goes from the OS (which can take a while).
+        let drop_told = |gone: Option<Extra>| {
+            if gone.as_ref().is_some_and(|g| g.owner != owner) {
+                taken();
+            }
+            drop(gone);
+        };
+        let (request, same_kind, gone) = {
+            let mut state = self.state();
+            state.request += 1;
+            let request = state.request;
+            // Another kind is another display to the system: the old one
+            // goes first, so its windows move back.
+            match &state.extra {
+                Some(e) if e.made_for.sharp == wanted.sharp => {
+                    (request, Some(e.screen.clone()), None)
+                }
+                _ => (request, None, state.clear_for(owner)),
+            }
+        };
+        drop_told(gone);
+        if let Some(screen) = same_kind {
+            if let Some(id) = self.reshape_extra(owner, &screen, wanted, request, taken)? {
+                return Ok(id);
+            }
+            // A shape the display can't take means a new one, again the
+            // old one first.
+            let gone = {
+                let mut state = self.state();
+                state.ensure_newest(request)?;
+                let still = state
+                    .extra
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(&e.screen, &screen));
+                if still { state.clear_for(owner) } else { None }
+            };
+            drop_told(gone);
+            drop(screen);
+        }
+        let made = self.backend.create(&wanted)?;
+        let (id, listing, own_input) = (made.id(), made.own_listing(), made.has_input_sink());
         let mut state = self.state();
-        if let Some((gone, _)) = state.extra.take()
-            && state.chosen == Some(gone.id())
-        {
-            state.chosen = None;
+        if let Err(e) = state.ensure_newest(request) {
+            drop(state);
+            drop(made);
+            return Err(e);
+        }
+        let gone = state.clear_for(owner);
+        state.extra = Some(Extra {
+            screen: Arc::new(Mutex::new(made)),
+            id,
+            listing,
+            own_input,
+            made_for: wanted,
+            owner,
+        });
+        drop(state);
+        drop_told(gone);
+        Ok(id)
+    }
+
+    /// Reshapes `screen`, the extra screen when `request` came, for
+    /// `owner` and hands it over (`taken` runs if another tablet had it).
+    /// `None`: it can't take that shape.
+    fn reshape_extra(
+        &self,
+        owner: Owner,
+        screen: &Shared,
+        wanted: ExtraScreen,
+        request: u64,
+        taken: &dyn Fn(),
+    ) -> anyhow::Result<Option<u64>> {
+        let mut locked = lock(screen);
+        // Checked with the screen locked: a newer request reshapes it
+        // after this one, never before.
+        self.state().ensure_newest(request)?;
+        if !locked.reshape(&wanted)? {
+            return Ok(None);
+        }
+        let (id, listing, own_input) = (locked.id(), locked.own_listing(), locked.has_input_sink());
+        let mut state = self.state();
+        state.ensure_newest(request)?;
+        let mut handed = false;
+        let gone = match state.extra.as_mut() {
+            Some(e) if Arc::ptr_eq(&e.screen, screen) => {
+                handed = e.owner != owner;
+                e.listing = listing;
+                e.made_for = wanted;
+                // Handed over while the old id is kept: the tablet losing
+                // the screen is found showing it by that id.
+                state.hand_over(owner);
+                if let Some(e) = state.extra.as_mut() {
+                    // Windows may give it another number when its driver
+                    // restarts for a new shape.
+                    let old = std::mem::replace(&mut e.id, id);
+                    e.owner = owner;
+                    let choice = state.choice(owner);
+                    if old != id && choice.chosen == Some(old) {
+                        choice.chosen = Some(id);
+                    }
+                }
+                None
+            }
+            // Removed meanwhile (its tablet left): it is still there for
+            // this request.
+            _ => {
+                let gone = state.remove_extra();
+                state.extra = Some(Extra {
+                    screen: screen.clone(),
+                    id,
+                    listing,
+                    own_input,
+                    made_for: wanted,
+                    owner,
+                });
+                gone
+            }
+        };
+        drop(state);
+        drop(locked);
+        if handed || gone.as_ref().is_some_and(|g| g.owner != owner) {
+            taken();
+        }
+        drop(gone);
+        Ok(Some(id))
+    }
+
+    /// Removes the extra display if `owner` is it. Windows on it move to
+    /// the other displays.
+    pub fn stop_extending(&self, owner: Owner) {
+        let mut state = self.state();
+        if state.owns_extra(owner) {
+            let gone = state.remove_extra();
+            drop(state);
+            drop(gone);
         }
     }
 
-    /// A session begins. Returns the main display if the display that was
-    /// shown is gone (unplugged, or the extra display was removed), so the
-    /// caller shows that one instead.
-    pub fn session_started(&self) -> Option<Display> {
-        self.sessions.fetch_add(1, Ordering::SeqCst);
-        let id = self.chosen()?;
-        let all = self.all();
-        if all.iter().any(|d| d.id == id) {
-            return None;
+    /// Removes the extra display, whichever tablet it is (the host stops).
+    /// No session runs from now on: one whose task was stopped before it
+    /// ended counts no longer.
+    /// A request for the extra screen still with the OS gives up.
+    pub fn stop_all(&self) {
+        let mut state = self.state();
+        let gone = state.remove_extra();
+        state.run += 1;
+        state.request += 1;
+        for tablet in state.tablets.values_mut() {
+            tablet.active = 0;
         }
-        self.state().chosen = None;
-        all.into_iter().next()
+        drop(state);
+        drop(gone);
     }
 
-    /// A session ended: the extra display stays for a short while, then
-    /// goes unless a session started in between.
-    pub fn session_ended(&'static self) {
-        if !self.extending() {
-            return;
+    /// A session of `owner` begins. Returns the display it shows: the one
+    /// it showed last, or the main display if that one is gone (unplugged,
+    /// or the extra display was removed) or another tablet in session
+    /// shows it. `None` only if the OS lists no display. The session ends
+    /// when the returned [`InSession`] is dropped, also when its task is
+    /// stopped.
+    pub fn session_started(&'static self, owner: Owner) -> (Option<Display>, InSession) {
+        let (chosen, run) = {
+            let mut state = self.state();
+            let run = state.run;
+            let tablet = state.tablet(owner);
+            tablet.active += 1;
+            tablet.sessions += 1;
+            (tablet.choice.chosen, run)
+        };
+        let session = InSession {
+            displays: self,
+            owner,
+            run,
+        };
+        (self.shown_at_start(owner, chosen), session)
+    }
+
+    fn shown_at_start(&self, owner: Owner, chosen: Option<u64>) -> Option<Display> {
+        let all = self.for_tablet(owner);
+        let main = all.first().cloned();
+        let Some(id) = chosen else {
+            return main;
+        };
+        let mut state = self.state();
+        let taken = state
+            .tablets
+            .iter()
+            .any(|(o, t)| *o != owner && t.active > 0 && t.choice.chosen == Some(id));
+        match all.into_iter().find(|d| d.id == id) {
+            Some(shown) if !taken => Some(shown),
+            found => {
+                tracing::info!(
+                    gone = found.is_none(),
+                    taken,
+                    "the display this tablet showed last is not free, showing the main one"
+                );
+                state.choice(owner).chosen = None;
+                main
+            }
         }
-        let session = self.sessions.load(Ordering::SeqCst);
+    }
+
+    /// A session of `owner` in host run `run` ended: its extra display
+    /// stays for a short while, then goes unless the same tablet started a
+    /// session in between.
+    fn session_ended(&'static self, owner: Owner, run: u64) {
+        let session = {
+            let mut state = self.state();
+            if state.run != run {
+                // The host stopped since: it removed the extra screen and
+                // ended the count.
+                return;
+            }
+            let tablet = state.tablet(owner);
+            tablet.active = tablet.active.saturating_sub(1);
+            let session = tablet.sessions;
+            state.remember(owner);
+            if !state.owns_extra(owner) {
+                return;
+            }
+            session
+        };
         let grace = self.grace;
         let spawned = std::thread::Builder::new()
             .name("inkbridge-extra-display".into())
             .spawn(move || {
                 std::thread::sleep(grace);
-                if self.sessions.load(Ordering::SeqCst) == session {
-                    tracing::info!("no tablet came back, removing the extra display");
-                    self.stop_extending();
+                let mut state = self.state();
+                let back = state
+                    .tablets
+                    .get(&owner)
+                    .is_some_and(|t| t.sessions != session || t.active > 0);
+                if !back && state.owns_extra(owner) {
+                    tracing::info!("the tablet didn't come back, removing the extra display");
+                    let gone = state.remove_extra();
+                    drop(state);
+                    drop(gone);
                 }
             });
         if spawned.is_err() {
-            self.stop_extending();
+            self.stop_extending(owner);
         }
+    }
+}
+
+/// A tablet's session as the display model counts it: it ends when this
+/// is dropped, so a session whose task is aborted ends too.
+#[must_use = "the session ends when this is dropped"]
+pub struct InSession {
+    displays: &'static Displays,
+    owner: Owner,
+    run: u64,
+}
+
+impl std::fmt::Debug for InSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InSession")
+            .field("run", &self.run)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for InSession {
+    fn drop(&mut self) {
+        self.displays.session_ended(self.owner, self.run);
     }
 }
 
@@ -575,6 +1108,10 @@ mod linux {
             self.0.input_sink()
         }
 
+        fn has_input_sink(&self) -> bool {
+            self.0.has_input_sink()
+        }
+
         fn capture(&self) -> Option<Box<dyn ib_capture::ScreenSource>> {
             Some(self.0.capture())
         }
@@ -618,25 +1155,53 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
-    /// Virtual displays the fake OS lists: id and size.
-    type Live = Arc<Mutex<Vec<(u64, (u32, u32))>>>;
+    /// Displays the fake OS lists besides the main one: id and size.
+    pub(crate) type Live = Arc<Mutex<Vec<(u64, (u32, u32))>>>;
 
-    /// One main display; virtual displays show up in the list at once, as
-    /// the OS lists them (macOS, Windows).
+    /// One main display, the real displays in `plugged`, and virtual
+    /// displays, which show up in the list at once, as the OS lists them
+    /// (macOS, Windows).
     #[derive(Default)]
     struct Fake {
         made: Arc<AtomicUsize>,
         live: Live,
+        plugged: Live,
+        refuse: Refuse,
+        hold: Hold,
+        renumber: Renumber,
+        /// Holds the next reshape of a screen it made.
+        hold_reshape: Hold,
+        /// Set: the screens it makes have input of their own.
+        own_input: Arc<AtomicBool>,
     }
+
+    /// Set: the next virtual display the fake OS makes waits, as GNOME's
+    /// dialog does. It says so on the first channel and goes on when the
+    /// second one gets a message (or closes).
+    pub(crate) type Hold = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
+    /// Set: the fake OS refuses to make or reshape a virtual display.
+    pub(crate) type Refuse = Arc<AtomicBool>;
+
+    /// Set: a virtual display the fake OS reshapes gets a new id, as
+    /// Windows may give it when its driver restarts.
+    pub(crate) type Renumber = Arc<AtomicBool>;
 
     struct FakeScreen {
         id: u64,
         live: Live,
+        refuse: Refuse,
+        renumber: Renumber,
+        /// Holds its next reshape, as [`Hold`] does a create.
+        hold: Hold,
+        /// It has input of its own, as on Linux.
+        own_input: bool,
     }
 
     impl VirtualScreen for FakeScreen {
@@ -644,6 +1209,17 @@ mod tests {
             self.id
         }
         fn reshape(&mut self, wanted: &ExtraScreen) -> anyhow::Result<bool> {
+            let held = self.hold.lock().unwrap().take();
+            if let Some((asked, answer)) = held {
+                asked.send(()).unwrap();
+                let _ = answer.recv();
+            }
+            anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
+            let id = if self.renumber.load(Ordering::SeqCst) {
+                self.id + 1000
+            } else {
+                self.id
+            };
             for d in self
                 .live
                 .lock()
@@ -651,9 +1227,17 @@ mod tests {
                 .iter_mut()
                 .filter(|d| d.0 == self.id)
             {
-                d.1 = wanted.area;
+                *d = (id, wanted.area);
             }
+            self.id = id;
             Ok(true)
+        }
+        fn input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
+            self.own_input
+                .then(|| Box::new(ib_inject::FakePenSink::default()) as Box<dyn ib_inject::PenSink>)
+        }
+        fn has_input_sink(&self) -> bool {
+            self.own_input
         }
     }
 
@@ -663,32 +1247,28 @@ mod tests {
         }
     }
 
+    fn display(id: u64, (width, height): (u32, u32), primary: bool) -> Display {
+        Display {
+            id,
+            name: if primary { "Main" } else { "Other" }.into(),
+            bounds: Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            primary,
+        }
+    }
+
     impl DisplayBackend for Fake {
         fn list(&self) -> Vec<Display> {
-            let main = Display {
-                id: 1,
-                name: "Main".into(),
-                bounds: Region {
-                    x: 0,
-                    y: 0,
-                    width: 3000,
-                    height: 2000,
-                },
-                primary: true,
-            };
-            let mut all = vec![main];
-            for &(id, (width, height)) in self.live.lock().unwrap().iter() {
-                all.push(Display {
-                    id,
-                    name: "Virtual".into(),
-                    bounds: Region {
-                        x: 0,
-                        y: 0,
-                        width,
-                        height,
-                    },
-                    primary: false,
-                });
+            let mut all = vec![display(1, (3000, 2000), true)];
+            for &(id, size) in self.plugged.lock().unwrap().iter() {
+                all.push(display(id, size, false));
+            }
+            for &(id, size) in self.live.lock().unwrap().iter() {
+                all.push(display(id, size, false));
             }
             all
         }
@@ -702,11 +1282,21 @@ mod tests {
             6
         }
         fn create(&self, wanted: &ExtraScreen) -> anyhow::Result<Box<dyn VirtualScreen>> {
+            let held = self.hold.lock().unwrap().take();
+            if let Some((asked, answer)) = held {
+                asked.send(()).unwrap();
+                let _ = answer.recv();
+            }
+            anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = 100 + self.made.fetch_add(1, Ordering::SeqCst) as u64;
             self.live.lock().unwrap().push((id, wanted.area));
             Ok(Box::new(FakeScreen {
                 id,
                 live: self.live.clone(),
+                refuse: self.refuse.clone(),
+                renumber: self.renumber.clone(),
+                hold: self.hold_reshape.clone(),
+                own_input: self.own_input.load(Ordering::SeqCst),
             }))
         }
     }
@@ -721,82 +1311,669 @@ mod tests {
         }
     }
 
-    fn displays(grace: Duration) -> (&'static Displays, Arc<AtomicUsize>) {
+    /// Two tablets.
+    const A: Owner = ib_transport::Fingerprint([0xa; 32]);
+    const B: Owner = ib_transport::Fingerprint([0xb; 32]);
+
+    /// A second real display, plugged in.
+    const SECOND: u64 = 2;
+
+    /// How the server's tests steer the fake OS.
+    pub(crate) struct Switches {
+        /// The real displays plugged in besides the main one.
+        pub(crate) plugged: Live,
+        /// Set: virtual displays are refused.
+        pub(crate) refuse: Refuse,
+        /// Set: a reshaped virtual display gets a new id.
+        pub(crate) renumber: Renumber,
+        /// Set: the next virtual display made waits.
+        pub(crate) hold: Hold,
+    }
+
+    /// The display model over a fake OS (for the server's tests): a main
+    /// display of 3000x2000, the real displays plugged in as the returned
+    /// switches say (`plugged` at first), and virtual displays that show up
+    /// at once.
+    pub(crate) fn fake(plugged: &[(u64, (u32, u32))]) -> (&'static Displays, Switches) {
         let fake = Fake::default();
+        fake.plugged.lock().unwrap().extend_from_slice(plugged);
+        let switches = Switches {
+            plugged: fake.plugged.clone(),
+            refuse: fake.refuse.clone(),
+            renumber: fake.renumber.clone(),
+            hold: fake.hold.clone(),
+        };
+        (
+            Box::leak(Box::new(Displays::new(
+                Box::new(fake),
+                Duration::from_millis(50),
+            ))),
+            switches,
+        )
+    }
+
+    /// The display model over a fake OS with a second display, how many
+    /// virtual displays it made, and the switch that makes it refuse them.
+    fn displays(grace: Duration) -> (&'static Displays, Arc<AtomicUsize>, Refuse) {
+        let fake = Fake::default();
+        fake.plugged.lock().unwrap().push((SECOND, (1920, 1080)));
         let made = fake.made.clone();
+        let refuse = fake.refuse.clone();
         (
             Box::leak(Box::new(Displays::new(Box::new(fake), grace))),
             made,
+            refuse,
         )
+    }
+
+    /// The display model over a fake OS with a second display, its
+    /// virtual displays as listed, and how many it made. The first one it
+    /// makes waits: `asked` gets a message when it starts and it goes on
+    /// once `answer` sends one.
+    struct Held {
+        d: &'static Displays,
+        made: Arc<AtomicUsize>,
+        live: Live,
+        asked: mpsc::Receiver<()>,
+        answer: mpsc::Sender<()>,
+    }
+
+    fn held() -> Held {
+        let fake = Fake::default();
+        fake.plugged.lock().unwrap().push((SECOND, (1920, 1080)));
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        *fake.hold.lock().unwrap() = Some((asked_tx, answer_rx));
+        Held {
+            made: fake.made.clone(),
+            live: fake.live.clone(),
+            d: Box::leak(Box::new(Displays::new(
+                Box::new(fake),
+                Duration::from_secs(60),
+            ))),
+            asked,
+            answer,
+        }
+    }
+
+    /// Runs `work` on a thread of its own and fails if it doesn't finish
+    /// within two seconds (it waits for a lock it shouldn't).
+    fn promptly(work: impl FnOnce() + Send + 'static) {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            work();
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("held up while the OS made the extra screen");
+    }
+
+    /// GNOME waits for the user to answer its dialog before it makes the
+    /// extra screen: meanwhile the other tablets' sessions start and end,
+    /// and the pen asks which display is the extra one, without waiting.
+    #[test]
+    fn making_the_extra_screen_holds_up_no_one_else() {
+        let h = held();
+        let d = h.d;
+        let (_, a) = d.session_started(A);
+        let (_, b) = d.session_started(B);
+        d.switch(B, 1).unwrap();
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
+        h.asked.recv().unwrap();
+
+        promptly(move || {
+            drop(b);
+            let (shown, _b) = d.session_started(B);
+            assert_eq!(shown.map(|s| s.id), Some(SECOND));
+            assert!(!d.is_extra(SECOND) && !d.is_extra(100));
+            assert!(!d.extra_taken(B));
+            assert_eq!(d.extra_input_sink().map(|_| ()), None);
+            assert_eq!(d.all().len(), 2);
+        });
+
+        h.answer.send(()).unwrap();
+        let index = making.join().unwrap().unwrap();
+        assert_eq!(d.switch(A, index).unwrap().id, 100);
+        assert!(d.is_extra(100));
+        drop(a);
+    }
+
+    /// While the OS reshapes the extra screen for B (Windows can take
+    /// seconds), A's session can still look up how the pen reaches it: a
+    /// screen without input of its own isn't locked for that.
+    #[test]
+    fn routing_the_pen_waits_for_no_reshape() {
+        let fake = Fake::default();
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        let hold = fake.hold_reshape.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
+        *hold.lock().unwrap() = Some((asked_tx, answer_rx));
+        let taking = std::thread::spawn(move || d.extend(B, wanted((2560, 1600), false), &|| {}));
+        asked.recv().unwrap();
+
+        promptly(move || {
+            assert!(d.is_extra(extra));
+            assert!(d.extra_input_sink().is_none());
+        });
+
+        answer.send(()).unwrap();
+        taking.join().unwrap().unwrap();
+    }
+
+    /// A screen with input of its own (Linux) passes it on.
+    #[test]
+    fn the_extra_screens_own_input_is_passed_on() {
+        let fake = Fake::default();
+        fake.own_input.store(true, Ordering::SeqCst);
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        assert!(d.extra_input_sink().is_none(), "no extra screen yet");
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        assert!(d.extra_input_sink().is_some());
+        // Reshaped in place, it keeps it.
+        d.extend(A, wanted((1200, 1920), false), &|| {}).unwrap();
+        assert!(d.extra_input_sink().is_some());
+    }
+
+    /// A asks for the extra screen and the OS takes its time; B asks
+    /// meanwhile and gets it. A's screen, once made, is dropped and A's
+    /// request fails.
+    #[test]
+    fn a_newer_request_wins_over_one_in_flight() {
+        let h = held();
+        let d = h.d;
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
+        h.asked.recv().unwrap();
+
+        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
+        let extra = d.switch(B, index).unwrap().id;
+        h.answer.send(()).unwrap();
+        making.join().unwrap().unwrap_err();
+
+        assert_eq!(h.made.load(Ordering::SeqCst), 2);
+        assert_eq!(*h.live.lock().unwrap(), vec![(extra, (2560, 1600))]);
+        assert_eq!(d.extra_screen(B).map(|e| e.area), Some((2560, 1600)));
+        assert_eq!(d.extra_screen(A), None);
+        assert!(d.still_shows(B, Some(extra)));
+        assert_eq!(d.chosen(A), None);
+    }
+
+    /// The host stops while the OS makes the extra screen: the screen
+    /// is dropped once made.
+    #[test]
+    fn a_host_stop_drops_an_extra_screen_still_being_made() {
+        let h = held();
+        let d = h.d;
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false), &|| {}));
+        h.asked.recv().unwrap();
+        d.stop_all();
+        h.answer.send(()).unwrap();
+        making.join().unwrap().unwrap_err();
+        assert!(h.live.lock().unwrap().is_empty());
+        assert_eq!(d.extra_screen(A), None);
+    }
+
+    /// A folder of the test's own for the remembered choices.
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ib-displays-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
     fn the_extra_screen_is_listed_under_its_name_and_reshaped_in_place() {
-        let (d, made) = displays(Duration::from_secs(60));
-        let index = d.extend(wanted((1920, 1200), false)).unwrap();
-        let shown = d.switch(index).unwrap();
+        let (d, made, _) = displays(Duration::from_secs(60));
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let shown = d.switch(A, index).unwrap();
         assert_eq!(shown.name, EXTRA_NAME);
         // Rotated: the same display takes the new shape.
-        let index = d.extend(wanted((1200, 1920), false)).unwrap();
-        assert_eq!(d.all()[index].bounds.height, 1920);
+        let index = d.extend(A, wanted((1200, 1920), false), &|| {}).unwrap();
+        assert_eq!(d.for_tablet(A)[index].bounds.height, 1920);
         assert_eq!(made.load(Ordering::SeqCst), 1);
         // The other kind is a new display; the old one is no longer shown.
-        d.extend(wanted((1920, 1088), true)).unwrap();
+        d.extend(A, wanted((1920, 1088), true), &|| {}).unwrap();
         assert_eq!(made.load(Ordering::SeqCst), 2);
-        assert_eq!(d.chosen(), None);
+        assert_eq!(d.chosen(A), None);
     }
 
     #[test]
-    fn a_session_starting_within_the_grace_keeps_the_extra_screen() {
-        let (d, _) = displays(Duration::from_millis(100));
-        d.extend(wanted((1920, 1200), false)).unwrap();
-        d.session_started();
-        d.session_ended();
-        d.session_started(); // the tablet came back
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(d.extending());
-        d.session_ended();
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(!d.extending(), "nobody came back");
+    fn each_tablet_shows_its_own_display() {
+        let (d, _, _) = displays(Duration::from_secs(60));
+        let (_, _a) = d.session_started(A);
+        let second = d.switch(A, 1).unwrap();
+        assert_eq!(second.id, SECOND);
+        let (b, _b) = d.session_started(B);
+        assert!(b.unwrap().primary, "B never chose: the main display");
+        assert_eq!((d.current(A), d.current(B)), (1, 0));
+        d.switch(B, 0).unwrap();
+        assert_eq!(d.chosen(A), Some(SECOND), "B's choice leaves A's alone");
     }
 
     #[test]
-    fn a_shown_display_that_is_gone_falls_back_to_the_main_one() {
-        let (d, _) = displays(Duration::from_secs(60));
-        let index = d.extend(wanted((1920, 1200), false)).unwrap();
-        d.switch(index).unwrap();
-        d.stop_extending();
-        assert_eq!(d.chosen(), None);
-        assert!(
-            d.session_started().is_none(),
-            "nothing chosen: nothing to fall back from"
+    fn another_tablets_extra_screen_is_not_in_the_list() {
+        let (d, _, _) = displays(Duration::from_secs(60));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        d.switch(A, index).unwrap();
+        assert_eq!(d.for_tablet(A).len(), 3);
+        assert_eq!(d.for_tablet(B).len(), 2);
+        assert!(d.for_tablet(B).iter().all(|d| d.name != EXTRA_NAME));
+        assert_eq!(d.all().len(), 3, "the host lists it");
+        assert_eq!(
+            (d.extra_screen(A).is_some(), d.extra_screen(B)),
+            (true, None)
         );
     }
 
     #[test]
-    fn an_unplugged_shown_display_is_not_connected() {
+    fn the_newer_request_takes_the_extra_screen() {
+        let (d, made, _) = displays(Duration::from_secs(60));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
+        d.set_extend_wanted(A, true);
+        assert!(
+            d.extra_taken(B),
+            "A is in session: B doesn't take it on its own"
+        );
+        assert!(d.still_shows(A, Some(extra)));
+
+        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
+        d.switch(B, index).unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "one extra screen, reshaped");
+        assert_eq!(d.extra_screen(B).map(|e| e.area), Some((2560, 1600)));
+        assert_eq!(d.extra_screen(A), None);
+        assert_eq!(d.chosen(A), None, "A moves to the main display");
+        assert!(!d.extend_wanted(A));
+        assert_eq!(d.current(A), 0);
+        // A's running session, still on the extra screen, must move.
+        assert!(!d.still_shows(A, Some(extra)));
+        assert!(d.still_shows(A, None));
+        assert!(d.still_shows(B, Some(extra)));
+        // A leaving doesn't remove B's extra screen.
+        d.stop_extending(A);
+        assert!(d.extra_screen(B).is_some());
+    }
+
+    /// Windows may number the extra screen anew when it reshapes it (its
+    /// driver restarts for a new shape): the model follows, for the tablet
+    /// taking it and for the tablet rotating it.
+    #[test]
+    fn a_reshape_that_renumbers_the_extra_screen_is_followed() {
         let fake = Fake::default();
-        let live = fake.live.clone();
+        let renumber = fake.renumber.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let old = d.switch(A, index).unwrap().id;
+        renumber.store(true, Ordering::SeqCst);
+
+        let index = d.extend(B, wanted((2560, 1600), false), &|| {}).unwrap();
+        let taken = d.switch(B, index).unwrap();
+        assert_ne!(taken.id, old);
+        assert_eq!(taken.name, EXTRA_NAME);
+        assert!(d.is_extra(taken.id) && !d.is_extra(old));
+        assert!(d.still_shows(B, Some(taken.id)));
+        assert!(!d.still_shows(A, Some(old)) && d.still_shows(A, None));
+
+        // B rotates: its choice follows the new number at once.
+        let index = d.extend(B, wanted((1600, 2560), false), &|| {}).unwrap();
+        let rotated = &d.for_tablet(B)[index];
+        assert_ne!(rotated.id, taken.id);
+        assert_eq!(rotated.name, EXTRA_NAME);
+        assert_eq!(d.chosen(B), Some(rotated.id));
+        assert!(d.still_shows(B, Some(rotated.id)));
+    }
+
+    /// B takes A's extra screen: `taken` runs once, when A has lost it in
+    /// the model. A reshaping its own screen runs it not.
+    #[test]
+    fn taken_runs_when_another_tablet_loses_the_extra_screen() {
+        let (d, _, _) = displays(Duration::from_secs(60));
+        let count = AtomicUsize::new(0);
+        let taken = || {
+            count.fetch_add(1, Ordering::SeqCst);
+        };
+        d.extend(A, wanted((1920, 1200), false), &taken).unwrap();
+        d.extend(A, wanted((1200, 1920), false), &taken).unwrap();
+        d.extend(A, wanted((1920, 1088), true), &taken).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0, "A's own screen");
+        d.extend(B, wanted((2560, 1600), true), &taken).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "reshaped for B");
+        d.extend(A, wanted((1920, 1200), false), &taken).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2, "a new kind for A");
+    }
+
+    /// B asks for A's extra screen as the other kind: A's screen goes
+    /// first, and A is told before the OS has made B's (GNOME's dialog
+    /// may wait for the user).
+    #[test]
+    fn the_tablet_losing_the_extra_screen_is_told_before_a_new_one_is_made() {
+        let fake = Fake::default();
+        let hold = fake.hold.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let old = d.switch(A, index).unwrap().id;
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        *hold.lock().unwrap() = Some((asked_tx, answer_rx));
+        let (told_tx, told) = mpsc::channel();
+        let taking = std::thread::spawn(move || {
+            d.extend(B, wanted((2560, 1600), true), &|| {
+                told_tx.send(()).unwrap();
+            })
+        });
+
+        told.recv_timeout(Duration::from_secs(2))
+            .expect("A not told");
+        asked.recv().unwrap();
+        assert!(!d.still_shows(A, Some(old)) && d.still_shows(A, None));
+        assert!(!d.is_extra(old));
+
+        answer.send(()).unwrap();
+        let index = taking.join().unwrap().unwrap();
+        assert_eq!(d.switch(B, index).unwrap().name, EXTRA_NAME);
+        assert!(told.try_recv().is_err(), "told once");
+    }
+
+    /// B asks for A's extra screen and the OS refuses. A reshape that
+    /// fails leaves A its screen. A new kind removes A's screen first, so
+    /// when making the new one fails, A shows the main display and B has
+    /// no extra screen.
+    #[test]
+    fn a_failed_take_leaves_the_model_whole() {
+        let (d, made, refuse) = displays(Duration::from_secs(60));
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
+        d.set_extend_wanted(A, true);
+        refuse.store(true, Ordering::SeqCst);
+
+        d.extend(B, wanted((2560, 1600), false), &|| {})
+            .unwrap_err();
+        assert_eq!(d.extra_screen(A).map(|e| e.area), Some((1920, 1200)));
+        assert_eq!(d.extra_screen(B), None);
+        assert!(d.extend_wanted(A));
+        assert!(d.still_shows(A, Some(extra)), "A keeps its screen");
+
+        d.extend(B, wanted((2560, 1600), true), &|| {}).unwrap_err();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "no new screen");
+        assert_eq!((d.extra_screen(A), d.extra_screen(B)), (None, None));
+        assert!(!d.extend_wanted(A));
+        assert!(!d.still_shows(A, Some(extra)), "A must move");
+        assert!(d.still_shows(A, None));
+    }
+
+    /// A tablet's menu entry is resolved by the display's id, not its
+    /// place in today's list: a display unplugged since the list was sent
+    /// is refused, and the tablet showing it must move.
+    #[test]
+    fn a_display_chosen_from_an_old_list_is_found_by_its_id() {
+        let fake = Fake::default();
+        fake.plugged.lock().unwrap().push((SECOND, (1920, 1080)));
+        fake.plugged.lock().unwrap().push((3, (1280, 1024)));
+        let plugged = fake.plugged.clone();
+        let d: &'static Displays = Box::leak(Box::new(Displays::new(
+            Box::new(fake),
+            Duration::from_secs(60),
+        )));
+        assert_eq!(d.switch_to(A, 3).unwrap().id, 3);
+        assert!(d.still_shows(A, Some(3)));
+        // The second display goes: the third is still found by its id.
+        plugged.lock().unwrap().retain(|p| p.0 != SECOND);
+        assert_eq!(d.switch_to(B, 3).unwrap().id, 3);
+        plugged.lock().unwrap().retain(|p| p.0 != 3);
+        assert!(!d.still_shows(A, Some(3)), "unplugged");
+        assert!(d.switch_to(A, 3).is_err());
+    }
+
+    #[test]
+    fn a_display_another_tablet_in_session_shows_is_taken() {
+        let (d, _, _) = displays(Duration::from_secs(60));
+        let (_, b) = d.session_started(B);
+        d.switch(B, 1).unwrap();
+        drop(b);
+        let (_, _a) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        // B comes back while A shows its display: B mirrors the main one.
+        let (b, _b) = d.session_started(B);
+        assert!(b.unwrap().primary);
+        assert_eq!(d.chosen(B), None);
+        assert_eq!(d.chosen(A), Some(SECOND));
+    }
+
+    /// Waits up to a few seconds for `done`, as the grace runs on a
+    /// thread of its own.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn a_session_starting_within_the_grace_keeps_the_extra_screen() {
+        let (d, _, _) = displays(Duration::from_millis(100));
+        let (_, a) = d.session_started(A);
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        drop(a);
+        let (_, a) = d.session_started(A); // the tablet came back
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(d.extra_screen(A).is_some());
+        drop(a);
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "nobody came back"
+        );
+    }
+
+    #[test]
+    fn another_tablet_coming_does_not_keep_the_extra_screen() {
+        let (d, _, _) = displays(Duration::from_millis(100));
+        let (_, a) = d.session_started(A);
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        drop(a);
+        let (b, _b) = d.session_started(B);
+        assert!(b.unwrap().primary, "B shows the main display");
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "A didn't come back"
+        );
+        assert_eq!(d.all().len(), 2);
+    }
+
+    /// The host stops while A is in session and its task is aborted
+    /// before the session ends: the next run doesn't count A as in
+    /// session, also when A's session ends late.
+    #[test]
+    fn a_session_cut_off_by_a_host_stop_counts_no_longer() {
+        let (d, _, _) = displays(Duration::from_millis(100));
+        let (_, cut_off) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        d.stop_all();
+
+        // Next run: B may show the second display A showed.
+        let (_, b) = d.session_started(B);
+        d.switch(B, 1).unwrap();
+        drop(b);
+        let (b, _b) = d.session_started(B);
+        assert_eq!(b.map(|s| s.id), Some(SECOND), "A is not in session");
+        // A comes back and is the extra screen. The old session ending
+        // late changes nothing.
+        let (_, a) = d.session_started(A);
+        d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        drop(cut_off);
+        assert!(d.extra_taken(B));
+        drop(a);
+        assert!(!d.extra_taken(B), "A left: B could take it");
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "A left: its extra screen goes"
+        );
+    }
+
+    #[test]
+    fn a_session_ends_when_its_task_is_aborted() {
+        let (d, _, _) = displays(Duration::from_millis(100));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let task = tokio::spawn(async move {
+                let (_, _in_session) = d.session_started(A);
+                d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            assert!(d.extra_screen(A).is_some());
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        assert!(!d.extra_taken(B));
+        assert!(
+            eventually(|| d.extra_screen(A).is_none()),
+            "A's session ended"
+        );
+    }
+
+    #[test]
+    fn a_shown_display_that_is_gone_falls_back_to_the_main_one() {
+        let fake = Fake::default();
+        let plugged = fake.plugged.clone();
+        plugged.lock().unwrap().push((SECOND, (1920, 1080)));
         let d = Box::leak(Box::new(Displays::new(
             Box::new(fake),
             Duration::from_secs(60),
         )));
-        let index = d.extend(wanted((1920, 1200), false)).unwrap();
-        let shown = d.switch(index).unwrap();
-        assert_eq!(d.chosen_connected().map(|c| c.id), Some(shown.id));
-        // Gone from the OS's list without the host removing it.
-        live.lock().unwrap().clear();
-        assert_eq!(d.chosen(), Some(shown.id));
-        assert!(d.chosen_connected().is_none());
+        let (_, a) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        drop(a);
+        assert!(d.connected(SECOND));
+        plugged.lock().unwrap().clear();
+        assert!(!d.connected(SECOND));
+        let (shown, _a) = d.session_started(A);
+        assert!(shown.unwrap().primary);
+        assert_eq!(d.chosen(A), None);
     }
 
     #[test]
     fn size_steps_start_per_kind_and_stay_in_range() {
-        let (d, _) = displays(Duration::from_secs(60));
-        assert_eq!((d.step_wanted(true), d.step_wanted(false)), (0, 2));
-        d.set_step_wanted(Some(99));
-        assert_eq!(d.step_wanted(false), 5);
-        d.set_step_wanted(None);
-        assert_eq!(d.step_wanted(false), 2);
+        let (d, _, _) = displays(Duration::from_secs(60));
+        assert_eq!((d.step_wanted(A, true), d.step_wanted(A, false)), (0, 2));
+        d.set_step_wanted(A, Some(99));
+        assert_eq!(d.step_wanted(A, false), 5);
+        assert_eq!(d.step_wanted(B, false), 2, "B's own step");
+        d.set_step_wanted(A, None);
+        assert_eq!(d.step_wanted(A, false), 2);
+    }
+
+    /// After a restart each tablet starts on what it showed last: A on the
+    /// second display, B as a sharp extra screen at its size step.
+    #[test]
+    fn each_tablet_starts_where_it_was_after_a_restart() {
+        let dir = temp_dir("restart");
+        let file = dir.join("displays.txt");
+        let (d, _, _) = displays(Duration::from_secs(60));
+        d.remember_in(&file).unwrap();
+        let (_, a) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        drop(a);
+        let (_, b) = d.session_started(B);
+        d.set_sharp_wanted(B, true);
+        d.set_step_wanted(B, Some(3));
+        let index = d.extend(B, wanted((1920, 1088), true), &|| {}).unwrap();
+        d.switch(B, index).unwrap();
+        d.set_extend_wanted(B, true);
+        drop(b);
+
+        let (again, _, _) = displays(Duration::from_secs(60));
+        again.remember_in(&file).unwrap();
+        let (a, _a) = again.session_started(A);
+        assert_eq!(a.map(|s| s.id), Some(SECOND));
+        let (b, _b) = again.session_started(B);
+        assert!(
+            b.unwrap().primary,
+            "the extra screen is made again by the host"
+        );
+        assert!(again.extend_wanted(B) && again.sharp_wanted(B));
+        assert_eq!(again.step_wanted(B, true), 3);
+        assert!(!again.extend_wanted(A));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--display` and `--extend` on the command line win over what the
+    /// tablets showed last.
+    #[test]
+    fn the_command_line_wins_over_the_remembered_display() {
+        let dir = temp_dir("command-line");
+        let file = dir.join("displays.txt");
+        let (d, _, _) = displays(Duration::from_secs(60));
+        d.remember_in(&file).unwrap();
+        let (_, a) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        drop(a);
+
+        let (again, _, _) = displays(Duration::from_secs(60));
+        again.remember_in(&file).unwrap();
+        again.set_default_display(0).unwrap();
+        again.set_default_extend(true);
+        assert!(again.extend_by_default());
+        let (a, _a) = again.session_started(A);
+        assert!(a.unwrap().primary);
+        assert!(again.extend_wanted(A));
+        assert!(again.set_default_display(9).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--sharp` alone sets the kind of extra screen: tablets still start
+    /// on the display they showed last.
+    #[test]
+    fn sharp_alone_keeps_the_remembered_display() {
+        let dir = temp_dir("sharp");
+        let file = dir.join("displays.txt");
+        let (d, _, _) = displays(Duration::from_secs(60));
+        d.remember_in(&file).unwrap();
+        let (_, a) = d.session_started(A);
+        d.switch(A, 1).unwrap();
+        d.set_step_wanted(A, Some(4));
+        drop(a);
+
+        let (again, _, _) = displays(Duration::from_secs(60));
+        again.remember_in(&file).unwrap();
+        again.set_default_sharp(true);
+        let (a, _a) = again.session_started(A);
+        assert_eq!(a.map(|s| s.id), Some(SECOND));
+        assert!(again.sharp_wanted(A));
+        assert_eq!(again.step_wanted(A, true), 4);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -23,9 +23,9 @@ Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). 
 A peer that hasn't opened its control stream and passed step 2 (pairing included, and its answer to `InUse` below) within 5 s of connecting is dropped. Peers authenticate while a session runs, so a silent connection keeps nobody out. At most one unpaired peer is authenticated at a time: another one arriving meanwhile is closed as `busy`, and paired tablets never wait for unpaired ones. A peer arriving while the host's pairing store is busy for a moment (a tablet being saved) can't be told apart yet: at most two of those authenticate at a time, so strangers don't get around the cap that way and paired tablets aren't turned away for it.
 
 ## Another tablet in session (0.6)
-The host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. When a paired tablet has passed step 2 while another tablet's session runs:
+By default the host serves one tablet at a time, and a tablet whose user asks for the computer takes it over. With the host setting "Several tablets at once" (ADR-0014) it serves up to N tablets (2 unless set), each in a session of its own. A paired tablet that passes step 2 while the host has room gets `HostHello` and its session starts beside the others; nothing changes on the wire. The rules below apply when the host is full (with the setting off: while one tablet is in session), and the session a newcomer would take over is the one whose pen touched its screen longest ago (a pen not used yet first, then the oldest session). When a paired tablet has passed step 2 while the host is full:
 - **The same tablet** (same certificate) replaces its own session without being asked: the app restarted, the network changed, or the session moves onto the USB cable.
-- **A client of 0.6 or later** gets `InUse { by }`, the name of the tablet in session, instead of `HostHello`. If its user asked for this connection (tapped the computer, or scanned its code), it answers `TakeOver`. The host then sends `TakenOver { by }` with the new tablet's name to the old tablet (only if it is 0.6 or later, older apps just see the session end), waits up to a second for that tablet to close the connection (closing it first could drop the message unread), ends the session and continues the handshake with `HostHello`. Connections the app makes on its own (waiting for a computer on the cable, reconnecting, moving onto the cable) answer `Goodbye` and close, and the app tells its user that the computer is in use by `by`. The old tablet's reconnects are of that kind, so it doesn't take the computer back.
+- **A client of 0.6 or later** gets `InUse { by }`, the name of the tablet whose session it would take over, instead of `HostHello`. If its user asked for this connection (tapped the computer, or scanned its code), it answers `TakeOver`. The host then sends `TakenOver { by }` with the new tablet's name to the old tablet (only if it is 0.6 or later, older apps just see the session end), waits up to a second for that tablet to close the connection (closing it first could drop the message unread), ends the session and continues the handshake with `HostHello`. Connections the app makes on its own (waiting for a computer on the cable, reconnecting, moving onto the cable) answer `Goodbye` and close, and the app tells its user that the computer is in use by `by`. The old tablet's reconnects are of that kind, so it doesn't take the computer back.
 - **A client before 0.6** can't say whether its user asked. It gets `Reject { Busy }` at once, unless it paired with the code on screen in this connection, which counts as asking. Treating its reconnects as asking would let two tablets take the computer from each other in a loop.
 - **Pairing** with the valid secret is asking, whatever the version: the host doesn't send `InUse` then.
 
@@ -41,7 +41,15 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
   into that list; the host answers with `Displays` and then `SetRegion`, and the video restarts with
   a keyframe. Hosts send `Displays` only to clients whose hello says 0.2 or newer. A host that
   can make the tablet an extra screen ends the list with its offers (entries without a size);
-  choosing one adds a display, which then appears in the list as the current one.
+  choosing one adds a display, which then appears in the list as the current one. The host
+  remembers each tablet's choice and starts its next session there. The list holds the displays and
+  the tablet's own extra screen, not another tablet's. With several tablets in session, the host
+  resolves a `SelectDisplay` index against the list it last sent to that tablet, and one tablet's
+  choice can change another's display: a tablet that asks for the extra screen takes it, and the
+  tablet that had it gets `Displays` with the main display as the current one, then `SetRegion`,
+  and its session goes on there (it is never closed for this). A tablet whose display was unplugged
+  moves there too, when another tablet next changes the displays or leaves (the host doesn't watch
+  for displays plugged in or out yet), or when it chooses again.
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning
@@ -64,7 +72,8 @@ Windows names.
 
 ## Touch gestures (0.5)
 Once the session's video is set up, a host sends `TouchGestures { native }`
-to clients of 0.5 or later. With `native: true` (the host injects real touch where the fingers are:
+to clients of 0.5 or later, and again when the session gets or loses its picture later (another
+display chosen, or the main display freed by another tablet). With `native: true` (the host injects real touch where the fingers are:
 Windows, Linux with uinput or a portal that granted touch) the client sends every two-finger gesture
 as `Touch` frames, from the moment the fingers have moved a few millimetres, without deciding between
 scrolling and zooming: the computer's apps pan, zoom and rotate as on a touchscreen (maps pan, Krita
@@ -99,4 +108,7 @@ on the USB cable every second (`ListDevices`), opens three connections to that p
 relays each into its own TLS listener on `127.0.0.1`. The tablet takes the TLS client role on the
 connections it accepted and sends the usual preambles, the first connection becoming control, then
 video, then pen; nothing else changes, and the host reports the session as `TransportKind::Usb`. A
-device whose app isn't listening refuses the connection, and the host tries again a second later.
+device whose app isn't listening refuses the connection, and the host tries again a second later. An
+iPad app that waits for another computer refuses this host's certificate with the TLS alert
+`access_denied`; the relay only sees its connections close, so the host's listener keeps why a
+handshake failed by the relay's address for 30 s, and the host logs it once per episode.

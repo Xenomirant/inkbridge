@@ -100,6 +100,24 @@ inkbridge/
 - Low-latency settings: no B-frames, CBR/VBR capped, short GOP + **intra-refresh**, encoder fed from GPU textures (zero-copy where possible), frame pacing on damage (static screen → no frames).
 - Software fallback: OpenH264 (Cisco binary, patent-licensed) loaded at runtime.
 - Default: stream the display that the region maps to, scaled to the tablet's resolution and aspect; user can pick a region or a single window.
+- Displays per tablet (`ib-host/src/displays.rs`): each tablet, by its fingerprint, has its own shown
+  display, extra-screen kind and size step, and extra-screen grace. It starts on the display it
+  showed last (kept in `displays.txt` in the config folder), or on the main display if that one is
+  gone or another tablet in session shows it. There is one extra screen, and the tablet that asked
+  for it last has it. It changes hands once it was reshaped or made for that tablet. A reshape may
+  give it another id (Windows' driver restarts for a new shape), and the model takes that id. A new kind
+  needs a new screen, so the old one goes first, and if making the new one fails, neither tablet
+  has it. A session passes its display to capture and to the pen thread. Nothing reads a host-wide
+  choice. When one session changes the displays (right after the model changed, also when taking
+  the extra screen failed, and before the OS makes a new extra screen when another tablet's was
+  removed for it) or ends it tells the others, and a session whose display was taken or is
+  gone moves to the main display and goes on; one without a picture tries again. Displays plugged in or out are not watched, so an unplugged display is noticed
+  at the next such change.
+- Each session runs on a task of its own, with its own capture and encoder. Without a hardware
+  encoder, while two software encoders run, the one that started later gets a 1280×720 pixel budget
+  and 30 fps ([ADR-0014](adr/0014-several-tablets.md), decision 6), and the full ones again once it
+  runs alone. On Linux with Wayland one session at a time captures the main display, as the portal
+  gives one stream of it.
 
 ### 5.4 Tablet client (`apps/android`)
 - Kotlin + Jetpack Compose UI; **SurfaceView** with `MediaCodec` low-latency decode (`KEY_LOW_LATENCY`), presented as soon as decoded.
@@ -118,11 +136,49 @@ inkbridge/
 | macOS | `CGEvent` mouse events with tablet sub-type (pressure, tilt) + proximity events | plain mouse | No; needs **Accessibility** permission (one-time OS prompt). True virtual HID would need DriverKit entitlement — out of scope. |
 | Linux | `uinput` virtual tablet (`BTN_TOOL_PEN`, `ABS_PRESSURE`, tilt) — works on X11 and Wayland | libei / RemoteDesktop portal (no root; pointer-only until tablet support lands) · X11 XTest | uinput needs write access to `/dev/uinput` (one-time udev rule — offered, never required). |
 
+The host has one sink, on one high-priority pen thread (`ib-host/src/pen_thread.rs`). Inputs reach it
+tagged with their session, and each session has its own pen stream reassembler, region, display,
+finger gestures and scrolling, since every tablet has its own clock and sequence numbers. The
+computer has one pen, so one session holds it and only its input reaches the sink
+([ADR-0014](adr/0014-several-tablets.md), decisions 4 and 5):
+- A hovering pen takes only a free pen.
+- A pen touching its screen takes the pen from a holder that is only hovering or out of range, never
+  in the middle of a stroke.
+- Fingers (touch and scrolling) from another tablet are dropped while the holder's stroke runs.
+  Otherwise they take the pen, so that the sink is on that tablet's display.
+- Keys and text always go through.
+
+Hand-over takes the old holder's pen out of proximity, puts the sink on the new holder's display if it
+differs, and then injects the new sample. A session tells the sink what its display is (the extra
+screen, with its own input on Linux) when it starts showing it, so hand-over looks nothing up and
+starts no process. On Linux with uinput the extra screen has its own pen and touchscreen devices,
+mapped once by GNOME, so switching displays is switching devices. A session that leaves releases the sink only if it held the
+pen. The holder's input needs no lookup, so the pen path costs the same as with one session.
+
 ### 5.6 Geometry (`ib-geometry`)
 Normalised tablet coordinates → streamed region → desktop global coordinates, handling multi-monitor layouts, DPI scaling, rotation and letterboxing. Pure functions, exhaustively unit/property tested.
 
 ### 5.7 Host app (`apps/desktop`)
 Tauri (Rust backend + small web UI): tray icon, pairing QR, display/region picker, transport status (Wi-Fi/USB, latency), permission checklist with "why" explanations. Runs as a normal user process; optional autostart via per-user mechanisms only.
+
+### 5.8 Sessions (`ib-host/src/server.rs`)
+The host keeps a session map keyed by the tablet's certificate fingerprint and runs up to
+`max_sessions` sessions at once ([ADR-0014](adr/0014-several-tablets.md)). The limit is 1 unless the
+host setting "Several tablets at once" is on (the desktop window's Advanced section, or
+`--several-tablets`), then 2 unless set otherwise. Its default is decided once two-tablet latency is
+measured. Each session has its own connection, control loop, video pipeline, display choice, pen
+session id, status entry and round trip. A session's control loop waits for the tablet's next
+message or a command from another session (`DisplaysChanged`, `Stop`). Reading the control stream
+is cancel-safe (the receiver keeps the bytes of a frame read so far), so a command that comes while
+a message is half there loses nothing of it. Shared: the pen thread with its arbiter (§5.5), the
+display model (§5.3), the pairing store and the cable links. The display model is locked only to
+decide and to record: the OS makes or reshapes the extra screen without the lock (GNOME waits for
+the user's answer to its dialog), and of two requests at once the newer one wins. One function, `admit`
+(`server/admission.rs`), places an authenticated tablet: it starts beside the others while there is
+room, replaces its own session, takes over the session whose pen touched its screen longest ago if
+its user asked, and is told who is in session (`InUse`) or `Busy` otherwise. The cable links ask for
+the paired tablets not in session and for the tablets in session over Wi-Fi. `HostStatus::tablets`
+lists the tablets in session, which the tray and the window show.
 
 ## 6. Permissions matrix (the "no scary setup" promise)
 

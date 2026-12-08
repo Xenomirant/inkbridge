@@ -333,8 +333,8 @@ impl MacScreenSource {
             return Err(CaptureError::PermissionDenied(
                 "macOS is asking for the Screen Recording permission, which Inkbridge uses only \
                  to show this screen on your tablet (no audio, nothing is stored). Allow it in System Settings > Privacy & Security > Screen & System Audio \
-                 Recording for the app that runs inkbridge-host (your terminal app), then start \
-                 the host again"
+                 Recording for Inkbridge (or, for inkbridge-host, your terminal app), then \
+                 start it again"
                     .into(),
             ));
         }

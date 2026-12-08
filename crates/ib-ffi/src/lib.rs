@@ -34,7 +34,7 @@ mod errors;
 mod ink;
 mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
-pub use client::{Client, PairedHost};
+pub use client::{Attempt, Client, PairedHost};
 pub use errors::InkbridgeError;
 pub use ink::{InkSegment, InkTrail};
 pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt};
@@ -338,6 +338,25 @@ pub fn parse_pairing_code(code: String) -> Result<PairingInfo, InkbridgeError> {
     })
 }
 
+/// What the home screen says after the tablet `by` took the computer
+/// named `computer` over: "iPad is using Studio now." An empty name (a
+/// computer may not pass one on) reads "Another tablet".
+#[uniffi::export]
+pub fn taken_over_notice(by: String, computer: String) -> String {
+    match by.trim() {
+        "" => format!("Another tablet is using {computer} now."),
+        by => format!("{by} is using {computer} now."),
+    }
+}
+
+/// A tablet's name, or "another tablet" when it has none.
+fn tablet_or_another(name: &str) -> &str {
+    match name.trim() {
+        "" => "another tablet",
+        name => name,
+    }
+}
+
 #[uniffi::export]
 pub fn core_version() -> String {
     format!(
@@ -518,17 +537,29 @@ impl Session {
         !self.closed.load(Ordering::Acquire)
     }
 
-    /// Why the computer ended the session, as a sentence for the user,
-    /// once it has: "Taken over by iPad." when another tablet took the
-    /// computer over. `None` while the session runs, and when it just
-    /// dropped (`Client::better_session` then reconnects; after a take-over
-    /// it doesn't, the user taps the computer to get it back).
+    /// Why the computer ended the session, as a sentence for the pad's
+    /// status line, once it has: "Taken over by iPad." when another tablet
+    /// took the computer over. `None` while the session runs, and when it
+    /// just dropped (`Client::better_session` then reconnects; after a
+    /// take-over it doesn't, the user taps the computer to get it back).
     pub fn end_reason(&self) -> Option<String> {
-        self.taken_over
-            .lock()
-            .ok()?
-            .as_ref()
-            .map(|by| format!("Taken over by {by}."))
+        self.taken_over_by()
+            .map(|by| format!("Taken over by {}.", tablet_or_another(&by)))
+    }
+
+    /// The name of the tablet that took the computer over, ending this
+    /// session (as the computer knows it; may be empty). `None` while the
+    /// session runs, and when it just dropped.
+    pub fn taken_over_by(&self) -> Option<String> {
+        self.taken_over.lock().ok()?.clone()
+    }
+
+    /// What the home screen says after another tablet took the computer
+    /// over: "iPad is using Studio now." ([`taken_over_notice`] with this
+    /// computer's name). `None` unless it was taken over.
+    pub fn taken_over_notice(&self) -> Option<String> {
+        self.taken_over_by()
+            .map(|by| taken_over_notice(by, self.host.name.clone()))
     }
 
     /// Sends samples as unreliable datagrams (split into protocol-sized
@@ -816,7 +847,8 @@ impl Session {
     /// Hello/pairing exchange on a fresh connection (either direction), then
     /// starts the session's background tasks. `take_over`: the user asked
     /// for this connection, so it takes the computer over from another
-    /// tablet in session.
+    /// tablet in session. `stop`, when cancelled, ends the handshake.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn establish(
         runtime: tokio::runtime::Runtime,
         keep: KeepAlive,
@@ -825,8 +857,9 @@ impl Session {
         pairing: Option<([u8; ib_protocol::PAIRING_SECRET_LEN], String)>,
         screen: ClientScreen,
         take_over: bool,
+        stop: Option<&crate::client::Attempt>,
     ) -> Result<Arc<Self>, InkbridgeError> {
-        let (control, hello) = runtime.block_on(async {
+        let (control, hello) = runtime.block_on(crate::client::unless_stopped(stop, async {
             let mut control = connection
                 .open_control()
                 .await
@@ -854,7 +887,7 @@ impl Session {
             };
             let host = client_handshake(&mut control, hello, pairing, take_over).await?;
             Ok::<_, InkbridgeError>((control, host))
-        })?;
+        }))?;
 
         let tasks = spawn_session_tasks(&runtime, control, &connection, hello.region);
         let video = hello.codec.map(|_| {
@@ -1235,6 +1268,21 @@ mod tests {
             took >= Duration::from_millis(200) && took < Duration::from_secs(3),
             "{took:?}"
         );
+    }
+
+    /// The home screen's line after a take-over names the tablet and the
+    /// computer; a tablet without a name is "another tablet".
+    #[test]
+    fn a_take_over_says_who_is_using_the_computer_now() {
+        let notice = |by: &str, computer: &str| taken_over_notice(by.into(), computer.into());
+        assert_eq!(notice("iPad", "Desk PC"), "iPad is using Desk PC now.");
+        assert_eq!(
+            notice("Lenovo TB331FC", "Studio"),
+            "Lenovo TB331FC is using Studio now."
+        );
+        assert_eq!(notice(" ", "Studio"), "Another tablet is using Studio now.");
+        assert_eq!(tablet_or_another("  "), "another tablet");
+        assert_eq!(tablet_or_another("Pad"), "Pad");
     }
 
     #[test]

@@ -14,7 +14,12 @@ use ib_session::PairingStore;
 use ib_transport::PairingOffer;
 
 use crate::pen_thread::{self, PenInput, SinkFactory};
+use crate::problems::{Problems, Runner};
 use crate::{Host, HostConfig, HostStatus, platform, storage};
+
+/// What each tablet showed last, in the config folder (see
+/// [`crate::displays`]).
+const DISPLAYS_FILE: &str = "displays.txt";
 
 /// How to start the host. The defaults are the plain `inkbridge-host`.
 #[derive(Debug, Clone)]
@@ -29,6 +34,31 @@ pub struct ServiceOptions {
     /// Where the identity, pairings and settings live; `None` is the
     /// user's ([`storage::config_dir`]). Tests pass a folder of their own.
     pub config_dir: Option<PathBuf>,
+    /// Who runs the host, for the fixes of [`HostStatus::problems`].
+    pub runner: Runner,
+    /// "Several tablets at once" (ADR-0014): up to [`max_tablets`] tablets
+    /// in session, each with its own picture, one pen drawing at a time.
+    /// Off: one tablet, which another takes the computer over from.
+    ///
+    /// [`max_tablets`]: Self::max_tablets
+    pub several_tablets: bool,
+    /// How many tablets at once while `several_tablets` is on.
+    pub max_tablets: usize,
+}
+
+/// Tablets at once while "Several tablets at once" is on, unless set.
+pub const DEFAULT_MAX_TABLETS: usize = 2;
+
+impl ServiceOptions {
+    /// Tablets in session at once: one while "Several tablets at once" is
+    /// off.
+    pub fn max_sessions(&self) -> usize {
+        if self.several_tablets {
+            self.max_tablets.max(1)
+        } else {
+            1
+        }
+    }
 }
 
 impl Default for ServiceOptions {
@@ -39,6 +69,9 @@ impl Default for ServiceOptions {
             adb: false,
             fake_sink: false,
             config_dir: None,
+            runner: Runner::default(),
+            several_tablets: false,
+            max_tablets: DEFAULT_MAX_TABLETS,
         }
     }
 }
@@ -49,6 +82,8 @@ pub struct Service {
     pen_tx: std::sync::mpsc::Sender<PenInput>,
     pen_thread: Option<std::thread::JoinHandle<()>>,
     task: tokio::task::JoinHandle<()>,
+    /// Clears a missing permission's problem once the OS grants it.
+    recheck: tokio::task::JoinHandle<()>,
     config_dir: PathBuf,
     name: String,
 }
@@ -68,7 +103,7 @@ impl Service {
         // After a crash or restart the driver's monitor may be left on the
         // desktop; it belongs there only while a tablet is an extra screen.
         #[cfg(windows)]
-        if !platform::extend_wanted()
+        if !platform::extend_by_default()
             && let Err(e) = ib_capture::detach_virtual_monitor()
         {
             tracing::warn!("virtual display: {e}");
@@ -80,6 +115,11 @@ impl Service {
             .unwrap_or_else(storage::config_dir);
         let identity = storage::load_or_create_identity(&dir)?;
         let store = PairingStore::load(&dir.join("paired-devices.txt"))?;
+        // Each tablet starts on the display it showed last.
+        if let Err(e) = platform::remember_displays_in(&dir.join(DISPLAYS_FILE)) {
+            tracing::warn!("the displays tablets showed last are not known: {e}");
+        }
+        let problems = Problems::new(options.runner);
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         if crate::wayland::is_wayland_session() && !options.fake_sink {
             // Pointer control is only needed when the pressure pen (uinput)
@@ -93,40 +133,36 @@ impl Service {
             let uinput = ib_inject::UinputPenSink::new(probe).is_ok();
             if let Err(e) = crate::wayland::connect(&dir, !uinput) {
                 tracing::warn!("Wayland screen sharing unavailable: {e:#}");
+                problems.raise(crate::HostProblem::wayland_portal(
+                    options.runner,
+                    &format!("{e:#}"),
+                ));
             }
         }
-        let region = match options.display {
-            Some(number) => platform::select_display(number)?,
-            None => platform::primary_display(),
+        // Where the pen starts, until a tablet's session puts it elsewhere.
+        let start = match options.display {
+            Some(number) => Some(platform::select_display(number)?),
+            None => platform::main_display(),
         };
-        platform::explain_permissions();
+        let region = match &start {
+            Some(display) if options.display.is_some() => display.bounds,
+            _ => platform::primary_display(),
+        };
+        let on = start.as_ref().filter(|d| !d.primary).map(|d| d.id);
+        // The app shows the permissions it lacks in its window instead.
+        if options.runner == Runner::Cli {
+            platform::explain_permissions();
+        }
 
         let fake = options.fake_sink;
         let make_sink: SinkFactory = if fake {
             Box::new(|| Ok(Box::new(LoggingSink(FakePenSink::default())) as Box<dyn PenSink>))
         } else {
-            Box::new(move || platform::pen_sink(region))
+            Box::new(move || platform::pen_sink(region, on))
         };
-        // Advertise what the backend actually delivers (probe it once).
-        let probe = |s: &mut dyn PenSink| {
-            (
-                s.features(),
-                s.keys().is_some(),
-                s.pointer().is_some_and(PointerSink::native_touch),
-            )
-        };
-        let (pen_features, keyboard, touch) = if fake {
-            probe(&mut FakePenSink::default())
-        } else {
-            platform::pen_sink(region).map_or_else(
-                |e| {
-                    tracing::warn!("{e}");
-                    (ib_protocol::PenFeatures::default(), false, false)
-                },
-                |mut s| probe(&mut *s),
-            )
-        };
-        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region)?;
+        let (pen_features, keyboard, touch) = probe_pen(fake, region, on, &problems);
+        let sink_on = start.map(|d| (d.id, d.bounds));
+        let (pen_tx, pen_thread) = pen_thread::spawn(make_sink, region, sink_on, problems.clone())?;
 
         let name = platform::host_name();
         let config = HostConfig {
@@ -137,9 +173,16 @@ impl Service {
             keyboard,
             touch,
             video: platform::video_supported(),
+            max_sessions: options.max_sessions(),
         };
-        let host = Host::new(identity, config, store, pen_tx.clone())?;
-        tracing::info!(addr = %host.local_addr()?, ?region, config = %dir.display(), "host listening");
+        let host = Host::with_problems(identity, config, store, pen_tx.clone(), problems.clone())?;
+        tracing::info!(
+            addr = %host.local_addr()?,
+            ?region,
+            config = %dir.display(),
+            tablets_at_once = options.max_sessions(),
+            "host listening"
+        );
         // Cable links: tethering and iPads (usbmuxd) need no setup.
         for link in crate::links::defaults() {
             host.add_link(link);
@@ -152,11 +195,13 @@ impl Service {
         let task = tokio::spawn(host.clone().run(|name| {
             tracing::info!(device = name, "paired; pairing is closed");
         }));
+        let recheck = tokio::spawn(recheck_permissions(problems));
         Ok(Self {
             host,
             pen_tx,
             pen_thread: Some(pen_thread),
             task,
+            recheck,
             config_dir: dir,
             name,
         })
@@ -188,18 +233,60 @@ impl Service {
     }
 
     /// Stops the host: ends the tablet's session, removes the extra screen
-    /// (it would stay on the desktop after the process) and releases the
-    /// pen.
+    /// (it would stay on the desktop after the process), stops writing down
+    /// the tablets' displays and releases the pen.
     pub fn shutdown(mut self) {
         self.host.end_session();
         self.task.abort();
-        platform::stop_extending();
+        self.recheck.abort();
+        platform::stop_displays();
         let _ = self.pen_tx.send(PenInput::Shutdown);
         if let Some(t) = self.pen_thread.take() {
             let _ = t.join();
         }
     }
 }
+
+/// What the pen backend delivers (probed once, to advertise it): its
+/// features, whether it types and whether it injects real touch. A backend
+/// that can't be used is raised in `problems`.
+fn probe_pen(
+    fake: bool,
+    region: ib_geometry::Region,
+    display: Option<u64>,
+    problems: &Problems,
+) -> (ib_protocol::PenFeatures, bool, bool) {
+    let probe = |s: &mut dyn PenSink| {
+        (
+            s.features(),
+            s.keys().is_some(),
+            s.pointer().is_some_and(PointerSink::native_touch),
+        )
+    };
+    if fake {
+        return probe(&mut FakePenSink::default());
+    }
+    platform::pen_sink(region, display).map_or_else(
+        |e| {
+            tracing::warn!("{e}");
+            problems.pen_failed(&e);
+            (ib_protocol::PenFeatures::default(), false, false)
+        },
+        |mut s| probe(&mut *s),
+    )
+}
+
+/// Clears a missing permission's problem once the user has granted it.
+async fn recheck_permissions(problems: Problems) {
+    loop {
+        tokio::time::sleep(PERMISSION_RECHECK).await;
+        problems.recheck(crate::problems::granted);
+    }
+}
+
+/// How often a missing permission is looked at again: the user grants it
+/// in the OS's settings while Inkbridge runs.
+const PERMISSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The Advanced adb link, if adb was found. Without adb the host runs
 /// without it: everything else still works, so it is no reason to stop.
@@ -283,7 +370,8 @@ mod tests {
         .unwrap();
         assert_eq!(service.config_dir(), dir);
         let mut status = service.status();
-        assert_eq!(status.borrow().tablet, None);
+        assert_eq!(status.borrow().tablets, []);
+        assert_eq!(status.borrow().problems, [], "the fake pen works");
         let offer = service.open_pairing().await.unwrap();
         assert!(offer.to_uri().starts_with("inkbridge:pair?"));
         status.changed().await.unwrap();
@@ -296,6 +384,31 @@ mod tests {
             "identity kept in the test's folder"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Several tablets at once" is off by default: one tablet, which
+    /// another takes the computer over from (ADR-0013). On, the limit is
+    /// two unless set.
+    #[test]
+    fn several_tablets_are_off_by_default_and_two_when_on() {
+        let off = ServiceOptions::default();
+        assert!(!off.several_tablets);
+        assert_eq!(off.max_sessions(), 1);
+        let on = ServiceOptions {
+            several_tablets: true,
+            ..ServiceOptions::default()
+        };
+        assert_eq!(on.max_sessions(), 2);
+        let three = ServiceOptions {
+            max_tablets: 3,
+            ..on.clone()
+        };
+        assert_eq!(three.max_sessions(), 3);
+        let off_with_a_limit = ServiceOptions {
+            several_tablets: false,
+            ..three
+        };
+        assert_eq!(off_with_a_limit.max_sessions(), 1);
     }
 
     /// adb wanted but missing: the host starts without the adb link.

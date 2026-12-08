@@ -117,9 +117,9 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   (a switch takes 120-180 ms) and the pen on the second display.
 - **The tablet as an extra screen:** in the tablet's Screen menu, or `--extend` on the host. The
   host adds a virtual display (`CGVirtualDisplay`, a private API: ADR-0008), captures it and puts
-  the pen on it. It follows the tablet's rotation, and stays 15 s after a session ends so a
-  reconnect keeps the windows in place. Two kinds, because the TB331FC's decoders stop at 1920x1088
-  while its screen is 1920x1200:
+  the pen on it. It follows the tablet's rotation, and stays 15 s after a session ends so the
+  same tablet reconnecting keeps the windows in place. Two kinds, because the TB331FC's decoders
+  stop at 1920x1088 while its screen is 1920x1200:
   - "fill the tablet": the display has the tablet's shape (2560x1600, 1280x800 points at 2x). The
     picture is 1740x1088, stretched by 10 % on the tablet, so text is soft.
   - "sharpest picture (thin bars)" (`--extend --sharp`): the display is exactly what the decoder
@@ -275,14 +275,160 @@ own (home-screen USB watch, reconnects, moving onto the cable) hear "In use by P
 of waiting, so the tablet that lost the computer doesn't take it back. Apps before 0.6 get Busy
 unless they pair. While a session runs the cable links dial the other tablets every 3 s, so an iPad
 on `usbmuxd` can take over too. The core's errors are now plain sentences (unreachable names every
-address tried) on both apps, and VPN and tunnel addresses go last in the pairing code. The pad of
-the tablet that lost the computer shows why (`Session.endReason()`) instead of "reconnecting".
-The Android app then leaves the pad for the home screen, which says "iPad is using Desk PC now.", and
-doesn't reopen the pad at the next start. Its home screen also keeps a failed connection's reason
-("In use by Pad.") until the next connection: it used to clear it at once.
+address tried) on both apps, and VPN and tunnel addresses go last in the pairing code.
+The tablet that lost the computer goes back to its home screen, which shows the core's line
+(`Session.takenOverNotice()`, "iPad is using Desk PC now."); the apps no longer word or parse it.
+Its keeper stops there, so it doesn't fight for the computer:
+- Over Wi-Fi it stays on the home screen until its user taps the computer, also after the other
+  tablet leaves.
+- On a cable it waits on the home screen for the computer to dial it. While the other tablet is in
+  session that wait hears "In use by …" and gives up, so it doesn't take the computer back by
+  itself. Once the computer is free again, it dials this tablet as any paired tablet on the cable,
+  and the session starts without a tap (as it would on a fresh start).
+- The Android app doesn't reopen the pad at the next start. If Android stopped the app while its
+  pad was in the background, the next start brings the pad back with `Client.reconnect`, which
+  never takes over: while another tablet is in session it fails with "In use by …" and the app
+  gives the pad up. Cancel while it is coming back gives it up too. Only a tap
+  (`Client.connect`) takes over.
+- On Android the take-over line goes after 5 minutes (it may no longer be true by then) or at the
+  next connection; a failed connection's reason ("In use by Pad.") stays until the next connection.
+  The iPad keeps either line until the next connection.
+- On the iPad the take-over can arrive while the app is in the background: it goes to the home
+  screen then, and waits for the cable only once it is back in the foreground.
 Tested on loopback with fake tablets only. To do: two real tablets. Using both connected tablets at
 once (each with its own pen and picture) is what the user wants where possible: the next design
 step (see ADR-0013, Consequences).
+
+Several tablets (ADR-0014), step 1 done: the host decides who gets a session in one function,
+`admit` (`ib-host/src/server/admission.rs`), with a limit of one session, so nothing changes yet.
+With a higher limit, a tablet whose user asks takes the place of the session whose pen was used
+longest ago (the oldest session on a tie), and connections an app makes on its own are refused as
+today. Pen use isn't tracked yet: with one session there is nothing to choose.
+
+Step 2 done: a pen arbiter in the one pen thread (`ib-host/src/pen_thread.rs`, rules in
+`docs/architecture.md` §5.5). Every input carries its session, each session keeps its own pen
+stream, region, display, touch mapping and scrolling, and only the session holding the pen reaches
+the sink. The host still runs one session, which takes the free pen with its first input, so nothing
+changes yet. Tested with two simulated tablets (clocks hours apart, contact taking the pen from a
+hovering tablet, strokes never taken over, one tablet leaving during the other's stroke, fingers
+waiting for the stroke). The pen thread's own time per pen batch stays at about 45 ns in release on
+the MacBook (`time_per_pen_batch`, an ignored timing test). Step 4 tells admission when each
+session's pen last touched.
+
+Step 3 done: display state per tablet (`ib-host/src/displays.rs`, ADR-0014 decision 3). The display
+model keeps, per tablet fingerprint, the display it shows, its extra-screen kind and size step, and
+its own 15 s extra-screen grace (only the same tablet coming back keeps the extra screen). A tablet
+starts on the display it showed last, also after a restart: the host writes it to `displays.txt` in
+the config folder, next to `paired-devices.txt`. If that display is gone, or another tablet in
+session shows it, the tablet shows the main display. `--display` and `--extend` on the command line
+win over what tablets showed last, `--sharp` only over the kind of extra screen. There is one extra
+screen: a tablet that asks for it takes it, and the display model moves the tablet that had it to
+the main display (it is not closed). Its running session follows only in step 4, which can't happen
+yet with one session at a time. Another tablet's extra screen is not in a tablet's display menu. A
+session ends in the display model also when the host stops and aborts it, so a host restarted in
+the same process (the desktop app) counts no tablet as still in session. Capture (`platform::mac_source`, `windows_source`,
+`capture_source`) and `VideoPipeline::start` take the session's display instead of a global choice,
+and each session tells the pen thread its display at its start (a sink already there is left alone,
+so nothing slow such as GNOME's tablet mapping runs again). With one session nothing changes except
+that each tablet starts where it was last. Tested on the fake display backend with two tablets
+(their own displays, a taken display, the extra screen moving to the newer request, the grace per
+tablet, the file in a temporary folder across a restart, a session cut off by a host stop). Not
+checked on real displays yet. Step 4 below makes the session of the tablet whose extra screen was
+taken follow.
+
+Step 4 done: several sessions, behind the host setting "Several tablets at once"
+(`ServiceOptions::several_tablets` and `max_tablets`, the desktop window's Advanced section and
+`settings.json`, `inkbridge-host --several-tablets` / `--max-tablets N`). It is off by default until
+step 5 has measured two tablets (decision 7): then the host keeps one session and the take-over of
+ADR-0013, as before. On, the limit is 2 unless set.
+- The server keeps a session map keyed by fingerprint (`ib-host/src/server.rs`). Each session runs
+  on a task of its own, with its own connection, control loop, video pipeline, display choice, pen
+  session id, status entry and round trip. What a session waits for (an extra screen appearing,
+  capture opening or stopping) runs through `block_in_place`, so it holds up no other session. The pen thread with its arbiter, the display model, the pairing store and the
+  cable links are shared. `admit` gets the limit, and each session's last pen contact (one atomic
+  store per touching batch, on the network task after the batch went to the pen thread). A tablet
+  that answers `InUse` with `TakeOver` replaces the tablet it was told about, if that one still runs.
+- `HostStatus::tablets` lists the tablets in session (`tablet()` gives the first). The window lists
+  each with its link and round trip, the tray's menu line names each, and each one that connects
+  gets a notification.
+- While there is room, the cable links dial the paired tablets not in session, and every tablet in
+  session over Wi-Fi to move onto the cable. Cables that carry a session are not dialled.
+- `SelectDisplay` is resolved against the menu last sent to that session, by the display's id. A
+  session that changes the displays, or ends, tells the others (`DisplaysChanged`). The command
+  may come while a message from the tablet is half there: reading the control stream keeps what it
+  read, so the message is read whole after the command. A session tells the others right after
+  the display model changed, before its own capture opens again, and also when taking the extra
+  screen failed (the other tablet's screen may be gone by then). The tablet losing the extra
+  screen is told as soon as the model took it away: after the reshape, or before the OS makes a
+  new one of another kind (GNOME's dialog may wait for the user). The extra screen changes hands
+  only once it was reshaped or made for the new tablet. The display model is not locked while the
+  OS makes or reshapes the extra screen (GNOME waits for its dialog), so other sessions and the pen
+  go on. Of two requests at once the newer one wins, the older one fails and its screen is dropped.
+  A host stop also drops a screen still being made. Tested on the fake backend with a create that
+  waits. One whose display was taken (its extra
+  screen) or is gone moves to the main display, restarts its capture there and sends the new list.
+  It is never closed for this. One without a picture tries again (the main display's one stream may
+  be free now) and sets up touch for the picture. Nothing watches for displays plugged in or out:
+  an unplugged display is noticed at the next change by another session, or when the tablet
+  chooses again.
+- Without a hardware encoder, while two software encoders run, the one that started later gets a
+  1280×720 pixel budget and 30 fps (decision 6). A pipeline keeps its place when it rebuilds its
+  encoder for a new region, and a reduced one goes back to the full size and 60 fps within a second
+  once it runs alone. Hardware encoders are not limited.
+- Linux on Wayland: one session at a time captures the main portal stream. A second session on the
+  main display has no picture until it chooses another display (the extra screen) or the first
+  leaves. Step 6 (a fan-out of the latest frame) lifts this. On X11 each session captures on its own.
+- Session problems (screen capture, software encoder) are kept per session: the status shows one
+  while any session has it, and a session clears only its own, when its capture works again or it
+  ends.
+- The pen moving between tablets on different displays waits for nothing. A session tells the pen
+  thread what its display is (the extra screen, and on Linux its own portal input) when it shows
+  it, so hand-over doesn't lock the display model. That lookup doesn't wait while the OS reshapes
+  the extra screen for another tablet (seconds on Windows): only a screen with input of its own
+  (Linux, whose reshape only compares sizes) is asked for it. On Linux with uinput the extra
+  screen has its own pen and touchscreen devices, mapped by GNOME once when a tablet shows it, on
+  a thread of its own (`docs/linux.md`). Hand-over switches devices and starts no `gdbus` or `gsettings`. Tested with
+  fakes: two tablets taking turns between the main display and the extra screen map once, and a
+  slow mapping doesn't hold up the caller. Not checked on a real GNOME desktop yet, nor how long a
+  new device takes before GNOME uses it (the first samples on a just-made extra screen may be lost).
+Tested on loopback with fake tablets: two tablets in session at once, both with a picture from a
+fake screen and both pens injected through the real pen thread in turn; one more tablet whose user
+asks takes over the session whose pen touched longest ago, and an automatic connection is told
+that tablet's name; the cable wants with room; a menu index outside the list sent; the setting's
+defaults; a session whose capture takes long to open while another tablet connects and answers a
+Ping; a message that arrives in two parts with a display change in between; on a fake display
+model, a choice resolved by id after a display was unplugged, a taken extra screen moving the
+other tablet to the main display (also when making the new one fails, and before the taker's
+capture opens), and on a main display of one stream, touch and the picture following when the
+first tablet leaves or chooses another display; a reduced software encoder full again once alone;
+one tablet's capture problem listed while the other has a picture, until its own session ends.
+Not checked yet: two real tablets, the taken extra screen on a real Mac (an ignored test,
+`a_taken_extra_screen_moves_the_other_tablet`), Windows and Linux hosts with two sessions, and
+latency with two pipelines (step 5).
+
+## Problems in sight (2026-12-08)
+- **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
+  its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test
+  picture, the hardware encoder falling back to the CPU, a pen backend that can't be used, the
+  Wayland portal, and the macOS Screen Recording and Accessibility permissions. A session's problems
+  are its own and clear when it ends (with several tablets, the others' stay), Accessibility's once macOS grants it (checked every 2 s), Screen Recording's
+  once capture works (its grant applies only to a new process), a pen backend's once a sample gets
+  through. The desktop window's status card and the tray tooltip show them; on macOS
+  with "Open System Settings" (the pane of the permission) and, for Screen Recording, which needs a
+  new process, "Restart Inkbridge". `inkbridge-host` prints each new one; its fixes name the
+  terminal app, the app's name Inkbridge.
+- **Cable diagnostics:** the host's TLS listener remembers for 30 s why a connection failed its
+  handshake, so the iPad's `usbmuxd` relays can ask. An iPad that waits for another computer refuses
+  this host's certificate (`access_denied`): the log says "The iPad <serial> on USB is waiting for
+  another computer" once per episode (until the refusals stop for 30 s or a session runs). Other
+  handshake failures on cable links (iPad relays, Android tethering) are logged at info with the
+  reason, at most once a minute per device. Meanwhile the iPad is dialled at every look, and
+  "connecting over the cable" goes to the debug log.
+- **Cancel while connecting:** both apps name the computer they connect or reconnect to and have a
+  Cancel button. The core's `Attempt` stops `Client::connect` and `Client::reconnect`
+  (`Cancelled`) and `Client::better_session` at once, the handshake included; a session that started as the cancel
+  came is closed. Cancel on the home screen leaves it ready; on the pad it goes back to the
+  computers. Tested in the core with a computer that never answers; not yet on the devices.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

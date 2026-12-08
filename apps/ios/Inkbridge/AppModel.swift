@@ -17,6 +17,13 @@ final class AppModel: ObservableObject {
     let client: Client?
     private var usbWatch: Task<Void, Never>?
     private var keeper: Task<Void, Never>?
+    /// Whether the app is in the foreground (`setActive(_:)`): only then
+    /// does it wait for the USB cable.
+    private var active = false
+    /// The connection being made from the home screen (Cancel stops it).
+    private var connecting: Attempt?
+    /// The keeper's reconnecting (leaving the pad stops it).
+    private var reconnecting: Attempt?
 
     init() {
         client = try? Client(dataDir: Self.dataDir.path, deviceName: Self.deviceName)
@@ -63,10 +70,18 @@ final class AppModel: ObservableObject {
         status = pair ? "Pairing with \(label)…" : "Connecting to \(label)…"
         stopWatching()
         let screen = Self.screen()
+        let attempt = Attempt()
+        connecting = attempt
         Task.detached {
             // Wi-Fi and the USB cable at once; the first to answer is used.
-            let result = Result { try client.connect(code: code, pair: pair, screen: screen) }
+            let result = Result { try client.connect(code: code, pair: pair, screen: screen, attempt: attempt) }
             await MainActor.run {
+                // Cancelled: the home screen has moved on.
+                guard self.connecting === attempt else {
+                    if case .success(let session) = result { Task.detached { session.disconnect() } }
+                    return
+                }
+                self.connecting = nil
                 self.busy = false
                 switch result {
                 case .success(let session): self.show(session)
@@ -76,6 +91,18 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Cancel while connecting: the core stops trying, and the home screen
+    /// is ready again.
+    func cancelConnecting() {
+        guard let attempt = connecting else { return }
+        attempt.cancel()
+        connecting = nil
+        busy = false
+        status = ""
+        refresh()
+        watchUsb()
     }
 
     private func show(_ session: Session) {
@@ -92,19 +119,24 @@ final class AppModel: ObservableObject {
     /// reconnecting: taking it back is the user's tap.
     private func keepGoing() {
         keeper?.cancel()
+        reconnecting?.cancel()
         guard let client else { return }
         let screen = Self.screen()
+        let attempt = Attempt()
+        reconnecting = attempt
         keeper = Task.detached {
             while !Task.isCancelled {
                 guard let current = await MainActor.run(body: { self.session }) else { return }
-                if let reason = current.endReason() {
-                    let notice = takenOverNotice(reason: reason, computer: current.host().name)
+                // The core words the home screen's line ("Pad is using Studio now.").
+                if let notice = current.takenOverNotice() {
                     await MainActor.run {
                         if self.session === current { self.leave(saying: notice) }
                     }
                     return
                 }
-                guard let better = client.betterSession(current: current, screen: screen, timeoutMs: 1500) else {
+                guard let better = client.betterSession(
+                    current: current, screen: screen, timeoutMs: 1500, attempt: attempt
+                ) else {
                     continue
                 }
                 await MainActor.run {
@@ -120,10 +152,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Back to the home screen, which shows `notice`; the session ends.
+    /// Back to the home screen, which shows `notice`; the session ends, and
+    /// so does any reconnecting (the pad's Cancel). Runs on the main actor,
+    /// also when the keeper calls it while the app is in the background:
+    /// then the USB wait starts only once the app is back in the foreground
+    /// (`setActive(_:)`).
     func leave(saying notice: String = "") {
         keeper?.cancel()
         keeper = nil
+        reconnecting?.cancel()
+        reconnecting = nil
         if let session {
             Task.detached { session.disconnect() }
         }
@@ -135,10 +173,18 @@ final class AppModel: ObservableObject {
 
     // MARK: USB
 
-    /// While the home screen shows, waits for a paired computer to connect
-    /// over the USB cable (it dials the iPad through usbmuxd).
+    /// The scene came to the foreground (`true`) or left it: only a
+    /// foreground app can take a USB session.
+    func setActive(_ now: Bool) {
+        active = now
+        if now { watchUsb() } else { stopWatching() }
+    }
+
+    /// While the home screen shows in the foreground, waits for a paired
+    /// computer to connect over the USB cable (it dials the iPad through
+    /// usbmuxd).
     func watchUsb() {
-        guard let client, usbWatch == nil, session == nil, !hosts.isEmpty else { return }
+        guard let client, active, usbWatch == nil, session == nil, !hosts.isEmpty else { return }
         let screen = Self.screen()
         usbWatch = Task.detached {
             while !Task.isCancelled {
@@ -188,7 +234,7 @@ final class AppModel: ObservableObject {
         switch known {
         case .InvalidCode(let message), .Unreachable(let message), .Rejected(let message),
              .Busy(let message), .Incompatible(let message), .Transport(let message),
-             .Storage(let message):
+             .Storage(let message), .Cancelled(let message):
             return message
         }
     }

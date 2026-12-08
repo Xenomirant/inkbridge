@@ -187,6 +187,9 @@ pub struct FakeScreenSource {
     frame_no: u64,
     /// The screen stops changing after this many frames.
     still_after: Option<u64>,
+    /// Capture can't start, for this reason (tests of what the host
+    /// reports then).
+    unavailable: Option<String>,
 }
 
 impl FakeScreenSource {
@@ -195,6 +198,15 @@ impl FakeScreenSource {
     pub fn still_after(frames: u64) -> Self {
         Self {
             still_after: Some(frames),
+            ..Self::default()
+        }
+    }
+
+    /// A screen that can't be captured: [`ScreenSource::start`] fails as
+    /// a real backend does when, say, no display is connected.
+    pub fn unavailable(reason: &str) -> Self {
+        Self {
+            unavailable: Some(reason.to_owned()),
             ..Self::default()
         }
     }
@@ -220,6 +232,9 @@ impl ScreenSource for FakeScreenSource {
     }
 
     fn start(&mut self, region: Region) -> Result<(), CaptureError> {
+        if let Some(reason) = &self.unavailable {
+            return Err(CaptureError::Unavailable(reason.clone()));
+        }
         self.region = Some(region);
         Ok(())
     }
@@ -241,5 +256,31 @@ impl ScreenSource for FakeScreenSource {
             height: region.height,
             data: FrameData::Cpu([shade, shade, shade, 0xFF].repeat(px)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fake fails to start like a real backend without a screen, and
+    /// otherwise gives frames of the region it captures.
+    #[test]
+    fn the_fake_can_be_unavailable() {
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 2,
+        };
+        let mut broken = FakeScreenSource::unavailable("no display");
+        assert!(matches!(
+            broken.start(region),
+            Err(CaptureError::Unavailable(reason)) if reason == "no display"
+        ));
+        let mut fake = FakeScreenSource::default();
+        fake.start(region).unwrap();
+        let frame = fake.next_frame(Duration::ZERO).unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (4, 2));
     }
 }

@@ -10,7 +10,7 @@ object SessionHolder {
 
     /** Why the last connection failed or session ended, for the home screen ([HomeStatus.idle]). */
     @Volatile
-    var notice: String? = null
+    var notice: Notice? = null
 
     /** Ends the current session in the background (disconnect briefly blocks). */
     fun close() {

@@ -4,12 +4,14 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlin.concurrent.thread
+import org.inkbridge.core.Attempt
 import org.inkbridge.core.Session
 import org.inkbridge.core.coreVersion
 import org.inkbridge.core.parsePairingCode
@@ -19,10 +21,17 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var storage: Storage
     private lateinit var status: TextView
+    private lateinit var cancel: TextView
     private lateinit var hostList: LinearLayout
     private lateinit var handLabel: TextView
 
     @Volatile private var busy = false
+
+    /** The connection being made (UI thread only): Cancel stops it. */
+    private var attempt: Attempt? = null
+
+    /** Whether the user asked for [attempt] (not the app bringing back a pad after a restart). */
+    private var attemptTapped = true
 
     private val scan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         r.data?.getStringExtra(ScanActivity.EXTRA_CODE)?.let { pair(it) }
@@ -37,11 +46,13 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent, recreated = savedInstanceState != null)
         if (storage.hand == null) askHand()
         // Android stopped the app while a pad was open (an update, low
-        // memory): carry on where the user was.
+        // memory): carry on where the user was, unless another tablet took
+        // the computer meanwhile. That is the app's doing, not the user's,
+        // so it doesn't take the computer back.
         if (savedInstanceState == null && SessionHolder.session == null) {
             storage.openPad?.let { code ->
                 val name = Core.client(this).pairedHosts().firstOrNull { it.code == code }?.name ?: "computer"
-                connect(code, pair = false, label = name)
+                connect(code, pair = false, label = name, tapped = false)
             }
         }
     }
@@ -66,6 +77,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         usbWatcher.stop()
+        status.removeCallbacks(noticeExpired) // onResume shows the line again
     }
 
     /** One USB watcher thread at most, also over a quick pause and resume while it waits. */
@@ -128,6 +140,17 @@ class MainActivity : ComponentActivity() {
             )
             status = Ui.label(context, "", 15f, Ui.ACCENT).apply { setPadding(0, 0, 0, pad / 2) }
             addView(status)
+            // While connecting: stops the attempt.
+            cancel = Ui.chip(context, "Cancel") { cancelConnecting() }.apply {
+                visibility = android.view.View.GONE
+            }
+            addView(
+                cancel,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = pad / 2 }
+            )
             hostList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
             addView(hostList)
             addView(
@@ -206,8 +229,19 @@ class MainActivity : ComponentActivity() {
                 ).apply { bottomMargin = gap }
             )
         }
-        if (!busy) status.text = HomeStatus.idle(SessionHolder.notice, hosts.isNotEmpty())
+        if (!busy) showNotice(hosts.isNotEmpty())
+        cancel.visibility = if (busy) android.view.View.VISIBLE else android.view.View.GONE
     }
+
+    /** The idle status line, again when its notice expires ([Notice.untilMs]). */
+    private fun showNotice(hasHosts: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        status.removeCallbacks(noticeExpired)
+        status.text = HomeStatus.idle(SessionHolder.notice, now, hasHosts)
+        HomeStatus.changesIn(SessionHolder.notice, now)?.let { status.postDelayed(noticeExpired, it) }
+    }
+
+    private val noticeExpired = Runnable { refresh() }
 
     /**
      * Which hand the user draws with. Asked once at the first start; tapping the line on the
@@ -247,32 +281,63 @@ class MainActivity : ComponentActivity() {
     private fun pair(code: String) {
         val info = runCatching { parsePairingCode(code) }.getOrElse {
             // The core says what is wrong with the code; a connection under way goes on.
-            SessionHolder.notice = HomeStatus.failure(it)
+            SessionHolder.notice = Notice(HomeStatus.failure(it))
             refresh()
             return
         }
         connect(code, pair = true, label = info.addresses.firstOrNull() ?: "computer")
     }
 
-    private fun connect(code: String, pair: Boolean, label: String) {
+    /**
+     * Connects to the computer of [code]. [tapped]: the user asked (a tap, a scanned code), so
+     * this tablet takes the computer over from another one in session; otherwise (bringing back
+     * a pad after a restart) it doesn't.
+     */
+    private fun connect(code: String, pair: Boolean, label: String, tapped: Boolean = true) {
         if (busy) return
         busy = true
         SessionHolder.notice = null
-        status.text = if (pair) "Pairing with $label…" else "Connecting to $label…"
+        status.text = HomeStatus.connecting(label, pair)
         refresh()
         val metrics = resources.displayMetrics
         val client = Core.client(this)
+        val mine = Attempt()
+        attempt = mine
+        attemptTapped = tapped
         thread(name = "inkbridge-connect") {
             // The network and the USB cable at once; the first to answer is used.
             val result = runCatching {
-                client.connect(code, pair, VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels))
+                val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
+                if (tapped) client.connect(code, pair, screen, mine) else client.reconnect(code, screen, mine)
             }
             runOnUiThread {
+                if (attempt !== mine) {
+                    // Cancelled: this screen has moved on.
+                    result.onSuccess { SessionHolder.release(it) }
+                    return@runOnUiThread
+                }
+                attempt = null
                 busy = false
-                result.onSuccess { session -> onConnected(session) }.onFailure { fail(it) }
+                result.onSuccess { session -> onConnected(session) }.onFailure {
+                    if (!tapped && PadReturn.forgetAfterFailedRestore(it)) storage.openPad = null
+                    fail(it)
+                }
                 refresh()
             }
         }
+    }
+
+    /**
+     * Cancel while connecting: the core stops trying, and this screen is ready again. A pad the
+     * app was bringing back is forgotten ([PadReturn.forgetAfterCancelledRestore]).
+     */
+    private fun cancelConnecting() {
+        val running = attempt ?: return
+        running.cancel()
+        attempt = null
+        if (PadReturn.forgetAfterCancelledRestore(attemptTapped)) storage.openPad = null
+        busy = false
+        refresh()
     }
 
     private fun onConnected(session: Session) {
@@ -292,7 +357,7 @@ class MainActivity : ComponentActivity() {
     private fun fail(t: Throwable) {
         busy = false
         // Stays on the home screen until the next connection.
-        SessionHolder.notice = HomeStatus.failure(t)
+        SessionHolder.notice = Notice(HomeStatus.failure(t))
         refresh()
     }
 

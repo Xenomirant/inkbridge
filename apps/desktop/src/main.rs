@@ -3,7 +3,8 @@
 //!
 //! It runs the same [`ib_host::service::Service`] as `inkbridge-host` in the
 //! background. The tray icon shows whether a tablet is connected; its menu
-//! and a small window show the details, pair tablets and manage pairings.
+//! and a small window show the details of each connected tablet, pair
+//! tablets and manage pairings.
 //! Closing the window keeps Inkbridge running; "Quit" stops it.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -17,7 +18,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ib_host::service::{Service, ServiceOptions};
-use ib_host::{HostStatus, TabletStatus};
+use ib_host::{HostProblem, HostStatus, ProblemKind, Runner, TabletStatus};
 use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -45,7 +46,7 @@ impl AppState {
     }
 }
 
-/// The connected tablet, for the window.
+/// A connected tablet, for the window.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct TabletView {
     name: String,
@@ -62,13 +63,38 @@ struct PairedView {
     last_used: String,
 }
 
+/// Something that keeps Inkbridge from working fully, for the window.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct ProblemView {
+    /// [`ProblemKind::id`], for "Open System Settings".
+    kind: &'static str,
+    summary: String,
+    fix: String,
+    /// macOS: a System Settings pane fixes it ([`open_settings`]).
+    settings: bool,
+    /// The fix takes effect once Inkbridge starts again ([`restart_app`]).
+    restart: bool,
+}
+
+fn problem_view(p: &HostProblem) -> ProblemView {
+    ProblemView {
+        kind: p.kind.id(),
+        summary: p.summary.clone(),
+        fix: p.fix.clone(),
+        settings: cfg!(target_os = "macos") && p.kind.settings_url().is_some(),
+        restart: p.kind.needs_restart(),
+    }
+}
+
 /// Everything the window shows.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct StatusView {
     computer: String,
-    tablet: Option<TabletView>,
+    /// The tablets in session, in the order they connected.
+    tablets: Vec<TabletView>,
     pairing_open: bool,
     paired: Vec<PairedView>,
+    problems: Vec<ProblemView>,
 }
 
 /// A pairing code to show.
@@ -114,12 +140,14 @@ async fn status_view(state: &AppState) -> Result<StatusView, String> {
         .collect();
     Ok(StatusView {
         computer,
-        tablet: status
-            .tablet
-            .as_ref()
-            .map(|t| tablet_view(t, host.tablet_rtt())),
+        tablets: status
+            .tablets
+            .iter()
+            .map(|t| tablet_view(t, host.tablet_rtt(t.fingerprint)))
+            .collect(),
         pairing_open: status.pairing_open,
         paired,
+        problems: status.problems.iter().map(problem_view).collect(),
     })
 }
 
@@ -162,8 +190,13 @@ async fn forget(state: tauri::State<'_, AppState>, fingerprint: String) -> Resul
 
 /// The Advanced section of the window.
 #[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, as the window shows them"
+)]
 struct AdvancedView {
     adb: bool,
+    several_tablets: bool,
     autostart: bool,
     /// "windows" or "macos": which extra-screen setup applies.
     os: &'static str,
@@ -174,8 +207,10 @@ struct AdvancedView {
 #[tauri::command]
 fn advanced(app: AppHandle) -> AdvancedView {
     use tauri_plugin_autostart::ManagerExt;
+    let settings = settings::load();
     AdvancedView {
-        adb: settings::load().adb,
+        adb: settings.adb,
+        several_tablets: settings.several_tablets,
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         os: std::env::consts::OS,
         extra_screen_installed: ib_host::platform::extend_supported(),
@@ -206,6 +241,16 @@ async fn set_adb(app: AppHandle, enabled: bool) -> Result<(), String> {
     }
     let mut s = settings::load();
     s.adb = enabled;
+    settings::save(&s).map_err(|e| e.to_string())?;
+    restart_service(&app)
+}
+
+/// Turns "Several tablets at once" on or off; the host restarts to apply
+/// it (the tablets connected now connect again).
+#[tauri::command]
+fn set_several_tablets(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut s = settings::load();
+    s.several_tablets = enabled;
     settings::save(&s).map_err(|e| e.to_string())?;
     restart_service(&app)
 }
@@ -254,14 +299,57 @@ async fn remove_extra_screen() -> Result<(), String> {
     }
 }
 
+/// Opens the pane of macOS System Settings that fixes a problem of kind
+/// `kind` (an id from the status, never a URL from the window).
+#[tauri::command]
+fn open_settings(kind: String) -> Result<(), String> {
+    let url = ProblemKind::from_id(&kind)
+        .and_then(ProblemKind::settings_url)
+        .ok_or("System Settings can't fix this")?;
+    #[cfg(target_os = "macos")]
+    {
+        let status = ib_host::process::command("/usr/bin/open")
+            .arg(url)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("System Settings didn't open".into())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Err("only on macOS".into())
+    }
+}
+
+/// Starts Inkbridge again, as a new process: macOS applies a Screen
+/// Recording grant only then. The exit stops the host first (see `main`),
+/// so the new one gets its port.
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    tracing::info!("restarting Inkbridge");
+    app.request_restart();
+}
+
 #[tauri::command]
 async fn fix_usb_routing() -> Result<(), String> {
     admin_task(|| ib_host::platform::set_usb_routing(true)).await
 }
 
 fn options() -> ServiceOptions {
+    options_from(&settings::load())
+}
+
+/// What the host starts with, given the app's settings.
+fn options_from(settings: &settings::Settings) -> ServiceOptions {
     ServiceOptions {
-        adb: settings::load().adb,
+        adb: settings.adb,
+        several_tablets: settings.several_tablets,
+        max_tablets: settings.max_tablets,
+        runner: Runner::App,
         ..ServiceOptions::default()
     }
 }
@@ -346,17 +434,45 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-/// One line for the tray's tooltip and menu.
+/// One line for the tray's menu, naming every connected tablet.
 fn summary(status: &HostStatus) -> String {
-    match &status.tablet {
-        Some(t) => format!(
-            "Connected: {} ({})",
-            t.name,
-            if t.usb { "USB" } else { "Wi-Fi" }
-        ),
-        None if status.pairing_open => "Waiting for a tablet to pair".into(),
-        None => "Waiting for your tablet".into(),
+    let tablets: Vec<String> = status
+        .tablets
+        .iter()
+        .map(|t| format!("{} ({})", t.name, if t.usb { "USB" } else { "Wi-Fi" }))
+        .collect();
+    let line = if !tablets.is_empty() {
+        format!("Connected: {}", tablets.join(", "))
+    } else if status.pairing_open {
+        "Waiting for a tablet to pair".into()
+    } else {
+        "Waiting for your tablet".into()
+    };
+    match status.problems.len() {
+        0 => line,
+        1 => format!("{line} · 1 problem"),
+        n => format!("{line} · {n} problems"),
     }
+}
+
+/// Windows shows at most this many characters of a tray tooltip.
+const TOOLTIP_LIMIT: usize = 127;
+
+/// The tray's tooltip: the summary, then each problem with its fix, cut
+/// to `limit` characters.
+fn tooltip(status: &HostStatus, limit: usize) -> String {
+    let mut text = format!("Inkbridge: {}", summary(status));
+    for p in &status.problems {
+        text.push('\n');
+        text.push_str(&p.summary);
+        text.push(' ');
+        text.push_str(&p.fix);
+    }
+    if text.chars().count() > limit {
+        text = text.chars().take(limit.saturating_sub(1)).collect();
+        text.push('…');
+    }
+    text
 }
 
 fn tray_icon(connected: bool) -> Option<Image<'static>> {
@@ -438,10 +554,14 @@ fn follow_status(app: AppHandle) {
             let now = status.borrow_and_update().clone();
             notify_change(&app, &before, &now);
             before = now.clone();
-            let text = summary(&now);
-            let _ = tray.set_tooltip(Some(format!("Inkbridge: {text}")));
-            let _ = status_item.set_text(&text);
-            let connected = now.tablet.is_some();
+            let limit = if cfg!(windows) {
+                TOOLTIP_LIMIT
+            } else {
+                usize::MAX
+            };
+            let _ = tray.set_tooltip(Some(tooltip(&now, limit)));
+            let _ = status_item.set_text(summary(&now));
+            let connected = !now.tablets.is_empty();
             if last_connected != Some(connected) {
                 let _ = tray.set_icon(tray_icon(connected));
                 last_connected = Some(connected);
@@ -461,26 +581,40 @@ fn follow_status(app: AppHandle) {
 /// A short system notification when a tablet connects or pairs.
 fn notify_change(app: &AppHandle, before: &HostStatus, now: &HostStatus) {
     use tauri_plugin_notification::NotificationExt;
-    let Some(tablet) = &now.tablet else { return };
+    for body in news(before, now) {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Inkbridge")
+            .body(body)
+            .show();
+    }
+}
+
+/// What to notify between two statuses: each tablet that connected (one
+/// that just paired says so instead).
+fn news(before: &HostStatus, now: &HostStatus) -> Vec<String> {
     let paired = before.pairing_open && !now.pairing_open;
-    let connected = before.tablet.as_ref().map(|t| &t.name) != Some(&tablet.name);
-    let body = if paired {
-        format!("{} is paired with this computer.", tablet.name)
-    } else if connected {
-        format!(
-            "{} connected over {}.",
-            tablet.name,
-            if tablet.usb { "USB" } else { "Wi-Fi" }
-        )
-    } else {
-        return;
-    };
-    let _ = app
-        .notification()
-        .builder()
-        .title("Inkbridge")
-        .body(body)
-        .show();
+    now.tablets
+        .iter()
+        .filter(|t| {
+            !before
+                .tablets
+                .iter()
+                .any(|b| b.fingerprint == t.fingerprint)
+        })
+        .map(|t| {
+            if paired {
+                format!("{} is paired with this computer.", t.name)
+            } else {
+                format!(
+                    "{} connected over {}.",
+                    t.name,
+                    if t.usb { "USB" } else { "Wi-Fi" }
+                )
+            }
+        })
+        .collect()
 }
 
 /// Past this size the log moves to `inkbridge.log.1` when Inkbridge
@@ -575,9 +709,12 @@ fn main() {
             advanced,
             set_autostart,
             set_adb,
+            set_several_tablets,
             install_extra_screen,
             remove_extra_screen,
             fix_usb_routing,
+            open_settings,
+            restart_app,
             quit
         ])
         .on_window_event(|window, event| {
@@ -633,6 +770,54 @@ mod tests {
         assert_eq!(adb_ready(Some("/opt/homebrew/bin/adb".into())), Ok(()));
     }
 
+    fn tablet(name: &str, n: u8, usb: bool) -> TabletStatus {
+        TabletStatus {
+            name: name.into(),
+            fingerprint: ib_transport::Fingerprint([n; 32]),
+            usb,
+            tcp: false,
+        }
+    }
+
+    /// The tray names every connected tablet, and each one that connects
+    /// is news once.
+    #[test]
+    fn the_tray_lists_every_tablet() {
+        let one = HostStatus {
+            tablets: vec![tablet("Pad", 1, true)],
+            ..HostStatus::default()
+        };
+        assert_eq!(summary(&one), "Connected: Pad (USB)");
+        let two = HostStatus {
+            tablets: vec![tablet("Pad", 1, true), tablet("iPad", 2, false)],
+            ..HostStatus::default()
+        };
+        assert_eq!(summary(&two), "Connected: Pad (USB), iPad (Wi-Fi)");
+        assert_eq!(
+            news(&HostStatus::default(), &one),
+            ["Pad connected over USB."]
+        );
+        assert_eq!(news(&one, &two), ["iPad connected over Wi-Fi."]);
+        assert_eq!(news(&two, &one), Vec::<String>::new());
+        let pairing = HostStatus {
+            pairing_open: true,
+            ..one.clone()
+        };
+        assert_eq!(news(&pairing, &two), ["iPad is paired with this computer."]);
+    }
+
+    /// The host gets the app's "Several tablets at once": off, one tablet.
+    #[test]
+    fn several_tablets_reach_the_host() {
+        let off = options_from(&settings::Settings::default());
+        assert_eq!(off.max_sessions(), 1);
+        let on = options_from(&settings::Settings {
+            several_tablets: true,
+            ..settings::Settings::default()
+        });
+        assert_eq!(on.max_sessions(), 2);
+    }
+
     /// Exiting waits for the host to stop, but not forever.
     #[test]
     fn stopping_waits_a_bounded_time() {
@@ -640,6 +825,48 @@ mod tests {
         assert!(!finishes_within(Duration::from_millis(20), || {
             std::thread::sleep(Duration::from_secs(1));
         }));
+    }
+
+    /// The tray's menu counts the problems; its tooltip gives each with
+    /// its fix, cut where Windows would cut it.
+    #[test]
+    fn the_tray_shows_problems_with_their_fix() {
+        let mut status = HostStatus::default();
+        assert_eq!(summary(&status), "Waiting for your tablet");
+        assert_eq!(
+            tooltip(&status, usize::MAX),
+            "Inkbridge: Waiting for your tablet"
+        );
+        status.problems = vec![
+            HostProblem::accessibility(Runner::App),
+            HostProblem::screen_capture("no display"),
+        ];
+        assert_eq!(summary(&status), "Waiting for your tablet · 2 problems");
+        let full = tooltip(&status, usize::MAX);
+        assert!(full.contains("\nThe pen can't move the pointer"), "{full}");
+        assert!(
+            full.contains("Allow Inkbridge in System Settings"),
+            "{full}"
+        );
+        let cut = tooltip(&status, TOOLTIP_LIMIT);
+        assert_eq!(cut.chars().count(), TOOLTIP_LIMIT);
+        assert!(cut.ends_with('…'));
+    }
+
+    /// The window gets each problem with what can fix it: System Settings
+    /// (macOS permissions) and starting Inkbridge again.
+    #[test]
+    fn the_window_offers_the_fixes_that_apply() {
+        let recording = problem_view(&HostProblem::screen_recording(Runner::App));
+        assert_eq!(recording.kind, "screen-recording");
+        assert_eq!(recording.settings, cfg!(target_os = "macos"));
+        assert!(recording.restart);
+        assert!(!recording.fix.contains("terminal"));
+        let capture = problem_view(&HostProblem::screen_capture("no display"));
+        assert!(!capture.settings);
+        assert!(!capture.restart);
+        assert!(open_settings("screen-capture".into()).is_err());
+        assert!(open_settings("https://example.com".into()).is_err());
     }
 
     /// Starting Inkbridge again appends to the log; a long log moves aside.

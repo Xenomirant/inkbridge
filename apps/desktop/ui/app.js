@@ -20,14 +20,37 @@ function ask(text, okLabel) {
   });
 }
 
+// How a connected tablet is linked: "USB (QUIC) · 4 ms round trip".
+function linkLine(t) {
+  const rtt = t.rtt_ms != null ? ` · ${t.rtt_ms.toFixed(0)} ms round trip` : "";
+  return `${t.link} (${t.protocol})${rtt}`;
+}
+
 function render(s) {
   $("computer").textContent = s.computer;
-  const t = s.tablet;
-  $("dot").classList.toggle("on", !!t);
-  if (t) {
-    $("status-title").textContent = `Connected: ${t.name}`;
-    const rtt = t.rtt_ms != null ? ` · ${t.rtt_ms.toFixed(0)} ms round trip` : "";
-    $("status-detail").textContent = `${t.link} (${t.protocol})${rtt}`;
+  const tablets = s.tablets;
+  $("dot").classList.toggle("on", tablets.length > 0);
+  // With several tablets each gets a line of its own.
+  const list = $("tablets");
+  list.replaceChildren();
+  list.hidden = tablets.length < 2;
+  if (tablets.length === 1) {
+    $("status-title").textContent = `Connected: ${tablets[0].name}`;
+    $("status-detail").textContent = linkLine(tablets[0]);
+  } else if (tablets.length > 1) {
+    $("status-title").textContent = `Connected: ${tablets.length} tablets`;
+    $("status-detail").textContent = "";
+    for (const t of tablets) {
+      const li = document.createElement("li");
+      const name = document.createElement("div");
+      name.className = "name";
+      name.textContent = t.name;
+      const link = document.createElement("div");
+      link.className = "muted small";
+      link.textContent = linkLine(t);
+      li.append(name, link);
+      list.append(li);
+    }
   } else if (s.paired.length === 0) {
     $("status-title").textContent = "No tablet paired yet";
     $("status-detail").textContent = "Pair your tablet below to start.";
@@ -36,11 +59,12 @@ function render(s) {
     $("status-detail").textContent =
       "Open Inkbridge on the tablet and tap this computer, or plug in the USB cable.";
   }
+  renderProblems(s.problems);
   // The code closes once a tablet used it (or it expired).
   if (pairingShown && !s.pairing_open) showPairing(null);
 
-  const list = $("paired");
-  list.replaceChildren();
+  const paired = $("paired");
+  paired.replaceChildren();
   // Most recently used first; an older pairing of a tablet with the same
   // name (the app was reinstalled) is marked so it can be forgotten.
   const seen = new Set();
@@ -66,10 +90,47 @@ function render(s) {
       }
     };
     li.append(who, forget);
-    list.append(li);
+    paired.append(li);
   }
   $("paired-empty").hidden = s.paired.length > 0;
   return s;
+}
+
+// What keeps Inkbridge from working fully, each with its fix and, where
+// one helps, a button: System Settings (macOS permissions), a restart.
+function renderProblems(problems) {
+  const list = $("problems");
+  list.replaceChildren();
+  list.hidden = problems.length === 0;
+  $("dot").classList.toggle("warn", problems.length > 0);
+  for (const p of problems) {
+    const li = document.createElement("li");
+    const what = document.createElement("div");
+    what.className = "problem-summary";
+    what.textContent = p.summary;
+    const fix = document.createElement("div");
+    fix.className = "muted small";
+    fix.textContent = p.fix;
+    li.append(what, fix);
+    const actions = document.createElement("div");
+    if (p.settings) {
+      const open = document.createElement("button");
+      open.textContent = "Open System Settings";
+      open.onclick = () => invoke("open_settings", { kind: p.kind }).catch((e) => { fix.textContent = String(e); });
+      actions.append(open);
+    }
+    if (p.restart) {
+      const restart = document.createElement("button");
+      restart.textContent = "Restart Inkbridge";
+      restart.onclick = () => invoke("restart_app");
+      actions.append(restart);
+    }
+    if (actions.childElementCount > 0) {
+      actions.className = "problem-actions";
+      li.append(actions);
+    }
+    list.append(li);
+  }
 }
 
 function showPairing(p) {
@@ -106,6 +167,7 @@ async function loadAdvanced() {
   const a = await invoke("advanced");
   $("autostart").checked = a.autostart;
   $("adb").checked = a.adb;
+  $("several-tablets").checked = a.several_tablets;
   const win = a.os === "windows";
   $("extra-screen-win").hidden = !win;
   $("extra-screen-mac").hidden = !(a.os === "macos" && a.extra_screen_installed);
@@ -141,6 +203,18 @@ $("adb").onchange = async (e) => {
     $("advanced-note").textContent = e.target.checked
       ? "USB through adb is on. Plug the tablet in with USB debugging allowed."
       : "USB through adb is off.";
+  } catch (err) {
+    $("advanced-note").textContent = String(err);
+  }
+  loadAdvanced();
+};
+$("several-tablets").onchange = async (e) => {
+  $("advanced-note").textContent = "Restarting Inkbridge…";
+  try {
+    await invoke("set_several_tablets", { enabled: e.target.checked });
+    $("advanced-note").textContent = e.target.checked
+      ? "Several tablets at once is on. Open Inkbridge on each tablet."
+      : "One tablet at a time: a tablet you open takes over from the other.";
   } catch (err) {
     $("advanced-note").textContent = String(err);
   }

@@ -3,11 +3,28 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Advanced: USB without tethering, through `adb reverse`.
     pub adb: bool,
+    /// Advanced: several tablets in session at once, each with its own
+    /// picture, one pen drawing at a time (ADR-0014). Off: a tablet takes
+    /// the computer over from the other.
+    pub several_tablets: bool,
+    /// How many tablets at once while `several_tablets` is on. Not in the
+    /// window: edited here.
+    pub max_tablets: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            adb: false,
+            several_tablets: false,
+            max_tablets: ib_host::service::DEFAULT_MAX_TABLETS,
+        }
+    }
 }
 
 fn path() -> std::path::PathBuf {
@@ -36,5 +53,18 @@ mod tests {
         assert_eq!(s, Settings::default());
         let s: Settings = serde_json::from_str(r#"{"adb": true}"#).unwrap();
         assert!(s.adb);
+    }
+
+    /// Settings saved before "Several tablets at once" leave it off; on, it
+    /// allows two tablets unless the file says more.
+    #[test]
+    fn several_tablets_are_off_until_turned_on() {
+        let s: Settings = serde_json::from_str(r#"{"adb": false}"#).unwrap();
+        assert!(!s.several_tablets);
+        assert_eq!(s.max_tablets, 2);
+        let s: Settings =
+            serde_json::from_str(r#"{"several_tablets": true, "max_tablets": 3}"#).unwrap();
+        assert!(s.several_tablets);
+        assert_eq!(s.max_tablets, 3);
     }
 }

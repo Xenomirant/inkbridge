@@ -207,6 +207,12 @@ impl ExtraMonitor {
         Box::new(self.capture.clone())
     }
 
+    /// Whether [`input_sink`](Self::input_sink) gives one (pointer control
+    /// was granted).
+    pub fn has_input_sink(&self) -> bool {
+        self.grant.pointer.is_some()
+    }
+
     /// Pen (as a mouse), touch and keyboard on the extra screen.
     pub fn input_sink(&self) -> Option<Box<dyn PenSink>> {
         let pointer = self.grant.pointer.clone()?;

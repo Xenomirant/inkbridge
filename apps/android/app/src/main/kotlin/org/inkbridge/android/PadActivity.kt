@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -16,11 +17,16 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.concurrent.thread
+import org.inkbridge.core.Attempt
 
 /** Full-screen writing pad bound to the live session. */
 class PadActivity : ComponentActivity() {
 
     private lateinit var info: TextView
+
+    /** Over the pad while the connection is lost: which computer, and Cancel. */
+    private lateinit var reconnect: android.view.View
+    private lateinit var reconnectText: TextView
     private lateinit var pad: PenPadView
     private var decoder: VideoDecoder? = null
 
@@ -99,16 +105,24 @@ class PadActivity : ComponentActivity() {
                 status("Disconnected", warning = true)
                 return
             }
-            val ended = s.endReason()
-            if (ended != null) {
-                leaveTakenOver(s, ended)
-                return
+            when (val tick = PadReturn.tick(s.takenOverNotice(), s.isConnected(), SystemClock.elapsedRealtime())) {
+                is PadTick.Leave -> {
+                    leaveTakenOver(s, tick.notice)
+                    return
+                }
+
+                PadTick.Reconnecting -> {
+                    // The keeper reconnects.
+                    status("Connection lost", warning = true)
+                    reconnectText.text = HomeStatus.reconnecting(s.host().name)
+                    reconnect.visibility = android.view.View.VISIBLE
+                    info.postDelayed(this, 250)
+                    return
+                }
+
+                PadTick.Running -> {}
             }
-            if (!s.isConnected()) {
-                // The keeper reconnects.
-                status("Connection lost, reconnecting…", warning = true)
-                return
-            }
+            reconnect.visibility = android.view.View.GONE
             val host = s.host()
             screens?.visibility = if (s.displays().size > 1) android.view.View.VISIBLE else android.view.View.GONE
             keysChip?.visibility = if (s.keyboardAvailable()) android.view.View.VISIBLE else android.view.View.GONE
@@ -148,15 +162,18 @@ class PadActivity : ComponentActivity() {
     }
 
     /**
-     * Another tablet took the computer over ([reason], from the core): back to the home screen,
-     * which says who uses the computer now. Getting it back is the user's tap on the computer
-     * (it takes over in turn): the keeper stops with the session and doesn't fight for it.
+     * Another tablet took the computer over ([PadReturn.tick]): back to the home screen, which
+     * shows the core's [notice] ("iPad is using Desk PC now."). Getting it back is the user's
+     * tap on the computer (it takes over in turn): the keeper stops with the session and doesn't
+     * fight for it.
      */
-    private fun leaveTakenOver(session: org.inkbridge.core.Session, reason: String) {
-        SessionHolder.notice = HomeStatus.takenOver(reason, session.host().name)
-        // Not at the next start either: that would take the computer back unasked.
+    private fun leaveTakenOver(session: org.inkbridge.core.Session, notice: Notice) {
+        SessionHolder.notice = notice
+        // Not at the next start either.
         Storage(this).openPad = null
         if (SessionHolder.session === session) SessionHolder.session = null
+        // A dialog still open when the pad goes would leak its window.
+        displayDialog?.dismiss()
         finish()
     }
 
@@ -220,14 +237,18 @@ class PadActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    // Left on purpose: don't reconnect at the next start.
-                    Storage(this@PadActivity).openPad = null
-                    SessionHolder.session = null
-                    finish()
-                }
+                override fun handleOnBackPressed() = leave()
             }
         )
+    }
+
+    /** Back, or Cancel while reconnecting: home, and the keeper stops at once. */
+    private fun leave() {
+        // Left on purpose: don't reconnect at the next start.
+        Storage(this).openPad = null
+        SessionHolder.session = null
+        keeper.stop()
+        finish()
     }
 
     /** The pad under the picture and the ink, with the bars over them. */
@@ -278,7 +299,25 @@ class PadActivity : ComponentActivity() {
                     Gravity.TOP or Gravity.END
                 ).apply { setMargins(margin, margin, margin, margin) }
             )
+            addView(
+                reconnectPanel(),
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            )
         }
+    }
+
+    /** Hidden until the connection is lost: "Reconnecting to …" and Cancel. */
+    private fun reconnectPanel(): android.view.View {
+        reconnectText = Ui.label(this, "", 16f, Ui.TEXT, bold = true)
+        reconnect = Ui.glassBar(this, reconnectText, Ui.chip(this, "Cancel") { leave() }).apply {
+            setPadding(dp(16f), dp(10f), dp(8f), dp(10f))
+            visibility = android.view.View.GONE
+        }
+        return reconnect
     }
 
     /** A hardware keyboard types on the computer too; Back, volume and other system keys stay here. */
@@ -335,7 +374,7 @@ class PadActivity : ComponentActivity() {
         val names = displays.map {
             if (it.width == 0u) it.name else "${it.name} · ${it.width}×${it.height}"
         }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        displayDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Show which screen?")
             .setSingleChoiceItems(names, displays.indexOfFirst { it.current }) { dialog, which ->
                 if (!displays[which].current) {
@@ -345,11 +384,18 @@ class PadActivity : ComponentActivity() {
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
-            .setOnDismissListener { hideSystemBars() }
+            .setOnDismissListener {
+                displayDialog = null
+                hideSystemBars()
+            }
             .show()
     }
 
-    @Volatile private var keeping = false
+    /** The open "Show which screen?" dialog, closed before the pad goes. */
+    private var displayDialog: android.app.AlertDialog? = null
+
+    /** The keeper's attempt: [leave] and [onStop] cancel it. */
+    private val keeper = KeeperSlot<Attempt>(cancel = { it.cancel() }, isCancelled = { it.isCancelled() })
 
     /**
      * While the pad is on screen, the core keeps the session going: it
@@ -358,32 +404,36 @@ class PadActivity : ComponentActivity() {
      * computer answers there. A new session rebuilds the pad.
      */
     private fun keepSession() {
-        if (keeping) return
         val current = SessionHolder.session ?: return
+        val attempt = keeper.start(::Attempt) ?: return
         val metrics = resources.displayMetrics
         val client = Core.client(this)
-        keeping = true
         thread(name = "inkbridge-keeper") {
             val screen = VideoDecoder.screen(metrics.widthPixels, metrics.heightPixels)
             var better: org.inkbridge.core.Session? = null
-            while (better == null && keeping && SessionHolder.session === current) {
-                better = client.betterSession(current, screen, KEEPER_WAIT_MS)
+            while (better == null && stillWanted(attempt, current)) {
+                better = client.betterSession(current, screen, KEEPER_WAIT_MS, attempt)
             }
-            better?.let { found ->
-                runOnUiThread {
-                    if (keeping && SessionHolder.session === current) {
-                        SessionHolder.session = found
-                        recreate()
-                    } else {
-                        SessionHolder.release(found)
-                    }
+            val found = better
+            runOnUiThread {
+                if (found != null && stillWanted(attempt, current)) {
+                    SessionHolder.session = found
+                    recreate()
+                } else {
+                    found?.let(SessionHolder::release)
                 }
+                // This keeper is done: the next start makes a new one.
+                attempt.cancel()
             }
-            keeping = false
         }
     }
 
+    /** Whether the keeper of [attempt] goes on looking for a better session than [current]. */
+    private fun stillWanted(attempt: Attempt, current: org.inkbridge.core.Session) =
+        keeper.wanted(attempt) && SessionHolder.session === current
+
     override fun onDestroy() {
+        displayDialog?.dismiss()
         super.onDestroy()
         decoder?.stop()
         decoder = null
@@ -408,7 +458,9 @@ class PadActivity : ComponentActivity() {
         super.onStop()
         runCatching { wifiLock.release() }
         info.removeCallbacks(ticker)
-        keeping = false
+        // At once, so a reconnect under way doesn't go on in the background, nor beside the
+        // next keeper when the pad shows again.
+        keeper.stop()
     }
 
     private companion object {

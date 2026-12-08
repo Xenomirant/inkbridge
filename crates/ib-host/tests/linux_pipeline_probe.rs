@@ -21,8 +21,10 @@ async fn x11_capture_streams_decodable_video() {
     let source = X11ScreenSource::connect().expect("X server");
     let display = source.displays().unwrap()[0].bounds;
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let problems = ib_host::Problems::default();
     let pipeline =
-        VideoPipeline::start_with(Box::new(source), None, display, (1920, 1920), tx).unwrap();
+        VideoPipeline::start_with(Box::new(source), None, display, (1920, 1920), tx, &problems)
+            .unwrap();
     pipeline.request_keyframe();
 
     let mut decoder = Decoder::new().unwrap();

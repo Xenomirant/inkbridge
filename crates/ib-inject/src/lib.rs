@@ -26,7 +26,7 @@ mod windows;
 mod windows_keys;
 
 #[cfg(target_os = "linux")]
-pub use linux::{DEVICE_VENDOR, PEN_PRODUCT, TOUCH_PRODUCT, UinputPenSink};
+pub use linux::UinputPenSink;
 #[cfg(target_os = "macos")]
 pub use macos::{MacPenSink, main_display, pen_access_granted};
 pub use pinch::{POINTS_PER_DOUBLING, PinchZoom};
@@ -38,6 +38,45 @@ pub use windows::WindowsPenSink;
 
 use ib_geometry::DesktopPoint;
 use ib_protocol::{Key, Modifiers, PenFeatures, PenSample, TouchPhase};
+
+/// Ids of the Linux uinput virtual devices. Desktops keep per-device
+/// settings by vendor and product (GNOME maps a pen tablet or a touchscreen
+/// to a monitor that way), so ours are fixed and distinct. Plain numbers, on
+/// every OS, so host code that maps the devices can be tested anywhere.
+pub mod uinput_ids {
+    /// Vendor id of all our virtual devices (on the virtual bus).
+    pub const VENDOR: u16 = 0x494b;
+    /// The pen and touchscreen on the main display.
+    pub const PEN: u16 = 0x0001;
+    pub const TOUCH: u16 = 0x0002;
+    pub const KEYBOARD: u16 = 0x0003;
+    pub const SCROLL: u16 = 0x0004;
+    /// The pen and touchscreen on the extra screen. A set of its own stays
+    /// mapped to that monitor, so the pen moving between the displays
+    /// needs no new mapping.
+    pub const EXTRA_PEN: u16 = 0x0005;
+    pub const EXTRA_TOUCH: u16 = 0x0006;
+}
+
+/// How input reaches a display, as the host knows it. See
+/// [`PenSink::describe_display`].
+#[derive(Default)]
+pub struct DisplayRoute {
+    /// The display is the host's extra screen (a virtual monitor it made).
+    pub extra_screen: bool,
+    /// The display's own input backend, when input has to go through one
+    /// (Linux: the portal session of the virtual monitor).
+    pub own_input: Option<Box<dyn PenSink>>,
+}
+
+impl std::fmt::Debug for DisplayRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplayRoute")
+            .field("extra_screen", &self.extra_screen)
+            .field("own_input", &self.own_input.as_ref().map(|s| s.name()))
+            .finish()
+    }
+}
 
 /// One finger of a touch frame, already mapped to desktop coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,10 +114,14 @@ pub fn platform_sink(desktop: ib_geometry::Region) -> Result<Box<dyn PenSink>, I
 
 #[derive(Debug, thiserror::Error)]
 pub enum InjectError {
-    /// The backend isn't usable on this system (missing API, permission not
-    /// granted). The message is shown to the user with a fix.
+    /// The backend isn't usable on this system (missing API, no access to
+    /// a device). The message is shown to the user with a fix.
     #[error("pen injection unavailable: {0}")]
     Unavailable(String),
+    /// The OS hasn't allowed this app to post input (macOS: the
+    /// Accessibility permission). The message says where to allow it.
+    #[error("pen injection not allowed: {0}")]
+    PermissionDenied(String),
     /// The OS rejected one event; the session continues.
     #[error("pen event rejected by the OS: {0}")]
     Rejected(String),
@@ -110,6 +153,12 @@ pub trait PenSink: Send {
     /// relative to it from now on. Backends that address the whole desktop
     /// ignore this.
     fn set_display(&mut self, _id: u64, _bounds: ib_geometry::Region) {}
+
+    /// What the host knows about display `id`, from the session that shows
+    /// it, before the pen goes there with [`set_display`](Self::set_display).
+    /// So a backend needs no lookup when the pen moves. Runs on the pen
+    /// thread and must not block. Most backends ignore it.
+    fn describe_display(&mut self, _id: u64, _route: DisplayRoute) {}
 
     /// Lifts the pen and leaves proximity. Called on disconnect, session end
     /// and errors, so no button or contact can stay "stuck" on the desktop.
@@ -185,6 +234,8 @@ pub struct FakePenSink {
     pub typed: Vec<String>,
     pub keys: Vec<(Key, Modifiers)>,
     pub releases: usize,
+    /// The displays [`PenSink::set_display`] put the pen on, in order.
+    pub displays: Vec<u64>,
 }
 
 impl PenSink for FakePenSink {
@@ -206,6 +257,10 @@ impl PenSink for FakePenSink {
     fn emit(&mut self, sample: &PenSample, at: DesktopPoint) -> Result<(), InjectError> {
         self.events.push((*sample, at));
         Ok(())
+    }
+
+    fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
+        self.displays.push(id);
     }
 
     fn release(&mut self) -> Result<(), InjectError> {
