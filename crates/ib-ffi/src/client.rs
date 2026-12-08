@@ -89,11 +89,20 @@ enum Cable {
 
 /// How long a connection over the network waits, unused, for the cable
 /// when the cable is likely there ([`Client::head_start`]), counted from
-/// the start of the race. A computer with no session looks for its tablets
-/// on the cable every second, and the dial and handshake take tens of
-/// milliseconds. Taking the cable from the start means one session on the
-/// computer, not one over Wi-Fi that the cable replaces a second later.
-const CABLE_HEAD_START: Duration = Duration::from_millis(1500);
+/// the start of the race. Taking the cable from the start means one
+/// session on the computer, not one over Wi-Fi that the cable replaces a
+/// moment later.
+///
+/// The computer looks at the cable every second, and at once when this
+/// tablet connects over the network (`ib-host`'s `CableLink::hurry`),
+/// also while another tablet's session runs. A look waits for the dial
+/// before it, though: on Android tethering with nothing listening (the
+/// pad was left), the computer's QUIC dial gets no answer and runs to its
+/// 1.5 s timeout. Then the cable may answer up to about a second after the tap
+/// (QUIC sends its first packet again after about a second, which the
+/// tablet now answers), plus the handshake. Not measured on the devices:
+/// 2 s leaves a margin.
+const CABLE_HEAD_START: Duration = Duration::from_secs(2);
 
 /// The connection a cable listener accepted, or why there is none.
 type Listened<'a> =
@@ -412,7 +421,7 @@ impl Client {
 
     /// Connects (and pairs, with `pair`) by whatever link answers first:
     /// the network, or the USB cable. When the cable is likely there, the
-    /// network waits up to 1.5 s for it, so the computer starts one
+    /// network waits up to 2 s for it, so the computer starts one
     /// session. Blocks for up to about 10 s; call from a background
     /// thread. Remembers the computer on success.
     ///
@@ -1522,6 +1531,28 @@ mod tests {
             }
         );
         assert_eq!(took, MS(900));
+    }
+
+    /// On Android with the pad left, the computer's dial to the tethering
+    /// address in flight at the tap may run to its 1.5 s timeout, and the
+    /// cable answer about a second after the tap, plus the handshake and
+    /// the other links' looks: still within the head start.
+    #[test]
+    fn a_cable_answering_after_a_missed_dial_still_wins() {
+        let race = prefer_cable(
+            link(Some(40), true),
+            link(Some(1700), true),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(race);
+        assert_eq!(
+            won.unwrap(),
+            Link::Cable {
+                won: "connected",
+                held: Some("connected")
+            }
+        );
+        assert_eq!(took, MS(1700));
     }
 
     /// A silent cable holds the network up for the head start only; a
