@@ -3080,6 +3080,146 @@ mod tests {
         );
     }
 
+    /// The size of [`SmallScreen`]'s frames.
+    const SMALL_SCREEN: (u32, u32) = (300, 200);
+
+    /// A fake screen whose frames have [`SMALL_SCREEN`]'s size whatever
+    /// region it captures, as a backend that scales for the encoder
+    /// delivers them: keeps the loopback test's frames small.
+    struct SmallScreen(ib_capture::FakeScreenSource);
+
+    impl ib_capture::ScreenSource for SmallScreen {
+        fn name(&self) -> &'static str {
+            "small fake"
+        }
+
+        fn displays(&self) -> Result<Vec<ib_capture::Display>, ib_capture::CaptureError> {
+            self.0.displays()
+        }
+
+        fn start(&mut self, _region: Region) -> Result<(), ib_capture::CaptureError> {
+            self.0.start(Region {
+                x: 0,
+                y: 0,
+                width: SMALL_SCREEN.0,
+                height: SMALL_SCREEN.1,
+            })
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<Option<ib_capture::Frame>, ib_capture::CaptureError> {
+            self.0.next_frame(timeout)
+        }
+    }
+
+    /// End to end over loopback: a fake screen, the real software encoder
+    /// (openh264) and transport (QUIC with TLS), and a tablet that decodes
+    /// every chunk it gets with its own decoder. The tablet's pen sample
+    /// then reaches the pen sink where it touched the display.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loopback_frames_decode_on_the_tablet_and_its_pen_reaches_the_sink() {
+        use openh264::formats::YUVSource;
+
+        let identity = Identity::generate().unwrap();
+        // The fake display model's main display (3000x2000 at 0,0).
+        let display = Region {
+            x: 0,
+            y: 0,
+            width: 3000,
+            height: 2000,
+        };
+        let config = HostConfig {
+            host_name: "Host".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            region: display,
+            pen_features: PenFeatures::default(),
+            keyboard: false,
+            touch: false,
+            video: true,
+            max_sessions: 1,
+        };
+        let sink = Recording::default();
+        let injected = sink.clone();
+        let (pen, _thread) = crate::pen_thread::spawn(
+            Box::new(move || Ok(Box::new(injected) as Box<dyn ib_inject::PenSink>)),
+            display,
+            None,
+            crate::Problems::default(),
+        )
+        .unwrap();
+        let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
+        host.use_displays(crate::displays::tests::fake(&[]).0);
+        host.use_capture(Arc::new(|_| {
+            Box::new(SmallScreen(ib_capture::FakeScreenSource::still_after(5)))
+                as Box<dyn ib_capture::ScreenSource>
+        }));
+        let addr = host.local_addr().unwrap();
+        tokio::spawn(host.clone().run(|_| {}));
+
+        let tablet = paired_as(&host, &identity, addr, "Pad").await;
+        let endpoint = ib_transport::ClientEndpoint::new(tablet).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        let mut ctl = conn.open_control().await.unwrap();
+        // A tablet shaped like the display: it shows all of it.
+        let hello = ib_protocol::ClientHello {
+            version: ib_protocol::PROTOCOL_VERSION,
+            device_name: "Pad".into(),
+            caps: Capabilities {
+                video_codecs: vec![VideoCodec::H264],
+                max_width: SMALL_SCREEN.0,
+                max_height: SMALL_SCREEN.1,
+                max_fps: 60,
+                pen: PenFeatures::default(),
+            },
+            screen_width: 1500,
+            screen_height: 1000,
+        };
+        let host_hello = within(ib_session::client_handshake(&mut ctl, hello, None, false))
+            .await
+            .unwrap();
+        assert_eq!(host_hello.codec, Some(VideoCodec::H264));
+
+        let mut video = within(conn.accept_video()).await.unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        for i in 0..4 {
+            let chunk = within(video.recv()).await.unwrap();
+            if i == 0 {
+                assert_eq!(chunk.kind, ib_protocol::FrameKind::Key, "keyframe first");
+            }
+            assert_eq!((chunk.width, chunk.height), SMALL_SCREEN, "chunk {i}");
+            let picture = decoder
+                .decode(&chunk.payload)
+                .unwrap_or_else(|e| panic!("chunk {i} doesn't decode: {e}"))
+                .unwrap_or_else(|| panic!("chunk {i} gave no picture"));
+            let (width, height) = picture.dimensions();
+            assert_eq!((width as u32, height as u32), SMALL_SCREEN, "picture {i}");
+        }
+
+        conn.pen()
+            .send(&pen_batch(1, 1_000, 0.25, Some(0.6)))
+            .unwrap();
+        until(|| sink.pressures().contains(&0.6)).await;
+        let (sample, at) = sink
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .find(|(s, _)| s.state == PenState::Contact)
+            .copied()
+            .unwrap();
+        assert!((sample.pressure - 0.6).abs() < 1e-6, "{sample:?}");
+        assert!(
+            (at.x - 750.0).abs() < 1.0 && (at.y - 1000.0).abs() < 1.0,
+            "a quarter across, half down the display: {at:?}"
+        );
+        conn.close("done");
+    }
+
     /// With two tablets, one session's capture that works doesn't hide the
     /// other's that failed: the status lists the problem until the session
     /// that has it ends.

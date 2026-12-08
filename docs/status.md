@@ -5,6 +5,12 @@ moves or an open issue is found or fixed.
 
 ## Done
 - **M0 Foundations:** workspace, protocol, geometry, clock, backend traits with fakes, CI, licences, ADRs 0001–0007.
+- **Tests from the plan's engineering practices (2026-12-08):** the end-to-end loopback test (fake
+  screen → openh264 → QUIC on loopback → a tablet that decodes every chunk with its own decoder, and
+  its pen sample at a fake pen sink, `ib-host/src/server.rs`); the encoder fallback with fake
+  encoders (one that can't be made, one that fails mid-stream, `ib-host/src/video.rs`); golden wire
+  bytes for every kind of message (`ib-protocol/tests/golden.rs`, see `docs/protocol.md`). Not yet:
+  `cargo-fuzz` and criterion benchmarks.
 - **M1 Pen over Wi-Fi (Android → Windows):** QUIC transport with QR pairing and pinned identities;
   Windows pen injection (synthetic pointer device: pressure, tilt, eraser, barrel button); Android app
   with QR pairing and full-rate stylus capture. Verified in a browser pen test page (`tools/pen-test`).
