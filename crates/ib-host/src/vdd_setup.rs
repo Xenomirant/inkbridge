@@ -7,12 +7,12 @@
 //! 1. downloads one pinned release and checks its SHA-256;
 //! 2. checks the driver catalog's signature and trusts its signer for
 //!    drivers (`TrustedPublisher`), so Windows installs it without asking;
-//! 3. writes the driver's settings with **no monitor turned on** into a
+//! 3. writes the driver's settings (two monitors, kept off the desktop) into a
 //!    folder the user may write (the host adds tablet shapes later), and
 //!    points the driver at it;
 //! 4. creates the driver's device and installs the driver on it.
 //!
-//! The host then turns a monitor on only while the tablet is an extra
+//! The host then turns a monitor on only while a tablet is an extra
 //! screen. `--remove-virtual-display` undoes all four steps.
 
 use std::path::{Path, PathBuf};
@@ -117,12 +117,14 @@ pub fn install() -> anyhow::Result<()> {
             "the installation didn't finish (the admin prompt was declined, or see {})",
             home().join("install.log").display()
         );
-        // The new monitor joins the desktop; it belongs there only while a
+        // The new monitors join the desktop; one belongs there only while a
         // tablet is an extra screen. (Display settings are per user, so
         // this runs here, not in the elevated process.)
         for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            if ib_capture::vdd_monitor_present() {
+            if u32::try_from(ib_capture::vdd_monitor_count())
+                .is_ok_and(|n| n >= ib_capture::VDD_MONITORS)
+            {
                 break;
             }
         }
@@ -184,11 +186,16 @@ fn install_elevated() -> anyhow::Result<()> {
     ))?;
 
     // 3. Settings: the common tablet shapes, rendered on the main GPU. The
-    //    driver's one monitor is taken off the desktop after installing.
+    //    driver's monitors, one per tablet that is an extra screen at
+    //    once, are taken off the desktop after installing.
     let modes = ib_capture::COMMON_MODES.to_vec();
     std::fs::write(
         dir.join("vdd_settings.xml"),
-        ib_capture::vdd_settings_xml(1, &modes, &ib_capture::vdd_render_gpu()),
+        ib_capture::vdd_settings_xml(
+            ib_capture::VDD_MONITORS,
+            &modes,
+            &ib_capture::vdd_render_gpu(),
+        ),
     )?;
     let dir_s = dir.display().to_string();
     // The driver (Local Service) and the host (the user) update the settings.
