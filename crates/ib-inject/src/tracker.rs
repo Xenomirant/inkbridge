@@ -31,6 +31,42 @@ impl Step {
     }
 }
 
+/// What came of handing steps to the OS one by one, see [`inject_steps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Injected<E> {
+    /// Steps the OS took, from the first.
+    pub accepted: usize,
+    /// Whether the OS's pen is touching after the steps it took: what a
+    /// resync after a rejection must undo, which the tracker (already at
+    /// the state the steps lead to) can't tell.
+    pub touching: bool,
+    /// The rejection that stopped the steps, if one did.
+    pub error: Option<E>,
+}
+
+/// Hands `steps` to the OS with `inject`, stopping at the first one it
+/// rejects. `was_touching` is whether its pen touched before them.
+pub fn inject_steps<E>(
+    was_touching: bool,
+    steps: &[Step],
+    mut inject: impl FnMut(Step) -> Result<(), E>,
+) -> Injected<E> {
+    let mut done = Injected {
+        accepted: 0,
+        touching: was_touching,
+        error: None,
+    };
+    for &step in steps {
+        if let Err(e) = inject(step) {
+            done.error = Some(e);
+            break;
+        }
+        done.accepted += 1;
+        done.touching = step.in_contact;
+    }
+    done
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PenTracker {
     in_range: bool,
@@ -151,6 +187,60 @@ mod tests {
         assert_eq!(moves(&[Contact, Hover]), vec![false, false]);
         assert_eq!(moves(&[Contact, OutOfRange]), vec![false, false, false]);
         assert_eq!(moves(&[Hover, OutOfRange]), vec![false, false]);
+    }
+
+    const UP: Step = Step {
+        in_range: true,
+        in_contact: false,
+        down: false,
+        up: true,
+    };
+    const DOWN: Step = Step {
+        in_range: true,
+        in_contact: true,
+        down: true,
+        up: false,
+    };
+    const LEAVE: Step = Step {
+        in_range: false,
+        in_contact: false,
+        down: false,
+        up: false,
+    };
+
+    /// Injects `steps`, the OS rejecting the one at `reject`.
+    fn inject_rejecting(was_touching: bool, steps: &[Step], reject: usize) -> Injected<usize> {
+        let mut at = 0;
+        inject_steps(was_touching, steps, |_| {
+            at += 1;
+            if at - 1 == reject {
+                Err(at - 1)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    #[test]
+    fn a_rejected_lift_leaves_the_os_pen_touching() {
+        let r = inject_rejecting(true, &[UP], 0);
+        assert_eq!((r.accepted, r.touching, r.error), (0, true, Some(0)));
+        let r = inject_rejecting(true, &[UP, LEAVE], 0);
+        assert_eq!((r.accepted, r.touching, r.error), (0, true, Some(0)));
+    }
+
+    #[test]
+    fn a_rejected_down_leaves_the_os_pen_lifted() {
+        let r = inject_rejecting(false, &[DOWN], 0);
+        assert_eq!((r.accepted, r.touching, r.error), (0, false, Some(0)));
+    }
+
+    #[test]
+    fn the_os_pen_follows_the_steps_it_took() {
+        let r = inject_rejecting(true, &[UP, LEAVE], 1);
+        assert_eq!((r.accepted, r.touching, r.error), (1, false, Some(1)));
+        let r = inject_rejecting(false, &[DOWN], 9);
+        assert_eq!((r.accepted, r.touching, r.error), (1, true, None));
     }
 
     #[test]

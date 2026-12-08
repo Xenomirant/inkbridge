@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::tracker::{PenTracker, Step};
+use crate::tracker::{PenTracker, Step, inject_steps};
 use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 use ib_protocol::TouchPhase;
 
@@ -294,17 +294,18 @@ impl WindowsPenSink {
 
     /// Puts Windows' pen back into a known state (not touching, out of
     /// range) after a rejected event, so the pen can never stay "pressed"
-    /// and turn hover into drags. At the last point Windows took, which is
-    /// on a monitor. Errors are ignored: this is best effort.
-    fn resync(&mut self) {
+    /// and turn hover into drags. `touching` is whether Windows' pen is
+    /// down after the events it took (the tracker is already past them).
+    /// At the last point Windows took. Errors are ignored: this is best
+    /// effort.
+    fn resync(&mut self, touching: bool) {
         let leave = PenSample {
             state: ib_protocol::PenState::OutOfRange,
             ..PenSample::default()
         };
         let point = self.last_point;
-        let was_down = self.tracker.in_contact();
         self.tracker = PenTracker::new();
-        if was_down {
+        if touching {
             let _ = self.inject(
                 Step {
                     in_range: true,
@@ -340,26 +341,29 @@ impl PenSink for WindowsPenSink {
         let gap = self.last_emit.map(|t| now.duration_since(t));
         self.last_emit = Some(now);
         let point = self.pixel(at);
-        let was_in_range = self.tracker.in_range();
+        let (was_in_range, was_touching) = (self.tracker.in_range(), self.tracker.in_contact());
         let steps = self.tracker.step(sample.state);
         let moves_only = matches!(steps.as_slice(), [step] if step.moves_only(was_in_range));
-        for step in steps {
-            if let Err(e) = self.inject(step, sample, point) {
-                let e = Self::explain(e, point, gap);
-                self.rejected_moves += 1;
-                // A rejected move leaves Windows' pen as the tracker has
-                // it: drop the sample. Transitions, and moves rejected
-                // again and again, resync.
-                if resync_after_rejection(moves_only, self.rejected_moves) {
-                    self.rejected_moves = 0;
-                    self.resync();
-                }
-                return Err(e);
-            }
+        let done = inject_steps(was_touching, &steps, |step| {
+            self.inject(step, sample, point)
+        });
+        if done.accepted > 0 {
             self.last_point = point;
         }
-        self.rejected_moves = 0;
-        Ok(())
+        let Some(e) = done.error else {
+            self.rejected_moves = 0;
+            return Ok(());
+        };
+        let e = Self::explain(e, point, gap);
+        self.rejected_moves += 1;
+        // A rejected move leaves Windows' pen as the tracker has it: drop
+        // the sample. Transitions, and moves rejected again and again,
+        // resync.
+        if resync_after_rejection(moves_only, self.rejected_moves) {
+            self.rejected_moves = 0;
+            self.resync(done.touching);
+        }
+        Err(e)
     }
 
     fn set_display(&mut self, id: u64, bounds: Region) {
@@ -398,10 +402,19 @@ impl PenSink for WindowsPenSink {
             state: ib_protocol::PenState::OutOfRange,
             ..PenSample::default()
         };
-        for step in self.tracker.step(leave.state) {
-            self.inject(step, &leave, self.last_point)?;
+        let was_touching = self.tracker.in_contact();
+        let steps = self.tracker.step(leave.state);
+        let point = self.last_point;
+        let done = inject_steps(was_touching, &steps, |step| {
+            self.inject(step, &leave, point)
+        });
+        match done.error {
+            None => Ok(()),
+            Some(e) => {
+                self.resync(done.touching);
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
