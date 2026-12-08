@@ -456,7 +456,9 @@ release on the MacBook. Tested with simulated tablets in the pen thread (told on
 holder first, after the taking sample is injected, a tablet starting while another holds the pen
 told at once), on loopback (two 0.7 tablets told at hand-over, a 0.6 app never), in the core (a fake
 computer saying the pen is elsewhere and back), and the apps' rules in unit tests. Not checked yet
-on two real tablets.
+on two real tablets. What "elsewhere" means (another tablet holds the pen, not only while its
+stroke runs) is provisional and awaits the maintainer's choice (`tell_where_the_pen_is` in
+`pen_thread.rs`).
 
 Step 6 done: the Wayland main display is shared (ADR-0014 decision 9). The portal gives the host
 one stream of it. Every session showing the main display reads it through one

@@ -235,7 +235,9 @@ Consequences if accepted:
     driver reload, which Windows logs once as a user-mode driver crash. Linux: one consent dialog
     per tablet the first time, each tablet with its own restore token.
 11. **The tablet without the pen (step 8):** told, in a later protocol minor, that the pen is on the
-    other tablet, so it hides its local ink.
+    other tablet, so it hides its local ink. Built with "elsewhere" meaning that another tablet holds
+    the pen, also after its pen lifted, not only while its stroke runs. That meaning is provisional,
+    for the maintainer.
 
 ## Claims to verify before building
 
