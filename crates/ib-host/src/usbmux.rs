@@ -245,9 +245,12 @@ pub(crate) mod tests {
     use super::*;
 
     /// A stand-in for usbmuxd on a Unix socket: lists one USB device (id 7)
-    /// and one over Wi-Fi, and connects port `p` to `127.0.0.1:p`.
+    /// and one over Wi-Fi, and connects port `p` to `127.0.0.1:p`. A socket
+    /// file left at `path` by an earlier test run (a process that had the
+    /// same id) is replaced.
     #[cfg(unix)]
     pub(crate) fn fake_usbmuxd(path: &std::path::Path) -> MuxAddress {
+        let _ = std::fs::remove_file(path);
         let listener = tokio::net::UnixListener::bind(path).unwrap();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
@@ -330,6 +333,23 @@ pub(crate) mod tests {
                 serial: "SERIAL7".into()
             }]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The socket file of an earlier run doesn't keep the stand-in from
+    /// starting: test directories are named by process id, which the OS
+    /// hands out again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_stand_in_replaces_a_stale_socket_file() {
+        let dir = std::env::temp_dir().join(format!("ib-mux-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path));
+        assert!(path.exists(), "a closed listener leaves its socket file");
+        let address = fake_usbmuxd(&path);
+        assert_eq!(list_devices(&address).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -348,6 +368,7 @@ pub(crate) mod tests {
             connect(&address, 7, port).await,
             Err(MuxError::Refused)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The real usbmuxd answers (macOS has it built in). Lists what's

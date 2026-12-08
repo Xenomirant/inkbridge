@@ -2299,6 +2299,7 @@ mod tests {
         let conn = within(tablet.accept()).await.unwrap();
         let hello = within(join(&conn, Some(offer.secret))).await.unwrap();
         assert_eq!(hello.transport, ib_protocol::TransportKind::Usb);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An iPad on the cable that waits for another computer refuses this
