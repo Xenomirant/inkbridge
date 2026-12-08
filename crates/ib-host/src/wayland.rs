@@ -180,15 +180,11 @@ static ADDING: Mutex<()> = Mutex::new(());
 
 /// The virtual monitor added since `before`. Asks Mutter a few times, as
 /// the monitor may show up in its display config a moment after the
-/// stream starts.
+/// stream starts, and not at all where Mutter can't be asked.
 fn added_monitor(before: &[gnome::Monitor]) -> Option<String> {
-    for _ in 0..10 {
-        if let Some(c) = gnome::added_virtual(before, &gnome::current_monitors()) {
-            return Some(c);
-        }
+    gnome::wait_for_added(before, 10, gnome::current_monitors, || {
         std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    None
+    })
 }
 
 impl ExtraMonitor {
@@ -212,10 +208,18 @@ impl ExtraMonitor {
         if let Some(t) = &grant.restore_token {
             extra_tokens::save(dir, owner, t)?;
         }
-        let adding = ADDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut adding = Some(
+            ADDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let before = gnome::current_monitors();
+        let mutter = !before.is_empty();
+        if !mutter {
+            // Not GNOME (Mutter can't be asked): nothing to tell apart, so
+            // other tablets' screens needn't wait for this one.
+            adding = None;
+        }
         let capture = PipeWireScreenSource::new_sized(stream, Some((width, height)))?;
         // The monitor appears once the stream has its size.
         let shown = capture.displays()?;
@@ -223,6 +227,7 @@ impl ExtraMonitor {
         drop(adding);
         match &connector {
             Some(c) => gnome::virtual_monitors().add(place, c.clone()),
+            None if !mutter => {}
             None => tracing::warn!(
                 place,
                 "could not tell the new virtual monitor apart: its pen may be mapped to another \

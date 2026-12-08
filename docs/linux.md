@@ -68,7 +68,8 @@ and no private interface; desktops whose portal lacks virtual sources don't offe
   first time a tablet shows a screen at that place. The next screen there reuses them. They are
   freed when the host next hears from a session after that screen is gone, and when it exits. The
   host tells the virtual monitors apart by the connector each one adds (one is added at a time).
-  When a tablet shows an extra screen, the host points GNOME's mapping
+  On a desktop without Mutter's display config it doesn't look for one, so the screen comes as fast
+  as before. When a tablet shows an extra screen, the host points GNOME's mapping
   (`org.gnome.desktop.peripherals.tablet` / `.touchscreen`) of each extra screen's pair at its
   virtual monitor (`…/tablets/494b:0005/`, `…/touchscreens/494b:0006/`, …) and of the main pair at
   the primary monitor (`…/tablets/494b:0001/`, `…/touchscreens/494b:0002/`). A place whose screen

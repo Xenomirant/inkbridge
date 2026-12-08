@@ -539,6 +539,35 @@ pub mod gnome {
         added.next().is_none().then(|| first.connector.clone())
     }
 
+    /// The virtual monitor added since `before`: asks `current` up to
+    /// `tries` times, with `pause` in between, as the monitor may show up a
+    /// moment after its stream starts. Asks nothing when `before` is empty,
+    /// and stops at the first empty answer: Mutter can't be asked (not
+    /// GNOME), so there is no connector to wait for.
+    pub fn wait_for_added(
+        before: &[Monitor],
+        tries: usize,
+        mut current: impl FnMut() -> Vec<Monitor>,
+        mut pause: impl FnMut(),
+    ) -> Option<String> {
+        if before.is_empty() {
+            return None;
+        }
+        for i in 0..tries {
+            if i > 0 {
+                pause();
+            }
+            let now = current();
+            if now.is_empty() {
+                return None;
+            }
+            if let Some(c) = added_virtual(before, &now) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
     /// Which monitor each device goes on: the main ones on the primary
     /// monitor, the extra screen's at each place on that screen's monitor
     /// (`placed`). A place `shown` whose monitor wasn't found when it was
@@ -832,6 +861,36 @@ pub mod gnome {
             assert_eq!(target(&monitors).as_deref(), Some("Meta-1"));
             monitors.push(monitor("Meta-2", false));
             assert_eq!(target(&monitors), None);
+        }
+
+        /// Mutter is asked again until the new monitor shows up, and not at
+        /// all, or not again, when it can't be asked (a desktop other than
+        /// GNOME), so making the screen doesn't wait there.
+        #[test]
+        fn waits_for_the_added_monitor_only_on_gnome() {
+            let before = [monitor("DP-1", true)];
+            let with_new = vec![monitor("DP-1", true), monitor("Meta-0", false)];
+            let run = |before: &[Monitor], answers: Vec<Vec<Monitor>>| {
+                let (mut asked, mut pauses) = (0, 0);
+                let mut answers = answers.into_iter();
+                let found = wait_for_added(
+                    before,
+                    10,
+                    || {
+                        asked += 1;
+                        answers.next().unwrap_or_else(|| before.to_vec())
+                    },
+                    || pauses += 1,
+                );
+                (found, asked, pauses)
+            };
+            assert_eq!(
+                run(&before, vec![before.to_vec(), with_new.clone()]),
+                (Some("Meta-0".into()), 2, 1)
+            );
+            assert_eq!(run(&before, vec![]), (None, 10, 9), "never shows up");
+            assert_eq!(run(&[], vec![with_new]), (None, 0, 0), "no Mutter before");
+            assert_eq!(run(&before, vec![vec![]]), (None, 1, 0), "Mutter gone");
         }
 
         /// A place that is gone (in neither `placed` nor `shown`) gets no
