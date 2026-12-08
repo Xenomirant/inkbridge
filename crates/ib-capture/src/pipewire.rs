@@ -38,6 +38,20 @@ struct Shared {
     starts: u64,
 }
 
+impl Shared {
+    /// Keeps `frame`, cut with `region` while the lock was let go, as the
+    /// newest one, unless the region changed meanwhile (a new `start`, or
+    /// capture stopped): such a frame would be taken for one of the new
+    /// region. Returns whether it was kept.
+    fn keep(&mut self, region: Region, frame: Frame) -> bool {
+        if self.region != Some(region) {
+            return false;
+        }
+        self.latest = Some(frame);
+        true
+    }
+}
+
 type Slot = Arc<(Mutex<Shared>, Condvar)>;
 
 /// Stops PipeWire's thread when the last clone of the source is dropped.
@@ -427,14 +441,18 @@ fn run(
             else {
                 return;
             };
-            let mut s = m.lock().unwrap_or_else(PoisonError::into_inner);
-            s.latest = Some(Frame {
+            let frame = Frame {
                 capture_t_us,
                 width: region.width,
                 height: region.height,
                 data: FrameData::Cpu(pixels),
-            });
-            cv.notify_all();
+            };
+            if m.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keep(region, frame)
+            {
+                cv.notify_all();
+            }
         })
         .register()
         .map_err(failed)?;
@@ -489,6 +507,37 @@ mod tests {
             height: 4,
         };
         assert!(crop(&[0; 40], 16, r).is_none());
+    }
+
+    /// A frame cut with a region that changed while it was cut is
+    /// dropped, also once capture stopped. One cut with the current region
+    /// is kept.
+    #[test]
+    fn a_frame_cut_with_an_old_region_is_dropped() {
+        let region = |width| Region {
+            x: 0,
+            y: 0,
+            width,
+            height: 2,
+        };
+        let frame = |width| Frame {
+            capture_t_us: 0,
+            width,
+            height: 2,
+            data: FrameData::Cpu(vec![0; width as usize * 2 * 4]),
+        };
+        let mut s = Shared {
+            region: Some(region(4)),
+            ..Shared::default()
+        };
+        assert!(!s.keep(region(2), frame(2)));
+        assert!(s.latest.is_none());
+        assert!(s.keep(region(4), frame(4)));
+        assert_eq!(s.latest.as_ref().map(|f| f.width), Some(4));
+        s.region = None;
+        s.latest = None;
+        assert!(!s.keep(region(4), frame(4)));
+        assert!(s.latest.is_none());
     }
 
     #[test]
