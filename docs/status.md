@@ -358,7 +358,11 @@ ADR-0013, as before. On, the limit is 2 unless set.
   read, so the message is read whole after the command. A session tells the others right after
   the display model changed, before its own capture opens again, and also when taking the extra
   screen failed (the other tablet's screen may be gone by then). The extra screen changes hands
-  only once it was reshaped or made for the new tablet. One whose display was taken (its extra
+  only once it was reshaped or made for the new tablet. The display model is not locked while the
+  OS makes or reshapes the extra screen (GNOME waits for its dialog), so other sessions and the pen
+  go on. Of two requests at once the newer one wins, the older one fails and its screen is dropped.
+  A host stop also drops a screen still being made. Tested on the fake backend with a create that
+  waits. One whose display was taken (its extra
   screen) or is gone moves to the main display, restarts its capture there and sends the new list.
   It is never closed for this. One without a picture tries again (the main display's one stream may
   be free now) and sets up touch for the picture. Nothing watches for displays plugged in or out:

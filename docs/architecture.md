@@ -166,7 +166,9 @@ session id, status entry and round trip. A session's control loop waits for the 
 message or a command from another session (`DisplaysChanged`, `Stop`). Reading the control stream
 is cancel-safe (the receiver keeps the bytes of a frame read so far), so a command that comes while
 a message is half there loses nothing of it. Shared: the pen thread with its arbiter (§5.5), the
-display model (§5.3), the pairing store and the cable links. One function, `admit`
+display model (§5.3), the pairing store and the cable links. The display model is locked only to
+decide and to record: the OS makes or reshapes the extra screen without the lock (GNOME waits for
+the user's answer to its dialog), and of two requests at once the newer one wins. One function, `admit`
 (`server/admission.rs`), places an authenticated tablet: it starts beside the others while there is
 room, replaces its own session, takes over the session whose pen touched its screen longest ago if
 its user asked, and is told who is in session (`InUse`) or `Busy` otherwise. The cable links ask for

@@ -56,8 +56,8 @@ Choose "Use this tablet as an extra screen" in the tablet's display menu. The ho
 screen-cast portal for a **virtual monitor** (source type `VIRTUAL`) of the tablet's picture size, in
 a remote-desktop session of its own; GNOME adds it next to the other monitors (`Meta-0`) and removes
 it when the host leaves it (15 s after the tablet disconnects, as on the other hosts). The desktop
-asks once; the token in `wayland-extra-screen-token` skips the dialog later. Needs no driver and no
-private interface; desktops whose portal lacks virtual sources don't offer the menu entry.
+asks once; the token in `wayland-extra-screen-token` skips the dialog later. While the dialog waits,
+other tablets' sessions and the pen go on. Needs no driver and no private interface; desktops whose portal lacks virtual sources don't offer the menu entry.
 
 - **With the uinput option** the pen keeps its pressure there: the host points GNOME's mapping of its
   virtual pen and touchscreen (`org.gnome.desktop.peripherals.tablet` / `.touchscreen`, at

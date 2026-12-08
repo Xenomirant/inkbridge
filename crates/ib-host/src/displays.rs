@@ -18,7 +18,7 @@ mod memory;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use ib_capture::Display;
@@ -153,9 +153,24 @@ struct Tablet {
     sessions: u64,
 }
 
+/// A virtual screen, shared with an [`Displays::extend`] that reshapes it
+/// without the state lock. Its lock may be held while taking the state
+/// lock, never the other way round.
+type Shared = Arc<Mutex<Box<dyn VirtualScreen>>>;
+
+fn lock(screen: &Shared) -> MutexGuard<'_, Box<dyn VirtualScreen>> {
+    screen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The extra screen and the tablet it is.
 struct Extra {
-    screen: Box<dyn VirtualScreen>,
+    screen: Shared,
+    /// The screen's id and [`VirtualScreen::own_listing`], kept here so
+    /// that asking for them never waits for a reshape.
+    id: u64,
+    listing: Option<(u32, u32)>,
     made_for: ExtraScreen,
     owner: Owner,
 }
@@ -173,6 +188,9 @@ struct State {
     /// Counts the host's stops, so a session of an earlier run that ends
     /// late changes nothing.
     run: u64,
+    /// Counts the requests for the extra screen and the host's stops: a
+    /// request overtaken while the OS made or reshaped its screen gives up.
+    request: u64,
     tablets: HashMap<Owner, Tablet>,
     extra: Option<Extra>,
     memory: Memory,
@@ -206,7 +224,7 @@ impl State {
     }
 
     fn extra_id(&self) -> Option<u64> {
-        self.extra.as_ref().map(|e| e.screen.id())
+        self.extra.as_ref().map(|e| e.id)
     }
 
     fn owns_extra(&self, owner: Owner) -> bool {
@@ -220,17 +238,53 @@ impl State {
         self.memory.set(owner, remembered);
     }
 
-    /// Removes the extra screen; its tablet no longer shows it.
-    fn remove_extra(&mut self) {
-        let Some(gone) = self.extra.take() else {
-            return;
-        };
-        let id = gone.screen.id();
+    /// Removes the extra screen; its tablet no longer shows it. Returns
+    /// it, to be dropped after the state lock: removing it from the OS
+    /// can take a while.
+    #[must_use = "drop it after the state lock"]
+    fn remove_extra(&mut self) -> Option<Extra> {
+        let gone = self.extra.take()?;
         if let Some(t) = self.tablets.get_mut(&gone.owner)
-            && t.choice.chosen == Some(id)
+            && t.choice.chosen == Some(gone.id)
         {
             t.choice.chosen = None;
         }
+        Some(gone)
+    }
+
+    /// `owner` takes the extra screen: the tablet that had it, if another,
+    /// shows the main display and is no longer an extra screen.
+    fn hand_over(&mut self, owner: Owner) {
+        let Some(from) = self.extra.as_ref().map(|e| e.owner).filter(|&o| o != owner) else {
+            return;
+        };
+        let id = self.extra_id();
+        let choice = self.choice(from);
+        if choice.chosen == id {
+            choice.chosen = None;
+        }
+        choice.extend = false;
+        self.remember(from);
+        tracing::info!(
+            "the extra screen goes to the tablet that asked for it, the other one shows the main display"
+        );
+    }
+
+    /// Removes the extra screen for a new one of `owner`'s, handing it
+    /// over first. Returns it, to be dropped after the state lock.
+    #[must_use = "drop it after the state lock"]
+    fn clear_for(&mut self, owner: Owner) -> Option<Extra> {
+        self.hand_over(owner);
+        self.remove_extra()
+    }
+
+    /// Whether `request` is still the newest request for the extra screen.
+    fn ensure_newest(&self, request: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.request == request,
+            "a newer request for the extra screen came first"
+        );
+        Ok(())
     }
 }
 
@@ -263,6 +317,7 @@ impl Displays {
                 default_set: false,
                 sharp_set: false,
                 run: 0,
+                request: 0,
                 tablets: HashMap::new(),
                 extra: None,
                 memory: Memory::default(),
@@ -306,9 +361,9 @@ impl Displays {
         let mut all = self.backend.list();
         let state = self.state();
         if let Some(extra) = &state.extra {
-            let id = extra.screen.id();
+            let id = extra.id;
             let listed = owner.is_none_or(|o| o == extra.owner);
-            match extra.screen.own_listing() {
+            match extra.listing {
                 Some((width, height)) if listed => all.push(Display {
                     id,
                     name: EXTRA_NAME.into(),
@@ -517,18 +572,20 @@ impl Displays {
 
     /// Input that must go through the extra screen's own session (Linux).
     pub fn extra_input_sink(&self) -> Option<Box<dyn ib_inject::PenSink>> {
-        self.state()
-            .extra
-            .as_ref()
-            .and_then(|e| e.screen.input_sink())
+        let screen = self.state().extra.as_ref().map(|e| e.screen.clone())?;
+        lock(&screen).input_sink()
     }
 
     /// Capture of display `id` through the extra screen's own session,
     /// when `id` is the extra screen and it needs that (Linux).
     pub fn extra_capture(&self, id: u64) -> Option<Box<dyn ib_capture::ScreenSource>> {
-        let state = self.state();
-        let extra = state.extra.as_ref().filter(|e| e.screen.id() == id)?;
-        extra.screen.capture()
+        let screen = self
+            .state()
+            .extra
+            .as_ref()
+            .filter(|e| e.id == id)
+            .map(|e| e.screen.clone())?;
+        lock(&screen).capture()
     }
 
     /// Makes `owner` an extra display as `wanted` describes, or changes
@@ -541,6 +598,10 @@ impl Displays {
     /// displays changed, and restarts its capture there. Returns its
     /// position in [`for_tablet`](Self::for_tablet); the caller switches
     /// to it.
+    ///
+    /// The OS makes or reshapes the screen without the state lock (GNOME
+    /// asks the user first), so other sessions go on meanwhile. Of two
+    /// requests at once the newer one wins: the older one fails.
     pub fn extend(&self, owner: Owner, wanted: ExtraScreen) -> anyhow::Result<usize> {
         let (width, height) = wanted.area;
         anyhow::ensure!(width > 0 && height > 0, "the tablet's size isn't known yet");
@@ -548,55 +609,12 @@ impl Displays {
             self.backend.virtual_supported(),
             "using the tablet as an extra screen isn't available on this computer"
         );
-        let id = {
-            let mut state = self.state();
-            // One extra screen: the newer request takes it.
-            let from = state
-                .extra
-                .as_ref()
-                .map(|e| e.owner)
-                .filter(|&o| o != owner);
-            // Another kind is another display to the system; a shape the
-            // display can't take means a new one (the old goes first, so
-            // its windows move back).
-            let kept = match state.extra.as_mut() {
-                Some(extra) if extra.made_for.sharp == wanted.sharp => {
-                    extra.screen.reshape(&wanted)?
-                }
-                _ => false,
-            };
-            if let Some(from) = from {
-                let id = state.extra_id();
-                let choice = state.choice(from);
-                if choice.chosen == id {
-                    choice.chosen = None;
-                }
-                choice.extend = false;
-                state.remember(from);
-                tracing::info!(
-                    "the extra screen goes to the tablet that asked for it, the other one shows the main display"
-                );
-            }
-            if kept {
-                if let Some(extra) = state.extra.as_mut() {
-                    extra.made_for = wanted;
-                    extra.owner = owner;
-                }
-            } else {
-                state.remove_extra();
-                state.extra = Some(Extra {
-                    screen: self.backend.create(&wanted)?,
-                    made_for: wanted,
-                    owner,
-                });
-            }
-            state.extra_id()
-        };
+        let id = self.make_extra(owner, wanted)?;
         // The OS adds the display, and changes its shape, a moment later.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             let found = self.for_tablet(owner).into_iter().position(|d| {
-                Some(d.id) == id && (d.bounds.width >= d.bounds.height) == (width >= height)
+                d.id == id && (d.bounds.width >= d.bounds.height) == (width >= height)
             });
             if let Some(index) = found {
                 return Ok(index);
@@ -609,25 +627,137 @@ impl Displays {
         }
     }
 
+    /// Reshapes the extra screen for `owner`, or makes a new one, and
+    /// returns its id. The state lock is held only to decide and to put
+    /// the result in place, never while the OS works.
+    fn make_extra(&self, owner: Owner, wanted: ExtraScreen) -> anyhow::Result<u64> {
+        let (request, same_kind, gone) = {
+            let mut state = self.state();
+            state.request += 1;
+            let request = state.request;
+            // Another kind is another display to the system: the old one
+            // goes first, so its windows move back.
+            match &state.extra {
+                Some(e) if e.made_for.sharp == wanted.sharp => {
+                    (request, Some(e.screen.clone()), None)
+                }
+                _ => (request, None, state.clear_for(owner)),
+            }
+        };
+        drop(gone);
+        if let Some(screen) = same_kind {
+            if let Some(id) = self.reshape_extra(owner, &screen, wanted, request)? {
+                return Ok(id);
+            }
+            // A shape the display can't take means a new one, again the
+            // old one first.
+            let gone = {
+                let mut state = self.state();
+                state.ensure_newest(request)?;
+                let still = state
+                    .extra
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(&e.screen, &screen));
+                if still { state.clear_for(owner) } else { None }
+            };
+            drop(gone);
+            drop(screen);
+        }
+        let made = self.backend.create(&wanted)?;
+        let (id, listing) = (made.id(), made.own_listing());
+        let mut state = self.state();
+        if let Err(e) = state.ensure_newest(request) {
+            drop(state);
+            drop(made);
+            return Err(e);
+        }
+        let gone = state.clear_for(owner);
+        state.extra = Some(Extra {
+            screen: Arc::new(Mutex::new(made)),
+            id,
+            listing,
+            made_for: wanted,
+            owner,
+        });
+        drop(state);
+        drop(gone);
+        Ok(id)
+    }
+
+    /// Reshapes `screen`, the extra screen when `request` came, for
+    /// `owner` and hands it over. `None`: it can't take that shape.
+    fn reshape_extra(
+        &self,
+        owner: Owner,
+        screen: &Shared,
+        wanted: ExtraScreen,
+        request: u64,
+    ) -> anyhow::Result<Option<u64>> {
+        let mut locked = lock(screen);
+        // Checked with the screen locked: a newer request reshapes it
+        // after this one, never before.
+        self.state().ensure_newest(request)?;
+        if !locked.reshape(&wanted)? {
+            return Ok(None);
+        }
+        let (id, listing) = (locked.id(), locked.own_listing());
+        let mut state = self.state();
+        state.ensure_newest(request)?;
+        let gone = match state.extra.as_mut() {
+            Some(e) if Arc::ptr_eq(&e.screen, screen) => {
+                e.listing = listing;
+                e.made_for = wanted;
+                state.hand_over(owner);
+                if let Some(e) = state.extra.as_mut() {
+                    e.owner = owner;
+                }
+                None
+            }
+            // Removed meanwhile (its tablet left): it is still there for
+            // this request.
+            _ => {
+                let gone = state.remove_extra();
+                state.extra = Some(Extra {
+                    screen: screen.clone(),
+                    id,
+                    listing,
+                    made_for: wanted,
+                    owner,
+                });
+                gone
+            }
+        };
+        drop(state);
+        drop(locked);
+        drop(gone);
+        Ok(Some(id))
+    }
+
     /// Removes the extra display if `owner` is it. Windows on it move to
     /// the other displays.
     pub fn stop_extending(&self, owner: Owner) {
         let mut state = self.state();
         if state.owns_extra(owner) {
-            state.remove_extra();
+            let gone = state.remove_extra();
+            drop(state);
+            drop(gone);
         }
     }
 
     /// Removes the extra display, whichever tablet it is (the host stops).
     /// No session runs from now on: one whose task was stopped before it
     /// ended counts no longer.
+    /// A request for the extra screen still with the OS gives up.
     pub fn stop_all(&self) {
         let mut state = self.state();
-        state.remove_extra();
+        let gone = state.remove_extra();
         state.run += 1;
+        state.request += 1;
         for tablet in state.tablets.values_mut() {
             tablet.active = 0;
         }
+        drop(state);
+        drop(gone);
     }
 
     /// A session of `owner` begins. Returns the display it shows: the one
@@ -710,7 +840,9 @@ impl Displays {
                     .is_some_and(|t| t.sessions != session || t.active > 0);
                 if !back && state.owns_extra(owner) {
                     tracing::info!("the tablet didn't come back, removing the extra display");
-                    state.remove_extra();
+                    let gone = state.remove_extra();
+                    drop(state);
+                    drop(gone);
                 }
             });
         if spawned.is_err() {
@@ -969,6 +1101,7 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     /// Displays the fake OS lists besides the main one: id and size.
     pub(crate) type Live = Arc<Mutex<Vec<(u64, (u32, u32))>>>;
@@ -982,7 +1115,13 @@ pub(crate) mod tests {
         live: Live,
         plugged: Live,
         refuse: Refuse,
+        hold: Hold,
     }
+
+    /// Set: the next virtual display the fake OS makes waits, as GNOME's
+    /// dialog does. It says so on the first channel and goes on when the
+    /// second one gets a message (or closes).
+    type Hold = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
 
     /// Set: the fake OS refuses to make or reshape a virtual display.
     pub(crate) type Refuse = Arc<AtomicBool>;
@@ -1053,6 +1192,11 @@ pub(crate) mod tests {
             6
         }
         fn create(&self, wanted: &ExtraScreen) -> anyhow::Result<Box<dyn VirtualScreen>> {
+            let held = self.hold.lock().unwrap().take();
+            if let Some((asked, answer)) = held {
+                asked.send(()).unwrap();
+                let _ = answer.recv();
+            }
             anyhow::ensure!(!self.refuse.load(Ordering::SeqCst), "refused");
             let id = 100 + self.made.fetch_add(1, Ordering::SeqCst) as u64;
             self.live.lock().unwrap().push((id, wanted.area));
@@ -1114,6 +1258,119 @@ pub(crate) mod tests {
             made,
             refuse,
         )
+    }
+
+    /// The display model over a fake OS with a second display, its
+    /// virtual displays as listed, and how many it made. The first one it
+    /// makes waits: `asked` gets a message when it starts and it goes on
+    /// once `answer` sends one.
+    struct Held {
+        d: &'static Displays,
+        made: Arc<AtomicUsize>,
+        live: Live,
+        asked: mpsc::Receiver<()>,
+        answer: mpsc::Sender<()>,
+    }
+
+    fn held() -> Held {
+        let fake = Fake::default();
+        fake.plugged.lock().unwrap().push((SECOND, (1920, 1080)));
+        let (asked_tx, asked) = mpsc::channel();
+        let (answer, answer_rx) = mpsc::channel();
+        *fake.hold.lock().unwrap() = Some((asked_tx, answer_rx));
+        Held {
+            made: fake.made.clone(),
+            live: fake.live.clone(),
+            d: Box::leak(Box::new(Displays::new(
+                Box::new(fake),
+                Duration::from_secs(60),
+            ))),
+            asked,
+            answer,
+        }
+    }
+
+    /// Runs `work` on a thread of its own and fails if it doesn't finish
+    /// within two seconds (it waits for a lock it shouldn't).
+    fn promptly(work: impl FnOnce() + Send + 'static) {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            work();
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("held up while the OS made the extra screen");
+    }
+
+    /// GNOME waits for the user to answer its dialog before it makes the
+    /// extra screen: meanwhile the other tablets' sessions start and end,
+    /// and the pen asks which display is the extra one, without waiting.
+    #[test]
+    fn making_the_extra_screen_holds_up_no_one_else() {
+        let h = held();
+        let d = h.d;
+        let (_, a) = d.session_started(A);
+        let (_, b) = d.session_started(B);
+        d.switch(B, 1).unwrap();
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false)));
+        h.asked.recv().unwrap();
+
+        promptly(move || {
+            drop(b);
+            let (shown, _b) = d.session_started(B);
+            assert_eq!(shown.map(|s| s.id), Some(SECOND));
+            assert!(!d.is_extra(SECOND) && !d.is_extra(100));
+            assert!(!d.extra_taken(B));
+            assert_eq!(d.extra_input_sink().map(|_| ()), None);
+            assert_eq!(d.all().len(), 2);
+        });
+
+        h.answer.send(()).unwrap();
+        let index = making.join().unwrap().unwrap();
+        assert_eq!(d.switch(A, index).unwrap().id, 100);
+        assert!(d.is_extra(100));
+        drop(a);
+    }
+
+    /// A asks for the extra screen and the OS takes its time; B asks
+    /// meanwhile and gets it. A's screen, once made, is dropped and A's
+    /// request fails.
+    #[test]
+    fn a_newer_request_wins_over_one_in_flight() {
+        let h = held();
+        let d = h.d;
+        let (_, _a) = d.session_started(A);
+        let (_, _b) = d.session_started(B);
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false)));
+        h.asked.recv().unwrap();
+
+        let index = d.extend(B, wanted((2560, 1600), false)).unwrap();
+        let extra = d.switch(B, index).unwrap().id;
+        h.answer.send(()).unwrap();
+        making.join().unwrap().unwrap_err();
+
+        assert_eq!(h.made.load(Ordering::SeqCst), 2);
+        assert_eq!(*h.live.lock().unwrap(), vec![(extra, (2560, 1600))]);
+        assert_eq!(d.extra_screen(B).map(|e| e.area), Some((2560, 1600)));
+        assert_eq!(d.extra_screen(A), None);
+        assert!(d.still_shows(B, Some(extra)));
+        assert_eq!(d.chosen(A), None);
+    }
+
+    /// The host stops while the OS makes the extra screen: the screen
+    /// is dropped once made.
+    #[test]
+    fn a_host_stop_drops_an_extra_screen_still_being_made() {
+        let h = held();
+        let d = h.d;
+        let making = std::thread::spawn(move || d.extend(A, wanted((1920, 1200), false)));
+        h.asked.recv().unwrap();
+        d.stop_all();
+        h.answer.send(()).unwrap();
+        making.join().unwrap().unwrap_err();
+        assert!(h.live.lock().unwrap().is_empty());
+        assert_eq!(d.extra_screen(A), None);
     }
 
     /// A folder of the test's own for the remembered choices.

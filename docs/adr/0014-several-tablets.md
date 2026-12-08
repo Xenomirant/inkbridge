@@ -166,7 +166,8 @@ Steps, each one approvable on its own:
    not in session, `HostStatus.tablets` as a list, and the tray listing both. At most one extra
    screen: a newer request takes it, and the older tablet's session restarts its capture on the
    main display and tells the tablet (also when making the newer one fails after the old one was
-   removed). On Linux keep one session on the main portal stream until
+   removed). The OS makes the screen without the display model's lock, so a consent dialog holds
+   up no other session. Of two requests at once the newer one wins. On Linux keep one session on the main portal stream until
    step 6.
 5. **Measure.** p50/p95 per tablet, alone and together, on macOS, Windows (NVENC) and Linux (VA-API),
    over Wi-Fi and USB. Decide the setting's default from the numbers.
