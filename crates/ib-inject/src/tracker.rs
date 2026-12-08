@@ -19,6 +19,18 @@ pub struct Step {
     pub up: bool,
 }
 
+impl Step {
+    /// Whether this step only updates the pen, its state unchanged (an
+    /// `UPDATE` while it stays in range, touching or not: new place and
+    /// readings), given whether the pen was in range before it. If the OS
+    /// rejects such a step, its pen is still in the state the tracker
+    /// thinks, with the previous readings: nothing needs undoing.
+    #[must_use]
+    pub fn moves_only(self, was_in_range: bool) -> bool {
+        was_in_range && self.in_range && !self.down && !self.up
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PenTracker {
     in_range: bool,
@@ -32,6 +44,10 @@ impl PenTracker {
 
     pub fn in_contact(&self) -> bool {
         self.in_contact
+    }
+
+    pub fn in_range(&self) -> bool {
+        self.in_range
     }
 
     /// Steps needed to reach `state` (0–2 events).
@@ -107,6 +123,34 @@ mod tests {
     fn redundant_out_of_range_emits_nothing() {
         assert_eq!(run(&[OutOfRange, OutOfRange]), vec![]);
         assert_eq!(run(&[Hover, OutOfRange, OutOfRange]).len(), 2);
+    }
+
+    /// Each step of `states` with whether it only moved the pen.
+    fn moves(states: &[PenState]) -> Vec<bool> {
+        let mut t = PenTracker::new();
+        let mut out = Vec::new();
+        for s in states {
+            let was_in_range = t.in_range();
+            out.extend(t.step(*s).iter().map(|step| step.moves_only(was_in_range)));
+        }
+        out
+    }
+
+    #[test]
+    fn moving_in_contact_or_hovering_only_moves() {
+        // enter range, hover, down, contact, contact
+        assert_eq!(
+            moves(&[Hover, Hover, Contact, Contact, Contact]),
+            vec![false, true, false, true, true]
+        );
+    }
+
+    #[test]
+    fn transitions_are_not_mere_moves() {
+        // down at once; lift; lift and leave in two steps
+        assert_eq!(moves(&[Contact, Hover]), vec![false, false]);
+        assert_eq!(moves(&[Contact, OutOfRange]), vec![false, false, false]);
+        assert_eq!(moves(&[Hover, OutOfRange]), vec![false, false]);
     }
 
     #[test]
