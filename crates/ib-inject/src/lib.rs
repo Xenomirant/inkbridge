@@ -62,8 +62,11 @@ pub mod uinput_ids {
 /// [`PenSink::describe_display`].
 #[derive(Default)]
 pub struct DisplayRoute {
-    /// The display is the host's extra screen (a virtual monitor it made).
-    pub extra_screen: bool,
+    /// The display is one of the host's extra screens (a virtual monitor
+    /// it made, one per tablet): its place among them, from 0. Two extra
+    /// screens that exist at once have different places, so a backend can
+    /// keep input devices per place.
+    pub extra_screen: Option<usize>,
     /// The display's own input backend, when input has to go through one
     /// (Linux: the portal session of the virtual monitor).
     pub own_input: Option<Box<dyn PenSink>>,

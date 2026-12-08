@@ -1,13 +1,17 @@
 //! Linux Wayland: pen, touch and keyboard follow the display the tablet
 //! shows. On the main display they go to the main backend (the uinput
 //! virtual devices, or the portal session of the main screen). On the
-//! extra screen (a virtual monitor with its own portal session):
+//! extra screens (virtual monitors, one per tablet, each with its own portal
+//! session):
 //! - with uinput, pen and touch go to a second set of uinput devices with
 //!   product ids of their own. GNOME maps that set onto the virtual monitor
 //!   and the main set onto the primary monitor, once when the extra screen
 //!   is shown, so the pen keeps its pressure and moving it between the
-//!   displays (two tablets taking turns) needs no new mapping;
-//! - without, the pen, touch and keys go to that portal session. Its
+//!   displays (two tablets taking turns) needs no new mapping. The host
+//!   makes one extra screen on Linux so far, so there is one such set. The
+//!   place of each extra screen ([`DisplayRoute::extra_screen`]) is there
+//!   to pick a set per screen;
+//! - without, the pen, touch and keys go to that screen's portal session. Its
 //!   absolute positions are refused by xdg-desktop-portal up to at least
 //!   1.21 for virtual streams (they have no size; flatpak/xdg-desktop-portal
 //!   #2077, fix in #2078), so only taps and keys work there until then.
@@ -47,16 +51,19 @@ impl std::fmt::Debug for Uinput {
     }
 }
 
-/// The extra screen, as the session showing it described it.
+/// An extra screen, as the session showing it described it.
 struct ExtraScreen {
     id: u64,
+    /// Its place among the host's extra screens.
+    place: usize,
     /// Its own portal input session, if it has one.
     own: Option<Box<dyn PenSink>>,
 }
 
 pub struct DisplaySink {
     main: Box<dyn PenSink>,
-    extra: Option<ExtraScreen>,
+    /// The extra screens described so far, at most one per place.
+    extras: Vec<ExtraScreen>,
     /// The display the pen is on.
     current: Option<u64>,
     /// The main backend is the uinput pen (pressure, mapped by the desktop).
@@ -74,7 +81,10 @@ impl std::fmt::Debug for DisplaySink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DisplaySink")
             .field("main", &self.main.name())
-            .field("extra", &self.extra.as_ref().map(|e| e.id))
+            .field(
+                "extras",
+                &self.extras.iter().map(|e| e.id).collect::<Vec<_>>(),
+            )
             .field("current", &self.current)
             .field("uinput", &self.uinput.is_some())
             .finish_non_exhaustive()
@@ -86,7 +96,7 @@ impl DisplaySink {
     pub fn new(main: Box<dyn PenSink>, uinput: Option<Uinput>) -> Self {
         Self {
             main,
-            extra: None,
+            extras: Vec::new(),
             current: None,
             uinput: uinput.map(|u| UinputState {
                 make_extra: Some(u.make_extra),
@@ -97,20 +107,27 @@ impl DisplaySink {
     }
 
     fn on_extra(&self) -> bool {
-        self.current.is_some() && self.extra.as_ref().map(|e| e.id) == self.current
+        self.current
+            .is_some_and(|c| self.extras.iter().any(|e| e.id == c))
     }
 
     /// Where the pen and fingers go: the devices mapped to the display the
     /// pen is on.
     fn pen(&mut self) -> &mut Box<dyn PenSink> {
-        if !self.on_extra() {
-            return &mut self.main;
-        }
-        let own = match &mut self.uinput {
-            Some(u) => u.extra_devices.as_mut(),
-            None => self.extra.as_mut().and_then(|e| e.own.as_mut()),
+        let Self {
+            main,
+            extras,
+            current,
+            uinput,
+        } = self;
+        let Some(shown) = extras.iter_mut().find(|e| Some(e.id) == *current) else {
+            return main;
         };
-        own.unwrap_or(&mut self.main)
+        let own = match uinput {
+            Some(u) => u.extra_devices.as_mut(),
+            None => shown.own.as_mut(),
+        };
+        own.unwrap_or(main)
     }
 
     /// Where scrolling and keys go: the uinput devices are not tied to a
@@ -138,17 +155,25 @@ impl PenSink for DisplaySink {
     }
 
     fn describe_display(&mut self, id: u64, route: DisplayRoute) {
-        if route.extra_screen {
-            if let Some(mut old) = self.extra.take().and_then(|e| e.own) {
-                let _ = old.release();
-            }
+        // What was described under this id, or at this place, is gone or
+        // was renumbered: another tablet's extra screen stays.
+        let (gone, kept) = std::mem::take(&mut self.extras)
+            .into_iter()
+            .partition(|e| e.id == id || Some(e.place) == route.extra_screen);
+        self.extras = kept;
+        for mut old in gone.into_iter().filter_map(|e: ExtraScreen| e.own) {
+            let _ = old.release();
+        }
+        if let Some(place) = route.extra_screen {
             tracing::info!(
+                place,
                 extra_session = route.own_input.is_some(),
                 pressure_pen = self.uinput.is_some(),
                 "input follows the extra screen"
             );
-            self.extra = Some(ExtraScreen {
+            self.extras.push(ExtraScreen {
                 id,
+                place,
                 own: route.own_input,
             });
             if let Some(u) = &mut self.uinput {
@@ -163,9 +188,6 @@ impl PenSink for DisplaySink {
                 }
                 u.mapper.extra_screen_shown();
             }
-        } else if self.extra.as_ref().is_some_and(|e| e.id == id) {
-            // Not the extra screen any more.
-            self.extra = None;
         }
     }
 
@@ -181,7 +203,7 @@ impl PenSink for DisplaySink {
     }
 
     fn release(&mut self) -> Result<(), InjectError> {
-        if let Some(own) = self.extra.as_mut().and_then(|e| e.own.as_mut()) {
+        for own in self.extras.iter_mut().filter_map(|e| e.own.as_mut()) {
             let _ = own.release();
         }
         if let Some(devices) = self.uinput.as_mut().and_then(|u| u.extra_devices.as_mut()) {
@@ -668,7 +690,7 @@ mod tests {
         sink.describe_display(
             7,
             DisplayRoute {
-                extra_screen: true,
+                extra_screen: Some(0),
                 own_input: None,
             },
         );
@@ -704,7 +726,7 @@ mod tests {
         sink.describe_display(
             7,
             DisplayRoute {
-                extra_screen: true,
+                extra_screen: Some(0),
                 own_input: Some(Box::new(Shared(own.clone()))),
             },
         );
@@ -716,6 +738,40 @@ mod tests {
         let (main, own) = (main.lock().unwrap(), own.lock().unwrap());
         assert_eq!((main.events.len(), main.keys.len()), (1, 0));
         assert_eq!((own.events.len(), own.keys.len()), (1, 1));
+    }
+
+    /// Two tablets' extra screens, each with its own portal session: the
+    /// pen goes to the session of the screen it is on, and describing one
+    /// screen leaves the other alone. A new screen at a place replaces the
+    /// one described there before.
+    #[test]
+    fn each_extra_screen_keeps_its_own_session() {
+        let (main, seven, eight, nine) = (fake(), fake(), fake(), fake());
+        let mut sink = DisplaySink::new(Box::new(Shared(main.clone())), None);
+        let route = |place, own: &Arc<Mutex<FakePenSink>>| DisplayRoute {
+            extra_screen: Some(place),
+            own_input: Some(Box::new(Shared(own.clone()))),
+        };
+        sink.describe_display(7, route(0, &seven));
+        sink.describe_display(8, route(1, &eight));
+        for id in [7, 8, 1] {
+            sink.set_display(id, BOUNDS);
+            sink.emit(&sample(PenState::Hover), AT).unwrap();
+        }
+        let events = |f: &Arc<Mutex<FakePenSink>>| f.lock().unwrap().events.len();
+        assert_eq!((events(&seven), events(&eight), events(&main)), (1, 1, 1));
+
+        // Place 0 has a new screen: 7 is gone and its session released.
+        sink.describe_display(9, route(0, &nine));
+        assert_eq!(seven.lock().unwrap().releases, 1);
+        for id in [7, 8, 9] {
+            sink.set_display(id, BOUNDS);
+            sink.emit(&sample(PenState::Hover), AT).unwrap();
+        }
+        assert_eq!(
+            (events(&seven), events(&eight), events(&nine), events(&main)),
+            (1, 2, 1, 2)
+        );
     }
 
     /// The mapping runs on its own thread: asking never waits for it, and

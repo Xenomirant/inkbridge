@@ -1576,7 +1576,7 @@ mod tests {
         t.handle(A, Input::SetDisplay(1, region, DisplayRoute::default()), 0);
         t.handle(A, hover(1, 1), 0);
         let extra_screen = DisplayRoute {
-            extra_screen: true,
+            extra_screen: Some(0),
             own_input: None,
         };
         t.handle(B, Input::SetDisplay(7, region, extra_screen), 0);
