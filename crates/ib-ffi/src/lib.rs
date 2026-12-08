@@ -389,6 +389,9 @@ pub struct Session {
     /// Whether two-finger gestures go to the computer as plain touch
     /// (protocol 0.5 `TouchGestures`).
     native_touch: Arc<AtomicBool>,
+    /// Whether the computer's pen is on another tablet (protocol 0.7
+    /// `PenElsewhere`).
+    pen_elsewhere: Arc<AtomicBool>,
     /// The tablet that took the computer over, ending this session.
     taken_over: Arc<Mutex<Option<String>>>,
     /// Incoming encoded video, if the session streams the screen.
@@ -552,6 +555,15 @@ impl Session {
     /// session runs, and when it just dropped.
     pub fn taken_over_by(&self) -> Option<String> {
         self.taken_over.lock().ok()?.clone()
+    }
+
+    /// Whether the computer's one pen is on another tablet (several
+    /// tablets in session, protocol 0.7): this tablet's strokes don't
+    /// land until its pen takes the pen back, so it draws no local ink
+    /// ([`crate::InkTrail`] does that by itself) and may say so. False
+    /// with computers before 0.7.
+    pub fn pen_elsewhere(&self) -> bool {
+        self.pen_elsewhere.load(Ordering::Acquire)
     }
 
     /// What the home screen says after another tablet took the computer
@@ -929,6 +941,7 @@ impl Session {
             keyboard: tasks.keyboard,
             key_names: tasks.key_names,
             native_touch: tasks.native_touch,
+            pen_elsewhere: tasks.pen_elsewhere,
             taken_over: tasks.taken_over,
             video,
             telemetry: tasks.telemetry,
@@ -1030,6 +1043,7 @@ struct SessionTasks {
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
     native_touch: Arc<AtomicBool>,
+    pen_elsewhere: Arc<AtomicBool>,
     taken_over: Arc<Mutex<Option<String>>>,
     telemetry: Arc<Mutex<Telemetry>>,
 }
@@ -1044,6 +1058,7 @@ struct HostState {
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
     native_touch: Arc<AtomicBool>,
+    pen_elsewhere: Arc<AtomicBool>,
     taken_over: Arc<Mutex<Option<String>>>,
     /// Set when the session ends.
     closed: Arc<AtomicBool>,
@@ -1058,6 +1073,9 @@ impl HostState {
             }
             ControlMessage::TouchGestures { native } => {
                 self.native_touch.store(native, Ordering::Release);
+            }
+            ControlMessage::PenElsewhere { elsewhere } => {
+                self.pen_elsewhere.store(elsewhere, Ordering::Release);
             }
             ControlMessage::TakenOver { by } => {
                 if let Ok(mut g) = self.taken_over.lock() {
@@ -1145,6 +1163,7 @@ fn spawn_session_tasks(
         keyboard: Arc::new(AtomicBool::new(false)),
         key_names: Arc::new(Mutex::new(KeyNames::default())),
         native_touch: Arc::new(AtomicBool::new(false)),
+        pen_elsewhere: Arc::new(AtomicBool::new(false)),
         taken_over: Arc::new(Mutex::new(None)),
         closed: closed.clone(),
     };
@@ -1195,6 +1214,7 @@ fn spawn_session_tasks(
         keyboard: state.keyboard,
         key_names: state.key_names,
         native_touch: state.native_touch,
+        pen_elsewhere: state.pen_elsewhere,
         taken_over: state.taken_over,
         telemetry: state.telemetry,
     }

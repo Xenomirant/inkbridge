@@ -4,6 +4,11 @@
 //! it is a short trail behind the pen tip: each piece stays for about the
 //! measured latency, until the real stroke is under it, and then fades
 //! within a few frames. Clients draw what [`InkTrail::visible`] returns.
+//!
+//! While the computer's pen is on another tablet ([`Session::pen_elsewhere`])
+//! this tablet's strokes don't land, so no ink is shown. The trail still
+//! takes the points: a stroke that takes the pen back shows its trail as
+//! soon as the computer says so, about a round trip later.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +103,12 @@ impl Trail {
     }
 }
 
+/// What is drawn of the trail's `visible` pieces: nothing while the pen is
+/// on another tablet (`hidden`). The pieces are kept, and fade as usual.
+fn shown(visible: Vec<InkSegment>, hidden: bool) -> Vec<InkSegment> {
+    if hidden { Vec::new() } else { visible }
+}
+
 /// How long ink stays at full strength: about the time from the pen moving
 /// to the computer's stroke being on the tablet (the pen's way there, the
 /// picture's way back).
@@ -161,11 +172,19 @@ impl InkTrail {
         self.with(Trail::clear);
     }
 
-    /// The ink to draw now. Call every frame while it isn't empty.
+    /// The ink to draw now (none while [`Self::hidden`]). Call every frame
+    /// while it isn't empty.
     pub fn visible(&self) -> Vec<InkSegment> {
         let latency = self.session.latency();
         let hold = hold_for(latency.total_ms, latency.network_ms);
-        self.with(|t| t.visible(Instant::now(), hold))
+        let hidden = self.hidden();
+        self.with(|t| shown(t.visible(Instant::now(), hold), hidden))
+    }
+
+    /// Whether no ink is drawn now because the computer's pen is on
+    /// another tablet. The client hides its own prediction too.
+    pub fn hidden(&self) -> bool {
+        self.session.pen_elsewhere()
     }
 
     /// Whether nothing is left to draw (the client can stop its frame timer).
@@ -227,6 +246,26 @@ mod tests {
         let v = t.visible(now, 50 * MS);
         assert_eq!(v.len(), 2);
         assert!((v[1].x0 - 100.0).abs() < 1e-6, "{v:?}");
+    }
+
+    /// While the pen is on another tablet nothing is drawn, but the points
+    /// are kept: when the pen comes back during the stroke, its trail shows
+    /// with the age each piece has.
+    #[test]
+    fn ink_is_hidden_while_the_pen_is_elsewhere_and_kept_for_its_return() {
+        let start = Instant::now();
+        let hold = 50 * MS;
+        let mut t = Trail::default();
+        t.pen_to(0.0, 0.0, 0.5, start);
+        t.pen_to(10.0, 0.0, 0.5, start);
+        assert_eq!(shown(t.visible(start + 5 * MS, hold), true), []);
+        t.pen_to(20.0, 0.0, 0.5, start + 10 * MS);
+        let back = shown(t.visible(start + 20 * MS, hold), false);
+        assert_eq!(back.len(), 2, "{back:?}");
+        assert!(back.iter().all(|s| (s.alpha - 1.0).abs() < 1e-6));
+        // Hidden pieces still run out: none is left for long.
+        assert_eq!(shown(t.visible(start + 200 * MS, hold), true), []);
+        assert!(t.is_empty());
     }
 
     #[test]
