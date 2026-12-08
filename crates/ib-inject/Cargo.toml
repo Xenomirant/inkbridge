@@ -13,6 +13,7 @@ publish.workspace = true
 ib-protocol.workspace = true
 ib-geometry.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [features]
 # Linux Wayland pointer fallback through the RemoteDesktop portal.
@@ -31,6 +32,7 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",

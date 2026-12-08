@@ -13,7 +13,9 @@
 //! `InjectSyntheticPointerInput`; Sunshine's GPL implementation was used as a
 //! cross-check of the conventions, no code was copied.
 
-use ib_geometry::DesktopPoint;
+use std::time::{Duration, Instant};
+
+use ib_geometry::{DesktopPoint, Region};
 use ib_protocol::{Buttons, PenFeatures, PenSample, Tool};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -22,6 +24,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
     POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows::Win32::UI::HiDpi::{
+    GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -80,6 +85,9 @@ pub struct WindowsPenSink {
     /// Desktop position of the display being drawn on: positions from the
     /// host are relative to it.
     origin: (f64, f64),
+    /// When the last pen sample came, to tell in the log how close a
+    /// rejected one followed it.
+    last_emit: Option<Instant>,
     /// Pen moves rejected in a row, see [`MAX_DROPPED_MOVES`].
     rejected_moves: u32,
 }
@@ -88,22 +96,18 @@ pub struct WindowsPenSink {
 // not tied to the creating thread. The host uses each sink from one pen thread.
 unsafe impl Send for WindowsPenSink {}
 
-/// Desktop position (physical pixels) of the monitor Windows numbers `id`
-/// (`\\.\DISPLAY{id}`), the id the capture backend lists displays by.
-fn monitor_origin(id: u64) -> Option<(i32, i32)> {
-    struct Search {
-        device: String,
-        found: Option<(i32, i32)>,
-    }
+/// The monitors on the desktop: their device names (`\\.\DISPLAY{n}`)
+/// and desktop rectangles in physical pixels.
+fn monitor_rects() -> Vec<(String, Region)> {
     unsafe extern "system" fn visit(
         monitor: HMONITOR,
         _dc: HDC,
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        // SAFETY: `data` is the `Search` passed below, alive for the whole
+        // SAFETY: `data` is the list passed below, alive for the whole
         // enumeration and used by this thread only.
-        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let found = unsafe { &mut *(data.0 as *mut Vec<(String, Region)>) };
         let mut info = MONITORINFOEXW {
             monitorInfo: MONITORINFO {
                 cbSize: size_of::<MONITORINFOEXW>() as u32,
@@ -118,23 +122,52 @@ fn monitor_origin(id: u64) -> Option<(i32, i32)> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(info.szDevice.len());
-            if String::from_utf16_lossy(&info.szDevice[..len]) == search.device {
-                let r = info.monitorInfo.rcMonitor;
-                search.found = Some((r.left, r.top));
-                return false.into();
-            }
+            let r = info.monitorInfo.rcMonitor;
+            found.push((
+                String::from_utf16_lossy(&info.szDevice[..len]),
+                Region {
+                    x: r.left,
+                    y: r.top,
+                    width: (r.right - r.left).max(0).cast_unsigned(),
+                    height: (r.bottom - r.top).max(0).cast_unsigned(),
+                },
+            ));
         }
         true.into()
     }
-    let mut search = Search {
-        device: format!("\\\\.\\DISPLAY{id}"),
-        found: None,
-    };
-    // SAFETY: the callback only touches `search`, which outlives the call.
-    // The result is ignored: stopping early reports failure.
+    let mut found: Vec<(String, Region)> = Vec::new();
+    // SAFETY: the callback only touches `found`, which outlives the call.
+    // A failure leaves the list short: callers treat a monitor not listed
+    // as not on the desktop, which only affects the log and the fallback.
     let _ =
-        unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut search as isize)) };
-    search.found
+        unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut found as isize)) };
+    found
+}
+
+/// The calling thread's DPI awareness, for the log: monitor rectangles and
+/// pen points are physical pixels only when it is per-monitor aware (2);
+/// 1 is system aware, 0 unaware (Windows then scales coordinates), -1
+/// invalid.
+fn dpi_awareness() -> i32 {
+    // SAFETY: plain FFI calls without pointers on the thread's own context.
+    unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) }.0
+}
+
+/// The desktop rectangle of the monitor Windows numbers `id`
+/// (`\\.\DISPLAY{id}`), the id the capture backend lists displays by.
+fn monitor_rect(id: u64) -> Option<Region> {
+    let device = format!("\\\\.\\DISPLAY{id}");
+    monitor_rects()
+        .into_iter()
+        .find_map(|(name, r)| (name == device).then_some(r))
+}
+
+/// The monitor among `monitors` that contains desktop pixel `(x, y)`.
+fn containing(monitors: &[Region], x: i32, y: i32) -> Option<Region> {
+    monitors.iter().copied().find(|r| {
+        let (dx, dy) = (i64::from(x) - i64::from(r.x), i64::from(y) - i64::from(r.y));
+        (0..i64::from(r.width)).contains(&dx) && (0..i64::from(r.height)).contains(&dy)
+    })
 }
 
 impl WindowsPenSink {
@@ -144,6 +177,25 @@ impl WindowsPenSink {
             x: (at.x + self.origin.0).round() as i32,
             y: (at.y + self.origin.1).round() as i32,
         }
+    }
+
+    /// Adds to a rejection what tells its cause: whether the point is on a
+    /// monitor, and how soon after the previous sample it came. Enumerates
+    /// the monitors, so only for rejected events.
+    fn explain(e: InjectError, point: POINT, gap: Option<Duration>) -> InjectError {
+        let InjectError::Rejected(message) = e else {
+            return e;
+        };
+        let all: Vec<Region> = monitor_rects().into_iter().map(|(_, r)| r).collect();
+        let on = containing(&all, point.x, point.y).map_or_else(
+            || format!("on no monitor (monitors {all:?})"),
+            |r| format!("on monitor {r:?}"),
+        );
+        let gap = gap.map_or_else(
+            || "first sample".to_owned(),
+            |g| format!("{} us after the previous sample", g.as_micros()),
+        );
+        InjectError::Rejected(format!("{message} [point {on}; {gap}]"))
     }
 
     pub fn new() -> Result<Self, InjectError> {
@@ -161,6 +213,7 @@ impl WindowsPenSink {
             touch_device: None,
             wheel_rest: (0.0, 0.0),
             origin: (0.0, 0.0),
+            last_emit: None,
             rejected_moves: 0,
         })
     }
@@ -283,12 +336,16 @@ impl PenSink for WindowsPenSink {
     }
 
     fn emit(&mut self, sample: &PenSample, at: DesktopPoint) -> Result<(), InjectError> {
+        let now = Instant::now();
+        let gap = self.last_emit.map(|t| now.duration_since(t));
+        self.last_emit = Some(now);
         let point = self.pixel(at);
         let was_in_range = self.tracker.in_range();
         let steps = self.tracker.step(sample.state);
         let moves_only = matches!(steps.as_slice(), [step] if step.moves_only(was_in_range));
         for step in steps {
             if let Err(e) = self.inject(step, sample, point) {
+                let e = Self::explain(e, point, gap);
                 self.rejected_moves += 1;
                 // A rejected move leaves Windows' pen as the tracker has
                 // it: drop the sample. Transitions, and moves rejected
@@ -305,11 +362,35 @@ impl PenSink for WindowsPenSink {
         Ok(())
     }
 
-    fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
+    fn set_display(&mut self, id: u64, bounds: Region) {
         self.rejected_moves = 0;
         // A display that is gone leaves the pen on the main one, where
         // the host's capture falls back too.
-        self.origin = monitor_origin(id).map_or((0.0, 0.0), |(x, y)| (f64::from(x), f64::from(y)));
+        let dpi_awareness = dpi_awareness();
+        let monitor = monitor_rect(id);
+        self.origin = monitor.map_or((0.0, 0.0), |r| (f64::from(r.x), f64::from(r.y)));
+        match monitor {
+            Some(monitor) if (monitor.width, monitor.height) == (bounds.width, bounds.height) => {
+                tracing::info!(
+                    display = id,
+                    ?monitor,
+                    dpi_awareness,
+                    "the pen draws on this monitor"
+                );
+            }
+            Some(monitor) => tracing::warn!(
+                display = id,
+                ?monitor,
+                shown = ?bounds,
+                dpi_awareness,
+                "the pen draws on a monitor of another size than the display shown"
+            ),
+            None => tracing::warn!(
+                display = id,
+                dpi_awareness,
+                "the display is not on the desktop; the pen draws on the main display"
+            ),
+        }
     }
 
     fn release(&mut self) -> Result<(), InjectError> {
@@ -515,6 +596,27 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), InjectError> {
 mod tests {
     use super::*;
 
+    fn region(x: i32, y: i32, width: u32, height: u32) -> Region {
+        Region {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_point_is_found_on_its_monitor_and_not_past_its_edges() {
+        let main = region(0, 0, 2560, 1600);
+        let extra = region(2560, 0, 1600, 2560);
+        let all = [main, extra];
+        assert_eq!(containing(&all, 1352, 676), Some(main));
+        assert_eq!(containing(&all, 2560, 2559), Some(extra));
+        assert_eq!(containing(&all, 4160, 100), None, "right of the extra one");
+        assert_eq!(containing(&all, 100, 1600), None, "below the main one");
+        assert_eq!(containing(&all, -1, 0), None);
+    }
+
     #[test]
     fn a_rejected_move_is_dropped_and_a_rejected_transition_resyncs() {
         assert!(!resync_after_rejection(true, 1));
@@ -524,5 +626,26 @@ mod tests {
             "stuck moves"
         );
         assert!(resync_after_rejection(false, 1));
+    }
+
+    /// Reads the real monitor layout and changes nothing (no input, no
+    /// display change); ignored as it depends on the machine's monitors.
+    /// On Windows, with `--nocapture` to print the layout:
+    /// `cargo test -p ib-inject -- --ignored --nocapture monitors_are_found`.
+    #[test]
+    #[ignore = "reads the real monitors"]
+    fn monitors_are_found_by_their_number() {
+        let listed = monitor_rects();
+        for (name, rect) in &listed {
+            println!("{name}: {rect:?}");
+            let number: u64 = name
+                .rsplit("DISPLAY")
+                .next()
+                .and_then(|n| n.parse().ok())
+                .expect("a display device name");
+            assert_eq!(monitor_rect(number), Some(*rect));
+        }
+        let all: Vec<Region> = listed.iter().map(|(_, r)| *r).collect();
+        assert!(containing(&all, 0, 0).is_some(), "no main monitor: {all:?}");
     }
 }
