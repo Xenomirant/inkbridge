@@ -248,7 +248,7 @@ async fn set_adb(app: AppHandle, enabled: bool) -> Result<(), String> {
 /// Turns "Several tablets at once" on or off; the host restarts to apply
 /// it (the tablets connected now connect again).
 #[tauri::command]
-fn set_several_tablets(app: AppHandle, enabled: bool) -> Result<(), String> {
+async fn set_several_tablets(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut s = settings::load();
     s.several_tablets = enabled;
     settings::save(&s).map_err(|e| e.to_string())?;
@@ -355,6 +355,20 @@ fn options_from(settings: &settings::Settings) -> ServiceOptions {
 }
 
 /// Stops the host and starts it again with the current settings.
+/// Starts the host with the current settings. The host spawns tasks and
+/// binds its sockets on the async runtime, so this enters Tauri's runtime
+/// first: commands without `async` run on the main thread, outside it.
+fn start_service() -> anyhow::Result<Service> {
+    in_runtime(|| Service::start(&options()))
+}
+
+/// Runs `f` inside Tauri's async runtime, from any thread.
+fn in_runtime<T>(f: impl FnOnce() -> T) -> T {
+    let handle = tauri::async_runtime::handle();
+    let _entered = handle.inner().enter();
+    f()
+}
+
 fn restart_service(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let old = state
@@ -365,7 +379,7 @@ fn restart_service(app: &AppHandle) -> Result<(), String> {
     if let Some(old) = old {
         old.shutdown();
     }
-    let service = Service::start(&options()).map_err(|e| format!("{e:#}"))?;
+    let service = start_service().map_err(|e| format!("{e:#}"))?;
     *state
         .service
         .lock()
@@ -727,7 +741,7 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let service = tauri::async_runtime::block_on(async { Service::start(&options()) })
+            let service = start_service()
                 .inspect_err(|e| tracing::error!("Inkbridge couldn't start: {e:#}"))?;
             let first_run = tauri::async_runtime::block_on(service.host().paired_count()) == 0;
             *app.state::<AppState>()
@@ -761,6 +775,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Regression: ticking "Several tablets at once" ran the host's restart
+    /// on the main thread, outside the runtime, and the app aborted.
+    #[test]
+    fn the_host_can_be_started_from_a_thread_outside_the_runtime() {
+        let started = std::thread::spawn(|| {
+            // `tokio::spawn` panics outside a runtime, as the host's
+            // start did.
+            super::in_runtime(|| {
+                tokio::spawn(async {});
+                true
+            })
+        })
+        .join()
+        .expect("no panic outside the runtime");
+        assert!(started);
+    }
+
     use super::*;
 
     /// Turning USB through adb on without adb says why and changes nothing.
