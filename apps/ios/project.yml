@@ -58,3 +58,21 @@ targets:
         # The core is built for Apple silicon only (iPad, and the simulator
         # on Apple-silicon Macs).
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    scheme:
+      testTargets:
+        - InkbridgeTests
+  # Unit tests for the app's pure parts (texts, pen numbers), run in the
+  # simulator inside the app: ./test.sh
+  InkbridgeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: InkbridgeTests
+    dependencies:
+      - target: Inkbridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.inkbridge.ipad.tests
+        GENERATE_INFOPLIST_FILE: true
+        TARGETED_DEVICE_FAMILY: "2"
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64

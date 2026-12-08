@@ -273,8 +273,8 @@ impl Running {
 enum Event {
     /// The running session at this place ended.
     Ended(usize),
-    /// A tablet connected, or was dialled on a cable.
-    Connected(Connection),
+    /// A tablet connected (`dialled`: no) or was dialled on a cable.
+    Connected { conn: Connection, dialled: bool },
     /// An authentication (or the answer to `InUse`, or a rejection)
     /// finished: the tablet to place.
     /// Boxed: an admitted tablet is large, the other events are small.
@@ -358,6 +358,27 @@ impl LinkLog {
         *self = Self::new(conn);
         self.last = now;
     }
+}
+
+/// Whether an authentication failed because the tablet closed the
+/// connection on purpose (QUIC) or ended or reset it (TCP). A tablet that
+/// races the network and its cable closes the network connection it held
+/// when the cable wins (`ib-ffi`'s `prefer_cable`), before it says hello.
+fn closed_by_tablet(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let transport = cause
+            .downcast_ref::<ib_transport::TransportError>()
+            .or_else(|| match cause.downcast_ref::<ib_session::SessionError>() {
+                Some(ib_session::SessionError::Transport(t)) => Some(t),
+                _ => None,
+            });
+        transport.is_some_and(|t| {
+            use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
+            t.closed_by_peer()
+                || matches!(t, ib_transport::TransportError::Io(io)
+                    if matches!(io.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted))
+        })
+    })
 }
 
 /// A tablet that tries QUIC and TCP at once closes the one that loses the
@@ -460,6 +481,8 @@ pub struct Host {
     /// Tablets reached by dialling over USB, handed to the accept loop,
     /// which runs their session (or moves the running one onto the cable).
     dialed_tx: tokio::sync::mpsc::Sender<Connection>,
+    /// Wakes the links loop for a look now ([`Host::hurry_links`]).
+    hurry: tokio::sync::Notify,
     dialed_rx: Mutex<tokio::sync::mpsc::Receiver<Connection>>,
 }
 
@@ -523,6 +546,7 @@ impl Host {
             links: std::sync::Mutex::new(Vec::new()),
             dialed_tx,
             dialed_rx: Mutex::new(dialed_rx),
+            hurry: tokio::sync::Notify::new(),
             pen,
             pen_session: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -754,7 +778,7 @@ impl Host {
                     Some(incoming) => {
                         accept.set(self.endpoint.accept());
                         match incoming {
-                            Ok(conn) => Event::Connected(conn),
+                            Ok(conn) => Event::Connected { conn, dialled: false },
                             Err(e) => {
                                 log_failed_attempt(&e);
                                 continue;
@@ -762,7 +786,7 @@ impl Host {
                         }
                     }
                 },
-                Some(conn) = dialed.recv() => Event::Connected(conn),
+                Some(conn) = dialed.recv() => Event::Connected { conn, dialled: true },
                 Some(done) = authenticating.join_next(), if !authenticating.is_empty() => {
                     match done {
                         Ok(result) => Event::Done(Box::new(result)),
@@ -783,7 +807,7 @@ impl Host {
                     }
                     return;
                 }
-                Event::Connected(conn) => {
+                Event::Connected { conn, dialled } => {
                     let peer = conn.peer_fingerprint();
                     // The same tablet again: its old session is dead (app
                     // restarted, network changed) even if the idle timeout
@@ -798,6 +822,9 @@ impl Host {
                     // tablet being saved), the peer's pairing is unknown
                     // and has a small cap of its own.
                     let paired = self.store.try_lock().ok().map(|s| s.is_paired(peer));
+                    if paired == Some(true) && !dialled && !over_usb(&conn) {
+                        self.hurry_links();
+                    }
                     let slot = match paired {
                         _ if authenticating.len() >= MAX_AUTHENTICATING => None,
                         Some(true) => Some(None),
@@ -821,6 +848,13 @@ impl Host {
                             .await;
                     }
                     Ok(None) => {}
+                    // A tablet that also reached this host on its cable
+                    // closes the network connection it held: normal.
+                    Err(e) if closed_by_tablet(&e) => {
+                        tracing::debug!(
+                            "connection closed by the tablet before its session: {e:#}"
+                        );
+                    }
                     Err(e) => tracing::warn!("connection not admitted: {e:#}"),
                 },
             }
@@ -965,6 +999,24 @@ impl Host {
         }
     }
 
+    /// A paired tablet connected over the network. If it is on a cable
+    /// too, it holds that connection unused for a moment and takes the
+    /// cable if this host dials it there by then (`ib-ffi`'s
+    /// `prefer_cable`): the links look at once, unpaced
+    /// ([`crate::links::CableLink::hurry`]), rather than in up to
+    /// [`crate::links::BUSY_REDIAL`].
+    fn hurry_links(&self) {
+        for link in self
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            link.hurry();
+        }
+        self.hurry.notify_one();
+    }
+
     /// Adds a way to reach tablets on a cable (see [`crate::links`]).
     pub fn add_link(&self, link: Arc<dyn crate::links::CableLink>) {
         tracing::debug!(link = link.name(), "cable link");
@@ -983,7 +1035,10 @@ impl Host {
     /// pace their dialling while sessions run (see [`crate::links::Pace`]).
     async fn links_loop(&self) {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                () = self.hurry.notified() => {}
+            }
             let links: Vec<_> = self
                 .links
                 .lock()
@@ -2156,6 +2211,16 @@ fn is_probably_tunnel(name: &str, ip: Ipv4Addr) -> bool {
     shared || PREFIXES.iter().any(|p| name.starts_with(p)) || WORDS.iter().any(|w| name.contains(w))
 }
 
+/// Whether `conn` came in over a USB cable (`adb reverse`, an iPad's
+/// relay, or tethering).
+fn over_usb(conn: &Connection) -> bool {
+    let tablets: Vec<Ipv4Addr> = crate::usb::tether_links()
+        .iter()
+        .map(|l| l.tablet)
+        .collect();
+    transport_of(conn.remote_addr().ip(), conn.is_tcp(), &tablets) == TransportKind::Usb
+}
+
 /// The link an incoming connection came over: a tablet on this computer's
 /// loopback came through `adb reverse`, one at a tethering link's tablet
 /// address dialled in over the cable; anything else is the network.
@@ -2299,6 +2364,7 @@ mod tests {
         let conn = within(tablet.accept()).await.unwrap();
         let hello = within(join(&conn, Some(offer.secret))).await.unwrap();
         assert_eq!(hello.transport, ib_protocol::TransportKind::Usb);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An iPad on the cable that waits for another computer refuses this
@@ -2340,6 +2406,15 @@ mod tests {
 
     /// [`running_host`] with up to `max` sessions at once.
     async fn running_host_of(max: usize) -> (Arc<Host>, Identity, SocketAddr, PairingOffer) {
+        let (host, identity) = idle_host(max);
+        let addr = host.local_addr().unwrap();
+        let offer = host.open_pairing().await.unwrap();
+        tokio::spawn(host.clone().run(|_| {}));
+        (host, identity, addr, offer)
+    }
+
+    /// A host of up to `max` sessions that doesn't run yet.
+    fn idle_host(max: usize) -> (Arc<Host>, Identity) {
         let identity = Identity::generate().unwrap();
         let config = HostConfig {
             host_name: "Host".into(),
@@ -2359,10 +2434,7 @@ mod tests {
         let (pen, pen_rx) = std::sync::mpsc::channel();
         std::mem::forget(pen_rx); // nobody reads the pen in these tests
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
-        let addr = host.local_addr().unwrap();
-        let offer = host.open_pairing().await.unwrap();
-        tokio::spawn(host.clone().run(|_| {}));
-        (host, identity, addr, offer)
+        (host, identity)
     }
 
     /// A cable link that only notes whom the host wants at each look.
@@ -2381,6 +2453,134 @@ mod tests {
             self.0.lock().unwrap().push(want.clone());
             Box::pin(async {})
         }
+    }
+
+    /// A cable link to one tablet's cable listener, dialled as the real
+    /// links do: paced while sessions run, at once when hurried.
+    #[derive(Debug)]
+    struct OneCable {
+        addr: SocketAddr,
+        pace: crate::links::Pace<SocketAddr>,
+    }
+
+    impl crate::links::CableLink for OneCable {
+        fn name(&self) -> &'static str {
+            "one cable"
+        }
+        fn reach<'a>(
+            &'a self,
+            want: &'a crate::links::Want,
+            host: &'a dyn crate::links::LinkHost,
+        ) -> crate::links::LinkFuture<'a> {
+            Box::pin(async move {
+                let tablets = want.tablets();
+                if !tablets.is_empty() && self.pace.due(self.addr, want.busy()) {
+                    let _ = host.dial(self.addr, tablets).await;
+                }
+            })
+        }
+        fn hurry(&self) {
+            self.pace.clear();
+        }
+    }
+
+    /// One tablet at a time, Pad B in session. Pad A sits on its home
+    /// screen on the cable, which the host dialled a moment ago (A
+    /// declined, busy). A's user taps the computer: A connects over Wi-Fi
+    /// and holds that connection unused, waiting for the cable (`ib-ffi`'s
+    /// `prefer_cable`). The host dials the cable at once, not at its busy
+    /// pace or next look, and A takes the computer over there: one
+    /// take-over, over the cable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tablet_connecting_over_wifi_is_dialled_on_its_cable_at_once() {
+        let (host, identity, addr, _) = running_host().await;
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        let (_b, r, mut b_ctl) = connect_as(&identity, addr, &b, "Pad B", minor, false).await;
+        r.unwrap();
+        in_session(&host, "Pad B").await;
+
+        let cable = ib_transport::UsbListener::bind(
+            &a,
+            "127.0.0.1:0".parse().unwrap(),
+            identity.fingerprint(),
+        )
+        .unwrap();
+        let cable_addr = cable.local_addr().unwrap();
+        host.add_link(Arc::new(OneCable {
+            addr: cable_addr,
+            pace: crate::links::Pace::default(),
+        }));
+        let idle = within(cable.accept()).await.unwrap().unwrap();
+        let (r, _) = within(join_as(&idle, None, "Pad A", minor, false)).await;
+        assert!(r.is_err(), "A declines while idle: {r:?}");
+
+        // The links' next look is about a second away, the next busy dial
+        // to A a few seconds.
+        let wifi = ib_transport::ClientEndpoint::new(a.clone()).unwrap();
+        let held = within(wifi.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        let tapped = std::time::Instant::now();
+        let on_cable = within(cable.accept()).await.unwrap().unwrap();
+        let waited = tapped.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the cable was dialled {waited:?} after the tap"
+        );
+        held.close("the USB cable answered");
+        let (r, _a_ctl) = within(join_as(&on_cable, None, "Pad A", minor, true)).await;
+        r.unwrap();
+        let by = wait_for(&mut b_ctl, |m| match m {
+            ControlMessage::TakenOver { by } => Some(by),
+            _ => None,
+        })
+        .await;
+        assert_eq!(by, "Pad A");
+        in_session(&host, "Pad A").await;
+        let sessions = host.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[&a.fingerprint()].conn.remote_addr(),
+            cable_addr,
+            "the session runs over the cable"
+        );
+    }
+
+    /// A tablet that held its network connection and took the cable
+    /// instead closes it before it says hello: on the host that is not a
+    /// failure worth a warning, over QUIC or TCP. Other failures are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_connection_the_tablet_closes_is_not_a_warning() {
+        let (host, identity) = idle_host(1);
+        let addr = host.local_addr().unwrap();
+        let tcp = host.tcp_addr().unwrap();
+        let wifi = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
+        for over_tcp in [false, true] {
+            let connect = async {
+                if over_tcp {
+                    wifi.connect_tcp(tcp, identity.fingerprint()).await
+                } else {
+                    wifi.connect(addr, identity.fingerprint()).await
+                }
+            };
+            let (held, incoming) = within(Box::pin(async {
+                tokio::join!(connect, host.endpoint.accept())
+            }))
+            .await;
+            held.unwrap().close("the USB cable answered");
+            let conn = incoming.unwrap().unwrap();
+            assert_eq!(conn.is_tcp(), over_tcp);
+            let e = within(host.clone().authenticate(conn)).await.unwrap_err();
+            assert!(closed_by_tablet(&e), "TCP: {over_tcp}: {e:#}");
+        }
+        let late = anyhow::anyhow!("no handshake within 5 s");
+        assert!(!closed_by_tablet(&late));
+        let refused = anyhow::Error::from(ib_session::SessionError::Rejected(
+            ib_protocol::RejectReason::BadPairingSecret,
+        ));
+        assert!(!closed_by_tablet(&refused));
     }
 
     /// The cable links are asked for any paired tablet while no session
@@ -2923,17 +3123,19 @@ mod tests {
         }
     }
 
+    /// A fake screen that changes a few times and then stays still. Its
+    /// frames are no larger than the tablets' picture in these tests: big
+    /// frames, scaled down in a debug build, would cost seconds of CPU per
+    /// frame and starve the other tests running alongside.
+    fn fake_screen() -> Box<dyn ib_capture::ScreenSource> {
+        Box::new(ib_capture::FakeScreenSource::still_after(3).frames_within(320, 200))
+    }
+
     /// A host that runs up to `max` sessions at once, with screen
     /// streaming from a fake screen and the real pen thread (its arbiter)
     /// injecting into a [`Recording`].
     fn several_host(max: usize) -> (Arc<Host>, Identity, SocketAddr, Recording) {
-        several_host_capturing(
-            max,
-            Arc::new(|_| {
-                Box::new(ib_capture::FakeScreenSource::still_after(3))
-                    as Box<dyn ib_capture::ScreenSource>
-            }),
-        )
+        several_host_capturing(max, Arc::new(|_| fake_screen()))
     }
 
     /// [`several_host`] capturing through `capture`.
@@ -3077,6 +3279,146 @@ mod tests {
         );
     }
 
+    /// The size of [`SmallScreen`]'s frames.
+    const SMALL_SCREEN: (u32, u32) = (300, 200);
+
+    /// A fake screen whose frames have [`SMALL_SCREEN`]'s size whatever
+    /// region it captures, as a backend that scales for the encoder
+    /// delivers them: keeps the loopback test's frames small.
+    struct SmallScreen(ib_capture::FakeScreenSource);
+
+    impl ib_capture::ScreenSource for SmallScreen {
+        fn name(&self) -> &'static str {
+            "small fake"
+        }
+
+        fn displays(&self) -> Result<Vec<ib_capture::Display>, ib_capture::CaptureError> {
+            self.0.displays()
+        }
+
+        fn start(&mut self, _region: Region) -> Result<(), ib_capture::CaptureError> {
+            self.0.start(Region {
+                x: 0,
+                y: 0,
+                width: SMALL_SCREEN.0,
+                height: SMALL_SCREEN.1,
+            })
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<Option<ib_capture::Frame>, ib_capture::CaptureError> {
+            self.0.next_frame(timeout)
+        }
+    }
+
+    /// End to end over loopback: a fake screen, the real software encoder
+    /// (openh264) and transport (QUIC with TLS), and a tablet that decodes
+    /// every chunk it gets with its own decoder. The tablet's pen sample
+    /// then reaches the pen sink where it touched the display.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loopback_frames_decode_on_the_tablet_and_its_pen_reaches_the_sink() {
+        use openh264::formats::YUVSource;
+
+        let identity = Identity::generate().unwrap();
+        // The fake display model's main display (3000x2000 at 0,0).
+        let display = Region {
+            x: 0,
+            y: 0,
+            width: 3000,
+            height: 2000,
+        };
+        let config = HostConfig {
+            host_name: "Host".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            region: display,
+            pen_features: PenFeatures::default(),
+            keyboard: false,
+            touch: false,
+            video: true,
+            max_sessions: 1,
+        };
+        let sink = Recording::default();
+        let injected = sink.clone();
+        let (pen, _thread) = crate::pen_thread::spawn(
+            Box::new(move || Ok(Box::new(injected) as Box<dyn ib_inject::PenSink>)),
+            display,
+            None,
+            crate::Problems::default(),
+        )
+        .unwrap();
+        let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
+        host.use_displays(crate::displays::tests::fake(&[]).0);
+        host.use_capture(Arc::new(|_| {
+            Box::new(SmallScreen(ib_capture::FakeScreenSource::still_after(5)))
+                as Box<dyn ib_capture::ScreenSource>
+        }));
+        let addr = host.local_addr().unwrap();
+        tokio::spawn(host.clone().run(|_| {}));
+
+        let tablet = paired_as(&host, &identity, addr, "Pad").await;
+        let endpoint = ib_transport::ClientEndpoint::new(tablet).unwrap();
+        let conn = within(endpoint.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        let mut ctl = conn.open_control().await.unwrap();
+        // A tablet shaped like the display: it shows all of it.
+        let hello = ib_protocol::ClientHello {
+            version: ib_protocol::PROTOCOL_VERSION,
+            device_name: "Pad".into(),
+            caps: Capabilities {
+                video_codecs: vec![VideoCodec::H264],
+                max_width: SMALL_SCREEN.0,
+                max_height: SMALL_SCREEN.1,
+                max_fps: 60,
+                pen: PenFeatures::default(),
+            },
+            screen_width: 1500,
+            screen_height: 1000,
+        };
+        let host_hello = within(ib_session::client_handshake(&mut ctl, hello, None, false))
+            .await
+            .unwrap();
+        assert_eq!(host_hello.codec, Some(VideoCodec::H264));
+
+        let mut video = within(conn.accept_video()).await.unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        for i in 0..4 {
+            let chunk = within(video.recv()).await.unwrap();
+            if i == 0 {
+                assert_eq!(chunk.kind, ib_protocol::FrameKind::Key, "keyframe first");
+            }
+            assert_eq!((chunk.width, chunk.height), SMALL_SCREEN, "chunk {i}");
+            let picture = decoder
+                .decode(&chunk.payload)
+                .unwrap_or_else(|e| panic!("chunk {i} doesn't decode: {e}"))
+                .unwrap_or_else(|| panic!("chunk {i} gave no picture"));
+            let (width, height) = picture.dimensions();
+            assert_eq!((width as u32, height as u32), SMALL_SCREEN, "picture {i}");
+        }
+
+        conn.pen()
+            .send(&pen_batch(1, 1_000, 0.25, Some(0.6)))
+            .unwrap();
+        until(|| sink.pressures().contains(&0.6)).await;
+        let (sample, at) = sink
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .find(|(s, _)| s.state == PenState::Contact)
+            .copied()
+            .unwrap();
+        assert!((sample.pressure - 0.6).abs() < 1e-6, "{sample:?}");
+        assert!(
+            (at.x - 750.0).abs() < 1.0 && (at.y - 1000.0).abs() < 1.0,
+            "a quarter across, half down the display: {at:?}"
+        );
+        conn.close("done");
+    }
+
     /// With two tablets, one session's capture that works doesn't hide the
     /// other's that failed: the status lists the problem until the session
     /// that has it ends.
@@ -3093,7 +3435,7 @@ mod tests {
                         "no display connected",
                     )) as Box<dyn ib_capture::ScreenSource>
                 } else {
-                    Box::new(ib_capture::FakeScreenSource::still_after(3))
+                    fake_screen()
                 }
             }),
         );
@@ -3138,8 +3480,7 @@ mod tests {
                     entered.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = wait.recv_timeout(TEST_TIMEOUT);
                 }
-                Box::new(ib_capture::FakeScreenSource::still_after(3))
-                    as Box<dyn ib_capture::ScreenSource>
+                fake_screen()
             }),
         );
         let a = paired_as(&host, &identity, addr, "Pad A").await;
@@ -3334,8 +3675,7 @@ mod tests {
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Box::new(ib_capture::FakeScreenSource::still_after(3))
-                as Box<dyn ib_capture::ScreenSource>
+            fake_screen()
         }));
         let addr = host.local_addr().unwrap();
         tokio::spawn(host.clone().run(|_| {}));

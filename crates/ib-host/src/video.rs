@@ -95,6 +95,19 @@ impl Drop for SoftwareSlot {
 /// encoder when the hardware path fails).
 pub type SourceFactory = Box<dyn FnOnce() -> Box<dyn ScreenSource> + Send>;
 
+/// Makes the encoder for a frame of a region: [`make_encoder`], or fakes
+/// in tests. The last argument is asked only for a software encoder:
+/// whether it gets the reduced size and rate.
+type EncoderFactory = Box<
+    dyn FnMut(
+            &Frame,
+            Region,
+            (u32, u32),
+            &mut dyn FnMut() -> bool,
+        ) -> anyhow::Result<Box<dyn VideoEncoder>>
+        + Send,
+>;
+
 #[derive(Debug)]
 pub enum VideoCommand {
     SetRegion(Region),
@@ -205,14 +218,29 @@ impl VideoPipeline {
         problems: &Problems,
         software: &'static SoftwareEncoders,
     ) -> anyhow::Result<Self> {
+        let reporter = problems.clone();
+        Self::spawn(
+            move || {
+                Pipeline::new(source, fallback, region, client_max, reporter)
+                    .map(|p| Pipeline { software, ..p })
+            },
+            out,
+            problems,
+        )
+    }
+
+    /// Runs the pipeline that `make` builds on the video thread.
+    fn spawn(
+        make: impl FnOnce() -> anyhow::Result<Pipeline> + Send + 'static,
+        out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
+    ) -> anyhow::Result<Self> {
         let (commands, rx) = channel();
         let problems = problems.clone();
         let thread = std::thread::Builder::new()
             .name("inkbridge-video".into())
             .spawn(move || {
-                let started = Pipeline::new(source, fallback, region, client_max, problems.clone())
-                    .map(|p| Pipeline { software, ..p });
-                if let Err(e) = started.and_then(|p| run(p, &rx, &out, &problems)) {
+                if let Err(e) = make().and_then(|p| run(p, &rx, &out, &problems)) {
                     tracing::error!("video pipeline stopped: {e:#}");
                     problems.capture_failed(&e);
                 }
@@ -581,6 +609,8 @@ struct Pipeline {
     fallback: Option<SourceFactory>,
     region: Region,
     client_max: (u32, u32),
+    /// Makes the encoders ([`make_encoder`] outside tests).
+    encoders: EncoderFactory,
     encoder: Option<Box<dyn VideoEncoder>>,
     /// The bitrate the current encoder started with (its maximum).
     encoder_max: u32,
@@ -626,6 +656,9 @@ impl Pipeline {
             fallback,
             region,
             client_max,
+            encoders: Box::new(|frame, region, client_max, shared| {
+                make_encoder(frame, region, client_max, shared)
+            }),
             encoder: None,
             encoder_max: 0,
             rate: Rate::new(),
@@ -735,7 +768,7 @@ impl Pipeline {
         let software = self.software;
         let slot = &mut self.software_slot;
         let mut in_software = false;
-        let made = make_encoder(frame, self.region, self.client_max, || {
+        let made = (self.encoders)(frame, self.region, self.client_max, &mut || {
             in_software = true;
             slot.get_or_insert_with(|| software.join()).shared()
         });
@@ -1015,6 +1048,288 @@ mod tests {
                 .summary
                 .contains("no H.264 encoder on this GPU")
         );
+    }
+
+    /// Marks the chunks of the fake hardware and software encoders.
+    const HARDWARE: u8 = b'H';
+    const SOFTWARE: u8 = b'S';
+
+    /// A fake encoder whose chunks carry `tag` after the start code and
+    /// that fails every frame after its first `works_for` (never, without).
+    struct Flaky {
+        inner: ib_encode::FakeEncoder,
+        tag: u8,
+        works_for: Option<u32>,
+        encoded: u32,
+    }
+
+    impl Flaky {
+        fn boxed(tag: u8, region: Region, works_for: Option<u32>) -> Box<dyn VideoEncoder> {
+            Box::new(Self {
+                inner: ib_encode::FakeEncoder::new(EncoderConfig {
+                    codec: VideoCodec::H264,
+                    width: region.width,
+                    height: region.height,
+                    fps: FPS,
+                    bitrate_kbps: 2_000,
+                }),
+                tag,
+                works_for,
+                encoded: 0,
+            })
+        }
+    }
+
+    impl VideoEncoder for Flaky {
+        fn name(&self) -> &'static str {
+            "flaky"
+        }
+
+        fn config(&self) -> EncoderConfig {
+            self.inner.config()
+        }
+
+        fn encode(
+            &mut self,
+            frame: &Frame,
+            force_keyframe: bool,
+        ) -> Result<ib_encode::EncodedFrame, ib_encode::EncodeError> {
+            if self.works_for.is_some_and(|n| self.encoded >= n) {
+                return Err(ib_encode::EncodeError::Failed("device lost".into()));
+            }
+            self.encoded += 1;
+            let mut out = self.inner.encode(frame, force_keyframe)?;
+            out.data.insert(4, self.tag);
+            Ok(out)
+        }
+
+        fn set_bitrate(&mut self, kbps: u32) {
+            self.inner.set_bitrate(kbps);
+        }
+    }
+
+    /// Which fake encoder made `chunk`.
+    fn made_by(chunk: &VideoChunk) -> u8 {
+        chunk.payload[4]
+    }
+
+    /// A running pipeline with faked encoders, and what happened in it.
+    struct Faked {
+        pipeline: VideoPipeline,
+        /// The fallback capture (for the software encoder) was made.
+        fell_back: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// How many hardware encoders were asked for.
+        hardware_made: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Faked {
+        fn fell_back(&self) -> bool {
+            self.fell_back.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn hardware_made(&self) -> usize {
+            self.hardware_made.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A pipeline on a host with a hardware encoder, faked: until it falls
+    /// back, its encoders come from `hardware` (given how many were asked
+    /// for before, and the region); afterwards from a software fake. With
+    /// `fallback` off it has no software path (as on Linux).
+    fn start_faked(
+        mut hardware: impl FnMut(usize, Region) -> anyhow::Result<Box<dyn VideoEncoder>>
+        + Send
+        + 'static,
+        fallback: bool,
+        out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
+    ) -> Faked {
+        use std::sync::atomic::Ordering;
+        let fell_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hardware_made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (on_fallback, software) = (fell_back.clone(), fell_back.clone());
+        let made = hardware_made.clone();
+        let fallback: Option<SourceFactory> = fallback.then(|| {
+            Box::new(move || {
+                on_fallback.store(true, Ordering::SeqCst);
+                Box::new(FakeScreenSource::default()) as Box<dyn ScreenSource>
+            }) as SourceFactory
+        });
+        let encoders: EncoderFactory = Box::new(move |_frame, region, _max, _shared| {
+            if software.load(Ordering::SeqCst) {
+                Ok(Flaky::boxed(SOFTWARE, region, None))
+            } else {
+                hardware(made.fetch_add(1, Ordering::SeqCst), region)
+            }
+        });
+        let reporter = problems.clone();
+        let pipeline = VideoPipeline::spawn(
+            move || {
+                let mut p = Pipeline::new(
+                    Box::new(FakeScreenSource::default()),
+                    fallback,
+                    small(),
+                    (1920, 1080),
+                    reporter,
+                )?;
+                p.encoders = encoders;
+                Ok(p)
+            },
+            out,
+            problems,
+        )
+        .unwrap();
+        Faked {
+            pipeline,
+            fell_back,
+            hardware_made,
+        }
+    }
+
+    /// The next `n` chunks.
+    async fn next_chunks(
+        rx: &mut tokio::sync::mpsc::Receiver<VideoChunk>,
+        n: usize,
+    ) -> Vec<VideoChunk> {
+        let mut chunks = Vec::new();
+        while chunks.len() < n {
+            let chunk = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("no chunk within 10 s")
+                .expect("the pipeline stopped");
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
+    fn frame_nos(chunks: &[VideoChunk]) -> Vec<u64> {
+        chunks.iter().map(|c| c.frame_no).collect()
+    }
+
+    /// Asserts that one problem is raised, of `kind`, and that it says `why`.
+    fn the_problem(problems: &Problems, kind: ProblemKind, why: &str) {
+        let status = problems.status().borrow().clone();
+        assert_eq!(status.problems.len(), 1, "{:?}", status.problems);
+        assert_eq!(status.problems[0].kind, kind);
+        assert!(
+            status.problems[0].summary.contains(why),
+            "{}",
+            status.problems[0].summary
+        );
+    }
+
+    /// No hardware encoder can be made (no H.264 encoder on this GPU): the
+    /// pipeline captures on the CPU and encodes in software from the
+    /// start, keyframe first, and says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hardware_encoder_that_cant_be_made_falls_back_to_software() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |_, _| anyhow::bail!("no H.264 encoder on this GPU"),
+            true,
+            tx,
+            &problems,
+        );
+        let chunks = next_chunks(&mut rx, 4).await;
+        assert!(faked.fell_back());
+        assert_eq!(faked.hardware_made(), 1, "asked once");
+        drop(faked.pipeline);
+        assert!(chunks.iter().all(|c| made_by(c) == SOFTWARE));
+        assert_eq!(chunks[0].kind, FrameKind::Key);
+        assert_eq!(frame_nos(&chunks), [1, 2, 3, 4]);
+        the_problem(
+            &problems,
+            ProblemKind::SoftwareEncoder,
+            "no H.264 encoder on this GPU",
+        );
+    }
+
+    /// A hardware encoder that fails mid-stream is rebuilt; once it has
+    /// failed [`HARDWARE_RETRIES`] times in a row the pipeline encodes in
+    /// software, and the stream goes on with a keyframe and no gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hardware_encoder_that_keeps_failing_mid_stream_falls_back_to_software() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        // The first encodes two frames, the rebuilt ones none.
+        let faked = start_faked(
+            |n, region| {
+                Ok(Flaky::boxed(
+                    HARDWARE,
+                    region,
+                    Some(if n == 0 { 2 } else { 0 }),
+                ))
+            },
+            true,
+            tx,
+            &problems,
+        );
+        let chunks = next_chunks(&mut rx, 5).await;
+        assert!(faked.fell_back());
+        assert_eq!(
+            faked.hardware_made(),
+            HARDWARE_RETRIES as usize,
+            "the first one and its rebuilds"
+        );
+        drop(faked.pipeline);
+        let by: Vec<u8> = chunks.iter().map(made_by).collect();
+        assert_eq!(by, [HARDWARE, HARDWARE, SOFTWARE, SOFTWARE, SOFTWARE]);
+        assert_eq!(frame_nos(&chunks), [1, 2, 3, 4, 5]);
+        assert_eq!(
+            chunks[2].kind,
+            FrameKind::Key,
+            "software starts on a keyframe"
+        );
+        the_problem(&problems, ProblemKind::SoftwareEncoder, "device lost");
+    }
+
+    /// A hardware encoder that fails once is rebuilt and goes on with a
+    /// keyframe: no fallback, nothing reported.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hardware_encoder_that_fails_once_is_rebuilt() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |n, region| Ok(Flaky::boxed(HARDWARE, region, (n == 0).then_some(2))),
+            true,
+            tx,
+            &problems,
+        );
+        let chunks = next_chunks(&mut rx, 5).await;
+        assert!(!faked.fell_back());
+        assert_eq!(faked.hardware_made(), 2);
+        drop(faked.pipeline);
+        assert!(chunks.iter().all(|c| made_by(c) == HARDWARE));
+        assert_eq!(frame_nos(&chunks), [1, 2, 3, 4, 5]);
+        assert_eq!(
+            chunks[2].kind,
+            FrameKind::Key,
+            "the rebuilt one starts on a keyframe"
+        );
+        assert_eq!(problems.status().borrow().problems, []);
+    }
+
+    /// Without a software path to fall back to, an encoder that keeps
+    /// failing stops the pipeline (the tablet's stream ends), and the
+    /// host's status says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encoder_that_keeps_failing_without_a_fallback_stops_the_stream() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |_, region| Ok(Flaky::boxed(HARDWARE, region, Some(0))),
+            false,
+            tx,
+            &problems,
+        );
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the pipeline didn't stop");
+        assert!(end.is_none(), "no chunk is sent");
+        assert_eq!(faked.hardware_made(), HARDWARE_RETRIES as usize);
+        drop(faked.pipeline);
+        the_problem(&problems, ProblemKind::ScreenCapture, "device lost");
     }
 
     /// A hardware encoder given up for the process (VA-API) is reported in

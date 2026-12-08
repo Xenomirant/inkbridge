@@ -33,15 +33,7 @@ final class AppModel: ObservableObject {
 
     func refresh() {
         hosts = client?.pairedHosts() ?? []
-        let hint = "Start Inkbridge on your computer and scan its QR code."
-        // Other messages (why the last session ended) stay until the next try.
-        if !busy && session == nil {
-            if hosts.isEmpty {
-                status = hint
-            } else if status == hint {
-                status = ""
-            }
-        }
+        status = HomeLine.refreshed(status, paired: !hosts.isEmpty, idle: !busy && session == nil)
     }
 
     // MARK: Pairing and connecting
@@ -67,7 +59,7 @@ final class AppModel: ObservableObject {
     private func connect(code: String, pair: Bool, label: String) {
         guard let client, !busy, session == nil else { return }
         busy = true
-        status = pair ? "Pairing with \(label)…" : "Connecting to \(label)…"
+        status = HomeLine.connecting(to: label, pairing: pair)
         stopWatching()
         let screen = Self.screen()
         let attempt = Attempt()
@@ -172,7 +164,7 @@ final class AppModel: ObservableObject {
             Task.detached { session.disconnect() }
         }
         session = nil
-        status = notice.isEmpty && client?.cablePaused() == true ? Self.cablePaused : notice
+        status = HomeLine.afterLeaving(notice: notice, cablePaused: client?.cablePaused() == true)
         refresh()
         watchUsb()
     }
@@ -207,9 +199,6 @@ final class AppModel: ObservableObject {
             }
         }
     }
-
-    /// The home line while the cable waits for a tap (`Client.pauseCable`).
-    static let cablePaused = "Tap a computer to connect again."
 
     func stopWatching() {
         usbWatch?.cancel()

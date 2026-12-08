@@ -7,9 +7,9 @@ One QUIC connection (TLS 1.3, certificates pinned at pairing) per session, on a 
 
 | Channel | QUIC primitive | Payload | Reliability |
 |---|---|---|---|
-| Control | bidirectional stream, opened by the client | `ControlMessage`, each prefixed with a varint length | reliable, ordered |
+| Control | bidirectional stream, opened by the client | `ControlMessage`, each prefixed with its length (`u32` big-endian) | reliable, ordered |
 | Pen | datagrams (client → host) | one `PenBatch` per datagram (≤ 24 samples, ≤ 1200 bytes) | unreliable; `seq` drops duplicates and reordering |
-| Video | unidirectional streams (host → client), one per keyframe interval | `VideoChunk`s, varint-length-prefixed | reliable within a stream; stale streams are reset |
+| Video | unidirectional streams (host → client), one per keyframe interval | `VideoChunk`s, each prefixed with its length (`u32` big-endian) | reliable within a stream; stale streams are reset |
 
 Encoding: [postcard](https://postcard.jamesmunns.com/) (compact, varint-based). Each message must decode with no trailing bytes and be at most `MAX_MESSAGE_LEN` (8 MiB).
 
@@ -55,6 +55,24 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
 ## Versioning
 `PROTOCOL_VERSION` (currently 0.6). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
 
+### Golden bytes
+`crates/ib-protocol/tests/golden.rs` holds the encoded bytes of one message of each kind (every
+`ControlMessage` variant, a `PenBatch` datagram, a `VideoChunk`), so a change to the wire fails a
+test. postcard tags enum variants by position and writes struct fields in order, so inserting a
+variant before another or adding or moving a field changes these bytes, and so may retyping one. A new
+`ControlMessage` variant doesn't compile there until it gets the next number in `kind`, and then the
+test wants its bytes.
+
+On an intentional protocol change:
+1. Messages an older peer knows must keep their bytes: add new variants at the end and new messages
+   as new variants, and leave the existing goldens alone. Add a golden for each new message.
+2. Only a change that breaks older peers (a `major` bump, or a breaking minor bump before 1.0)
+   changes existing goldens. Print the current bytes with
+   `IB_PRINT_GOLDENS=1 cargo test -p ib-protocol --test golden -- --nocapture --test-threads=1`,
+   check that only the messages you meant changed, and paste them in.
+3. Set `CHECKED_AT` in the test to the new `PROTOCOL_VERSION`: the test fails after a version bump
+   until the goldens have been looked over.
+
 ## Keyboard (0.3)
 A host that can type sends `Keyboard { available }` after the hello, only to clients of 0.3 or later
 (older ones stop reading at an unknown message). The client then shows its keyboard and sends
@@ -81,9 +99,9 @@ moves its canvas). Otherwise (macOS, pen-only sessions, older hosts) the client 
 `Scroll` for fingers moving together, pinch `Touch` frames for fingers spreading.
 
 ## TCP fallback (ADR-0009)
-Same port number as QUIC, TLS 1.3 with the same certificates, pinning and ALPN. A session is **three
-TCP connections**, all opened by the tablet, so pen samples never queue behind video inside one TCP
-stream:
+Same port number as QUIC (a host that picks its own port picks one free for both), TLS 1.3 with the
+same certificates, pinning and ALPN. A session is **three TCP connections**, all opened by the
+tablet, so pen samples never queue behind video inside one TCP stream:
 
 | Preamble channel byte | Carries |
 |---|---|

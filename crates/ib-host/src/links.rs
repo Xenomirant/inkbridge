@@ -30,7 +30,9 @@ use crate::usbmux::{MuxAddress, MuxError};
 
 /// How often a tablet is dialled while another tablet's session runs. It
 /// answers busy unless its user just asked for the computer, so an idle
-/// tablet on the cable isn't kept busy with handshakes.
+/// tablet on the cable isn't kept busy with handshakes. A paired tablet
+/// connecting over the network is a sign that its user asked: then every
+/// device is dialled at once ([`CableLink::hurry`]).
 pub const BUSY_REDIAL: Duration = Duration::from_secs(3);
 
 /// Whose session the host wants over a cable right now.
@@ -104,6 +106,14 @@ impl<K: std::hash::Hash + Eq + Copy> Pace<K> {
         }
         last.insert(device, now);
         true
+    }
+
+    /// Lets every device out at the next look, busy or not.
+    pub fn clear(&self) {
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -265,6 +275,14 @@ pub trait CableLink: Send + Sync + std::fmt::Debug {
     /// One look at the cable (about once a second): reach the tablets the
     /// host wants there.
     fn reach<'a>(&'a self, want: &'a Want, host: &'a dyn LinkHost) -> LinkFuture<'a>;
+
+    /// A paired tablet just connected over the network: at the next look,
+    /// dial every device on this link, also those the pace would hold back
+    /// ([`Pace::clear`]). The tablet holds that connection unused for a
+    /// moment when it may be on a cable, and takes the cable if this host
+    /// dials it there by then. A link can't tell which device the tablet
+    /// is, so it dials them all, once.
+    fn hurry(&self) {}
 }
 
 /// The links every host has: tethering and `usbmuxd` need no setup.
@@ -288,6 +306,10 @@ pub struct TetherLink {
 impl CableLink for TetherLink {
     fn name(&self) -> &'static str {
         "tethering"
+    }
+
+    fn hurry(&self) {
+        self.pace.clear();
     }
 
     fn reach<'a>(&'a self, want: &'a Want, host: &'a dyn LinkHost) -> LinkFuture<'a> {
@@ -397,6 +419,10 @@ impl UsbmuxLink {
 impl CableLink for UsbmuxLink {
     fn name(&self) -> &'static str {
         "usbmuxd"
+    }
+
+    fn hurry(&self) {
+        self.pace.clear();
     }
 
     fn reach<'a>(&'a self, want: &'a Want, host: &'a dyn LinkHost) -> LinkFuture<'a> {
@@ -637,5 +663,21 @@ mod tests {
         assert!(!pace.due_at(1, true, t0 + BUSY_REDIAL * 99 / 100));
         assert!(pace.due_at(1, true, t0 + BUSY_REDIAL));
         assert!(!pace.due_at(2, true, t0 + Duration::from_secs(2)));
+    }
+
+    /// A tablet that connects over the network may be on a cable too:
+    /// cleared, the pace lets every device out at the next look, once.
+    #[test]
+    fn a_cleared_pace_lets_every_device_out_once() {
+        let pace = Pace::<u64>::default();
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(500);
+        assert!(pace.due_at(1, true, t0));
+        assert!(pace.due_at(2, true, t0));
+        assert!(!pace.due_at(1, true, soon));
+        pace.clear();
+        assert!(pace.due_at(1, true, soon));
+        assert!(pace.due_at(2, true, soon));
+        assert!(!pace.due_at(1, true, soon + Duration::from_millis(100)));
     }
 }

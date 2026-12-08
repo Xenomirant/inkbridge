@@ -2,10 +2,14 @@
 //! client: its identity, the paired computers, and getting connected by
 //! whatever link works: the network (QUIC, TCP, `adb reverse`) and the
 //! platform's USB link (tethering on Android, `usbmuxd` on iPad), tried at
-//! once. Also waiting for a computer on the cable, reconnecting, and moving
-//! a session onto the cable. Apps keep their UI, video and input reading.
+//! once, the cable preferred. Also waiting for a computer on the cable,
+//! reconnecting, and moving a session onto the cable. Apps keep their UI,
+//! video and input reading.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -81,6 +85,61 @@ enum Cable {
     /// Listen on the tablet's address on the tethering interface.
     Tether(std::net::IpAddr),
     Usbmux,
+}
+
+/// How long a connection over the network waits, unused, for the cable
+/// when the cable is likely there ([`Client::head_start`]), counted from
+/// the start of the race. Taking the cable from the start means one
+/// session on the computer, not one over Wi-Fi that the cable replaces a
+/// moment later.
+///
+/// The computer looks at the cable every second, and at once when this
+/// tablet connects over the network (`ib-host`'s `CableLink::hurry`),
+/// also while another tablet's session runs. A look waits for the dial
+/// before it, though: on Android tethering with nothing listening (the
+/// pad was left), the computer's QUIC dial gets no answer and runs to its
+/// 1.5 s timeout. Then the cable may answer up to about a second after the tap
+/// (QUIC sends its first packet again after about a second, which the
+/// tablet now answers), plus the handshake. Not measured on the devices:
+/// 2 s leaves a margin.
+const CABLE_HEAD_START: Duration = Duration::from_secs(2);
+
+/// The connection a cable listener accepted, or why there is none.
+type Listened<'a> =
+    Pin<Box<dyn Future<Output = Result<(KeepAlive, Connection), InkbridgeError>> + 'a>>;
+
+/// Waits for the computer to dial this tablet over a USB link: the
+/// platform's listeners ([`PlatformCable`]), or a fake in tests.
+trait CableListener: Send + Sync {
+    /// Waits up to `wait` on `cable` for the computer `host`.
+    fn listen<'a>(
+        &'a self,
+        cable: Cable,
+        identity: &'a Identity,
+        host: Fingerprint,
+        wait: Duration,
+    ) -> Listened<'a>;
+}
+
+/// `usbmuxd` on iPad, the tethering interface on Android.
+#[derive(Debug)]
+struct PlatformCable;
+
+impl CableListener for PlatformCable {
+    fn listen<'a>(
+        &'a self,
+        cable: Cable,
+        identity: &'a Identity,
+        host: Fingerprint,
+        wait: Duration,
+    ) -> Listened<'a> {
+        Box::pin(async move {
+            match cable {
+                Cable::Usbmux => crate::listen_usbmux(identity, host, wait).await,
+                Cable::Tether(ip) => crate::listen_tether(identity, ip, host, wait).await,
+            }
+        })
+    }
 }
 
 /// The tablet's IPv4 address on a USB tethering interface, if one is up.
@@ -254,6 +313,12 @@ pub struct Client {
     /// The user left the pad on purpose ([`Client::pause_cable`]): the
     /// home screen's cable wait connects nothing by itself until a tap.
     cable_paused: AtomicBool,
+    /// Listens on the cable ([`PlatformCable`]; tests replace it).
+    listener: Box<dyn CableListener>,
+    /// Per computer, while the app runs: whether it reached this tablet
+    /// over the cable last time (`true`), or kept silent there through a
+    /// head start (`false`). See [`Client::head_start`].
+    cable_heard: Mutex<HashMap<Fingerprint, bool>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -355,8 +420,10 @@ impl Client {
     }
 
     /// Connects (and pairs, with `pair`) by whatever link answers first:
-    /// the network, or the USB cable. Blocks for up to about 10 s; call
-    /// from a background thread. Remembers the computer on success.
+    /// the network, or the USB cable. When the cable is likely there, the
+    /// network waits up to 2 s for it, so the computer starts one
+    /// session. Blocks for up to about 10 s; call from a background
+    /// thread. Remembers the computer on success.
     ///
     /// For the user's own request (a tap on the computer, a scanned code):
     /// if another tablet is using the computer, this one takes it over.
@@ -554,6 +621,8 @@ impl Client {
             turn: AtomicUsize::new(0),
             cable_turn: CableTurn::new(),
             cable_paused: AtomicBool::new(false),
+            listener: Box::new(PlatformCable),
+            cable_heard: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -595,14 +664,59 @@ impl Client {
         }
     }
 
+    /// How long the network gives the cable to answer first
+    /// ([`CABLE_HEAD_START`]), or `None` (no wait at all) when there is no
+    /// cable link or `host` isn't likely on it. Likely means that it reached
+    /// this tablet over the cable last time, or, never heard either way,
+    /// that an Android tethering interface is up (a cable to a computer).
+    /// An iPad can't tell that a cable is plugged in, so it waits only once
+    /// the computer has dialled it there. A cable that kept silent through
+    /// a head start gets none until the computer dials it again.
+    fn head_start(&self, cable: Option<Cable>, host: Fingerprint) -> Option<Duration> {
+        let cable = cable?;
+        let heard = self
+            .cable_heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&host)
+            .copied();
+        heard
+            .unwrap_or(matches!(cable, Cable::Tether(_)))
+            .then_some(CABLE_HEAD_START)
+    }
+
+    /// Remembers whether `host` answered on the cable.
+    fn heard_cable(&self, host: Fingerprint, answered: bool) {
+        self.cable_heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(host, answered);
+    }
+
+    /// Waits for the computer on the USB link ([`Client::cable_link`]).
+    async fn listen_cable(
+        &self,
+        cable: Option<Cable>,
+        identity: &Identity,
+        host: Fingerprint,
+        wait: Duration,
+    ) -> Result<(KeepAlive, Connection), InkbridgeError> {
+        match cable {
+            Some(cable) => self.listener.listen(cable, identity, host, wait).await,
+            None => Err(InkbridgeError::no_cable()),
+        }
+    }
+
     fn identity_for_transport(&self) -> Identity {
         let id = self.identity();
         Identity::from_der(id.cert_der, id.key_der)
     }
 
-    /// The network and the USB cable at once; the first to connect is
-    /// used (the handshake, and pairing, happen only on that one).
-    /// `take_over`: see [`Session::establish`]. `stop` ends it early.
+    /// The network and the USB cable at once, the cable preferred
+    /// ([`prefer_cable`] with [`Client::head_start`]). The handshake, and
+    /// pairing, happen only on the link used, so the computer starts one
+    /// session. `take_over`: see [`Session::establish`]. `stop` ends it
+    /// early.
     fn race(
         &self,
         code: &str,
@@ -614,13 +728,29 @@ impl Client {
     ) -> Result<Arc<Session>, InkbridgeError> {
         let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
         let cable = self.cable_link();
+        let head_start = self.head_start(cable, offer.fingerprint);
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
-        let (keep, connection) = runtime.block_on(async {
+        let won = runtime.block_on(async {
             let network = crate::dial_network(&offer, identity.clone());
-            let cable = listen_cable(cable, &identity, offer.fingerprint, wait);
-            unless_stopped(stop, Box::pin(first_ok(network, cable))).await
+            let cable = self.listen_cable(cable, &identity, offer.fingerprint, wait);
+            unless_stopped(stop, Box::pin(prefer_cable(network, cable, head_start))).await
         })?;
+        let (keep, connection) = match won {
+            Link::Cable { won, held } => {
+                self.heard_cable(offer.fingerprint, true);
+                if let Some((_keep, unused)) = held {
+                    unused.close("the USB cable answered");
+                }
+                won
+            }
+            Link::Network(won) => {
+                if head_start.is_some() {
+                    self.heard_cable(offer.fingerprint, false);
+                }
+                won
+            }
+        };
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
         Session::establish(
             runtime,
@@ -654,10 +784,11 @@ impl Client {
         let identity = self.identity_for_transport();
         let (keep, connection) = runtime.block_on(unless_stopped(stop, async {
             tokio::select! {
-                listened = listen_cable(Some(cable), &identity, offer.fingerprint, wait) => listened,
+                listened = self.listen_cable(Some(cable), &identity, offer.fingerprint, wait) => listened,
                 () = tapped(taps) => Err(InkbridgeError::no_cable()),
             }
         }))?;
+        self.heard_cable(offer.fingerprint, true);
         let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
         Session::establish(
             runtime,
@@ -696,45 +827,68 @@ fn kept_unless_cancelled(
     Ok(session)
 }
 
-/// Waits for the computer on the USB link ([`Client::cable_link`]).
-async fn listen_cable(
-    cable: Option<Cable>,
-    identity: &Identity,
-    host: Fingerprint,
-    wait: Duration,
-) -> Result<(KeepAlive, Connection), InkbridgeError> {
-    match cable {
-        Some(Cable::Usbmux) => crate::listen_usbmux(identity, host, wait).await,
-        Some(Cable::Tether(ip)) => crate::listen_tether(identity, ip, host, wait).await,
-        None => Err(InkbridgeError::no_cable()),
-    }
-}
-
 use ib_transport::Connection;
 
-/// The first of two attempts to succeed; if both fail, the first's error
-/// (the network's, which says more).
-async fn first_ok<T>(
-    a: impl std::future::Future<Output = Result<T, InkbridgeError>>,
-    b: impl std::future::Future<Output = Result<T, InkbridgeError>>,
-) -> Result<T, InkbridgeError> {
-    tokio::pin!(a, b);
-    let (mut a_err, mut b_done) = (None, false);
+/// Which link a race ([`prefer_cable`]) connected by.
+#[derive(Debug, PartialEq, Eq)]
+enum Link<T> {
+    Network(T),
+    /// The cable. `held` is a network connection made meanwhile and not
+    /// used: close it.
+    Cable {
+        won: T,
+        held: Option<T>,
+    },
+}
+
+/// The network and the cable at once, the cable preferred. Without a
+/// `head_start`, the first to connect is used. With one (counted from
+/// now), a network connection made before it is over is held, unused, and
+/// the cable is used instead if it answers by then. The network's is used
+/// once the head start is over or the cable fails, and at once if it
+/// connects after the head start. If both fail, the network's error (it
+/// says more).
+async fn prefer_cable<T>(
+    network: impl Future<Output = Result<T, InkbridgeError>>,
+    cable: impl Future<Output = Result<T, InkbridgeError>>,
+    head_start: Option<Duration>,
+) -> Result<Link<T>, InkbridgeError> {
+    let until = head_start.map(|d| tokio::time::Instant::now() + d);
+    tokio::pin!(network, cable);
+    let (mut network_err, mut held, mut cable_done) = (None, None, false);
     loop {
+        let holding = held.is_some();
+        let head_start_over = async move {
+            match until {
+                Some(until) if holding => tokio::time::sleep_until(until).await,
+                _ => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            r = &mut a, if a_err.is_none() => match r {
-                Ok(v) => return Ok(v),
-                Err(e) if b_done => return Err(e),
-                Err(e) => a_err = Some(e),
-            },
-            r = &mut b, if !b_done => {
-                if let Ok(v) = r {
-                    return Ok(v);
+            r = &mut network, if network_err.is_none() && !holding => match r {
+                Ok(v) if cable_done || until.is_none_or(|u| tokio::time::Instant::now() >= u) => {
+                    return Ok(Link::Network(v));
                 }
-                if let Some(first) = a_err.take() {
+                Ok(v) => held = Some(v),
+                Err(e) if cable_done => return Err(e),
+                Err(e) => network_err = Some(e),
+            },
+            r = &mut cable, if !cable_done => {
+                if let Ok(won) = r {
+                    return Ok(Link::Cable { won, held });
+                }
+                if let Some(v) = held.take() {
+                    return Ok(Link::Network(v));
+                }
+                if let Some(first) = network_err.take() {
                     return Err(first);
                 }
-                b_done = true;
+                cable_done = true;
+            }
+            () = head_start_over => {
+                if let Some(v) = held.take() {
+                    return Ok(Link::Network(v));
+                }
             }
         }
     }
@@ -1298,5 +1452,432 @@ mod tests {
             .better_session(session, screen(), 3000, Attempt::new())
             .expect("reconnected");
         assert!(fresh.is_connected());
+    }
+
+    /// Runs `race` on paused time: returns what it gave and how long it
+    /// took on the clock.
+    fn timed<T>(
+        race: impl Future<Output = Result<Link<T>, InkbridgeError>>,
+    ) -> (Result<Link<T>, InkbridgeError>, Duration) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = tokio::time::Instant::now();
+            let won = race.await;
+            (won, started.elapsed())
+        })
+    }
+
+    /// A link that connects (`Ok`) or fails (`Err`) after `ms`, or never
+    /// does (`None`).
+    async fn link(ms: Option<u64>, ok: bool) -> Result<&'static str, InkbridgeError> {
+        let Some(ms) = ms else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        if ok {
+            Ok("connected")
+        } else {
+            Err(InkbridgeError::no_cable())
+        }
+    }
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// Without a cable likely there, the network is used as soon as it
+    /// connects: no wait at all.
+    #[test]
+    fn without_a_head_start_the_first_link_wins() {
+        let (won, took) = timed(prefer_cable(
+            link(Some(40), true),
+            link(Some(300), true),
+            None,
+        ));
+        assert_eq!(won.unwrap(), Link::Network("connected"));
+        assert_eq!(took, MS(40));
+        let (won, took) = timed(prefer_cable(
+            link(Some(400), true),
+            link(Some(30), true),
+            None,
+        ));
+        assert_eq!(
+            won.unwrap(),
+            Link::Cable {
+                won: "connected",
+                held: None
+            }
+        );
+        assert_eq!(took, MS(30));
+    }
+
+    /// The cable answering within its head start is used, and the network's
+    /// connection made before it is handed back unused.
+    #[test]
+    fn a_cable_answering_within_its_head_start_wins() {
+        let race = prefer_cable(
+            link(Some(40), true),
+            link(Some(900), true),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(race);
+        assert_eq!(
+            won.unwrap(),
+            Link::Cable {
+                won: "connected",
+                held: Some("connected")
+            }
+        );
+        assert_eq!(took, MS(900));
+    }
+
+    /// On Android with the pad left, the computer's dial to the tethering
+    /// address in flight at the tap may run to its 1.5 s timeout, and the
+    /// cable answer about a second after the tap, plus the handshake and
+    /// the other links' looks: still within the head start.
+    #[test]
+    fn a_cable_answering_after_a_missed_dial_still_wins() {
+        let race = prefer_cable(
+            link(Some(40), true),
+            link(Some(1700), true),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(race);
+        assert_eq!(
+            won.unwrap(),
+            Link::Cable {
+                won: "connected",
+                held: Some("connected")
+            }
+        );
+        assert_eq!(took, MS(1700));
+    }
+
+    /// A silent cable holds the network up for the head start only; a
+    /// failing one not even that; a network that connects after the head
+    /// start is used at once.
+    #[test]
+    fn a_silent_cable_holds_the_network_up_for_the_head_start_only() {
+        let silent = prefer_cable(
+            link(Some(40), true),
+            link(None, true),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(silent);
+        assert_eq!(won.unwrap(), Link::Network("connected"));
+        assert_eq!(took, CABLE_HEAD_START);
+
+        let failing = prefer_cable(
+            link(Some(40), true),
+            link(Some(200), false),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(failing);
+        assert_eq!(won.unwrap(), Link::Network("connected"));
+        assert_eq!(took, MS(200));
+
+        let late = prefer_cable(
+            link(Some(2500), true),
+            link(None, true),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(late);
+        assert_eq!(won.unwrap(), Link::Network("connected"));
+        assert_eq!(took, MS(2500));
+    }
+
+    /// With the network failing, the cable still has its whole wait; with
+    /// both failing, the network's error is the one told.
+    #[test]
+    fn a_failed_network_leaves_the_cable_its_whole_wait() {
+        let race = prefer_cable(
+            link(Some(40), false),
+            link(Some(5000), true),
+            Some(CABLE_HEAD_START),
+        );
+        let (won, took) = timed(race);
+        assert_eq!(
+            won.unwrap(),
+            Link::Cable {
+                won: "connected",
+                held: None
+            }
+        );
+        assert_eq!(took, MS(5000));
+
+        let network = async {
+            tokio::time::sleep(MS(40)).await;
+            Err::<&str, _>(InkbridgeError::unreachable(&[]))
+        };
+        let (won, _) = timed(prefer_cable(
+            network,
+            link(Some(300), false),
+            Some(CABLE_HEAD_START),
+        ));
+        assert!(
+            matches!(won, Err(InkbridgeError::Unreachable(_))),
+            "{won:?}"
+        );
+    }
+
+    /// A cable for tests: dials the computer's cable endpoint `to` after
+    /// `after` (the other way round from a real cable, where the computer
+    /// dials), or keeps silent for the whole wait (`None`).
+    struct FakeCable {
+        to: std::net::SocketAddr,
+        after: Option<Duration>,
+    }
+
+    impl CableListener for FakeCable {
+        fn listen<'a>(
+            &'a self,
+            _cable: Cable,
+            identity: &'a Identity,
+            host: Fingerprint,
+            wait: Duration,
+        ) -> Listened<'a> {
+            Box::pin(async move {
+                let Some(after) = self.after.filter(|a| *a < wait) else {
+                    tokio::time::sleep(wait).await;
+                    return Err(InkbridgeError::no_cable());
+                };
+                tokio::time::sleep(after).await;
+                let endpoint = ib_transport::ClientEndpoint::new(identity.clone())
+                    .map_err(InkbridgeError::connection)?;
+                let conn = endpoint
+                    .connect(self.to, host)
+                    .await
+                    .map_err(InkbridgeError::connection)?;
+                Ok((KeepAlive::Client(endpoint), conn))
+            })
+        }
+    }
+
+    /// Which link each session the host started came by, in order.
+    type Started = Arc<Mutex<Vec<&'static str>>>;
+
+    /// A host on the network and on a cable (its sessions there say USB)
+    /// that pairs with the code's secret and serves sessions until dropped.
+    /// Returns its pairing code (the network's address only), the cable
+    /// endpoint's address, and the sessions it started.
+    fn two_link_host() -> (
+        String,
+        std::net::SocketAddr,
+        tokio::runtime::Runtime,
+        Started,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = Started::default();
+        let (code, cable) = runtime.block_on(async {
+            let identity = Identity::generate().unwrap();
+            let wifi = HostEndpoint::bind(&identity, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let cable = HostEndpoint::bind(&identity, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let cable_addr = cable.local_addr().unwrap();
+            let secret = PairingSecret::random();
+            let offer = PairingOffer {
+                addrs: vec![wifi.local_addr().unwrap()],
+                fingerprint: identity.fingerprint(),
+                secret,
+            };
+            let store = Arc::new(tokio::sync::Mutex::new(PairingStore::in_memory()));
+            let usb = HostSettings {
+                transport: TransportKind::Usb,
+                ..test_settings()
+            };
+            tokio::spawn(serve(
+                wifi,
+                test_settings(),
+                secret,
+                store.clone(),
+                "wifi",
+                started.clone(),
+            ));
+            tokio::spawn(serve(cable, usb, secret, store, "cable", started.clone()));
+            (offer.to_uri(), cable_addr)
+        });
+        (code, cable, runtime, started)
+    }
+
+    /// Serves `endpoint` for [`two_link_host`]: each connection on its own,
+    /// so one held unused doesn't keep the next waiting.
+    async fn serve(
+        endpoint: HostEndpoint,
+        settings: HostSettings,
+        secret: PairingSecret,
+        store: Arc<tokio::sync::Mutex<PairingStore>>,
+        link: &'static str,
+        started: Started,
+    ) {
+        while let Some(accepted) = endpoint.accept().await {
+            let Ok(conn) = accepted else { continue };
+            let (settings, store, started) = (settings.clone(), store.clone(), started.clone());
+            tokio::spawn(async move {
+                // A connection closed unused never opens its control stream.
+                let Ok(mut ctl) = conn.accept_control().await else {
+                    return;
+                };
+                let peer = conn.peer_fingerprint();
+                let handshake =
+                    ib_session::host_handshake(&mut ctl, peer, &settings, &store, Some(secret));
+                if handshake.await.is_ok() {
+                    started.lock().unwrap().push(link);
+                }
+                while ctl.recv().await.is_ok() {}
+            });
+        }
+    }
+
+    /// A client with `link` whose cable is `cable`; on Android with the
+    /// tethering interface up.
+    fn cable_client(name: &str, link: UsbLink, cable: FakeCable) -> Arc<Client> {
+        let mut client = Client::open(temp_dir(name), "Tablet".into(), link).unwrap();
+        let only = Arc::get_mut(&mut client).unwrap();
+        only.tether = || Some(std::net::Ipv4Addr::LOCALHOST.into());
+        only.listener = Box::new(cable);
+        client
+    }
+
+    /// The bug seen with an iPad on a cable whose Wi-Fi also reaches the
+    /// computer: a session over Wi-Fi, then a second one over the cable a
+    /// second later. With the cable likely there and answering, the
+    /// computer starts one session, over the cable.
+    #[test]
+    fn with_the_cable_answering_one_session_starts_over_it() {
+        let (code, cable, _host, started) = two_link_host();
+        let after = Some(MS(300));
+        let client = cable_client(
+            "prefer-cable",
+            UsbLink::Tethering,
+            FakeCable { to: cable, after },
+        );
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
+        assert!(session.host().usb, "connected over the network");
+        // Time for a stray session over the network to show.
+        std::thread::sleep(MS(300));
+        assert_eq!(*started.lock().unwrap(), ["cable"]);
+    }
+
+    /// Without a cable link Wi-Fi isn't held up at all; nor on an iPad
+    /// (which can't tell a cable is plugged in) before the computer has
+    /// dialled it there.
+    #[test]
+    fn without_a_cable_wifi_is_not_held_up() {
+        let (code, cable, _host, started) = two_link_host();
+        let silent = || FakeCable {
+            to: cable,
+            after: None,
+        };
+        let mut no_tether = cable_client("no-cable", UsbLink::Tethering, silent());
+        Arc::get_mut(&mut no_tether).unwrap().tether = || None;
+        let clients = [
+            cable_client("no-usb", UsbLink::None, silent()),
+            no_tether,
+            cable_client("ipad-unknown", UsbLink::Usbmux, silent()),
+        ];
+        for client in clients {
+            let started_at = std::time::Instant::now();
+            let session = client
+                .connect(code.clone(), true, screen(), Attempt::new())
+                .unwrap();
+            let took = started_at.elapsed();
+            assert!(!session.host().usb);
+            assert!(took < CABLE_HEAD_START / 2, "took {took:?}");
+        }
+        assert_eq!(*started.lock().unwrap(), ["wifi", "wifi", "wifi"]);
+    }
+
+    /// A cable likely there that doesn't answer holds Wi-Fi up for the
+    /// head start only, and once only: the next connection goes at once.
+    #[test]
+    fn a_silent_cable_holds_wifi_up_once_and_briefly() {
+        let (code, cable, _host, started) = two_link_host();
+        let silent = FakeCable {
+            to: cable,
+            after: None,
+        };
+        let client = cable_client("silent-cable", UsbLink::Tethering, silent);
+        let started_at = std::time::Instant::now();
+        let session = client
+            .connect(code.clone(), true, screen(), Attempt::new())
+            .unwrap();
+        let took = started_at.elapsed();
+        assert!(!session.host().usb);
+        assert!(took >= CABLE_HEAD_START, "took {took:?}");
+        assert!(took < CABLE_HEAD_START + MS(1000), "took {took:?}");
+        session.disconnect();
+
+        let started_at = std::time::Instant::now();
+        let again = client.reconnect(code, screen(), Attempt::new()).unwrap();
+        let took = started_at.elapsed();
+        assert!(!again.host().usb);
+        assert!(took < CABLE_HEAD_START / 2, "took {took:?}");
+        assert_eq!(*started.lock().unwrap(), ["wifi", "wifi"]);
+    }
+
+    /// Cancel while Wi-Fi waits for the cable: the call returns at once and
+    /// the computer starts no session.
+    #[test]
+    fn cancel_during_the_head_start_returns_at_once() {
+        let (code, cable, _host, started) = two_link_host();
+        let silent = FakeCable {
+            to: cable,
+            after: None,
+        };
+        let client = cable_client("cancel-head-start", UsbLink::Tethering, silent);
+        let attempt = Attempt::new();
+        let stopper = std::thread::spawn({
+            let attempt = attempt.clone();
+            move || {
+                std::thread::sleep(MS(500));
+                attempt.cancel();
+            }
+        });
+        let started_at = std::time::Instant::now();
+        let result = client.connect(code, true, screen(), attempt);
+        let took = started_at.elapsed();
+        stopper.join().unwrap();
+        assert!(
+            matches!(result, Err(InkbridgeError::Cancelled(_))),
+            "{result:?}"
+        );
+        assert!(took < CABLE_HEAD_START, "took {took:?}");
+        std::thread::sleep(MS(300));
+        assert!(started.lock().unwrap().is_empty());
+    }
+
+    /// An iPad learns its cable: its first session goes over Wi-Fi and
+    /// moves onto the cable once the computer dials there; after the user
+    /// leaves the pad, a tap starts one session, over the cable.
+    #[test]
+    fn an_ipad_connects_over_the_cable_once_the_computer_dialled_it_there() {
+        let (code, cable, _host, started) = two_link_host();
+        let after = Some(MS(300));
+        let client = cable_client(
+            "ipad-cable",
+            UsbLink::Usbmux,
+            FakeCable { to: cable, after },
+        );
+        let wifi = client
+            .connect(code.clone(), true, screen(), Attempt::new())
+            .unwrap();
+        assert!(!wifi.host().usb, "never heard on the cable: no head start");
+        let moved = client
+            .better_session(wifi.clone(), screen(), 3000, Attempt::new())
+            .expect("moved onto the cable");
+        assert!(moved.host().usb);
+        wifi.disconnect();
+        client.pause_cable();
+        moved.disconnect();
+
+        let tapped = client
+            .connect(code, false, screen(), Attempt::new())
+            .unwrap();
+        assert!(tapped.host().usb);
+        std::thread::sleep(MS(300));
+        assert_eq!(*started.lock().unwrap(), ["wifi", "cable", "cable"]);
     }
 }

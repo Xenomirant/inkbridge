@@ -190,6 +190,8 @@ pub struct FakeScreenSource {
     /// Capture can't start, for this reason (tests of what the host
     /// reports then).
     unavailable: Option<String>,
+    /// Frames are at most this large, in the region's shape.
+    frames_within: Option<(u32, u32)>,
 }
 
 impl FakeScreenSource {
@@ -209,6 +211,39 @@ impl FakeScreenSource {
             unavailable: Some(reason.to_owned()),
             ..Self::default()
         }
+    }
+
+    /// Frames no larger than `width` x `height`, in the shape of the
+    /// region captured, as a screen whose pixels are larger than its
+    /// coordinates. Keeps tests that stream a large screen to a small
+    /// picture cheap: no large frames to make and scale down.
+    #[must_use]
+    pub fn frames_within(mut self, width: u32, height: u32) -> Self {
+        self.frames_within = Some((width.max(1), height.max(1)));
+        self
+    }
+
+    /// The size of the frames of `region`.
+    fn frame_size(&self, region: Region) -> (u32, u32) {
+        let (w, h) = (region.width.max(1), region.height.max(1));
+        let Some((max_w, max_h)) = self.frames_within else {
+            return (region.width, region.height);
+        };
+        if w <= max_w && h <= max_h {
+            return (w, h);
+        }
+        // The side that hits its limit first sets the scale.
+        let (w, h) = (u64::from(w), u64::from(h));
+        let (max_w, max_h) = (u64::from(max_w), u64::from(max_h));
+        let (fw, fh) = if w * max_h >= h * max_w {
+            (max_w, (h * max_w / w).max(1))
+        } else {
+            ((w * max_h / h).max(1), max_h)
+        };
+        (
+            u32::try_from(fw).unwrap_or(u32::MAX),
+            u32::try_from(fh).unwrap_or(u32::MAX),
+        )
     }
 }
 
@@ -249,11 +284,12 @@ impl ScreenSource for FakeScreenSource {
         }
         self.frame_no += 1;
         let shade = (self.frame_no % 256) as u8;
-        let px = (region.width as usize) * (region.height as usize);
+        let (width, height) = self.frame_size(region);
+        let px = (width as usize) * (height as usize);
         Ok(Some(Frame {
             capture_t_us: ib_clock::now_us(),
-            width: region.width,
-            height: region.height,
+            width,
+            height,
             data: FrameData::Cpu([shade, shade, shade, 0xFF].repeat(px)),
         }))
     }
@@ -282,5 +318,31 @@ mod tests {
         fake.start(region).unwrap();
         let frame = fake.next_frame(Duration::ZERO).unwrap().unwrap();
         assert_eq!((frame.width, frame.height), (4, 2));
+    }
+
+    /// A fake whose frames are kept small gives them in the region's
+    /// shape, and a region already small enough as it is.
+    #[test]
+    fn the_fake_can_give_small_frames() {
+        let size = |width, height| {
+            let mut fake = FakeScreenSource::default().frames_within(320, 200);
+            fake.start(Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            })
+            .unwrap();
+            let frame = fake.next_frame(Duration::ZERO).unwrap().unwrap();
+            let FrameData::Cpu(px) = &frame.data else {
+                panic!("the fake gives CPU frames")
+            };
+            assert_eq!(px.len(), frame.width as usize * frame.height as usize * 4);
+            (frame.width, frame.height)
+        };
+        assert_eq!(size(3000, 2000), (300, 200));
+        assert_eq!(size(1920, 1080), (320, 180));
+        assert_eq!(size(1080, 1920), (112, 200));
+        assert_eq!(size(64, 48), (64, 48));
     }
 }

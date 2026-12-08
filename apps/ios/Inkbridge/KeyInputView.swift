@@ -41,19 +41,15 @@ final class KeyInputView: UIView, UIKeyInput {
     var hasText: Bool { true }
 
     func insertText(_ text: String) {
-        if text == "\n" {
-            press(.enter)
-        } else if anyModifier, text.count == 1 {
-            // A shortcut: the key with the modifiers held.
-            press(.char(value: text.lowercased()))
-        } else {
-            try? session.typeText(text: text)
+        switch Typing.from(text, modifiers: modifiers) {
+        case .key(let key): press(key)
+        case .text(let typed): try? session.typeText(text: typed)
         }
     }
 
     func deleteBackward() { press(.backspace) }
 
-    private var anyModifier: Bool { modifiers.shift || modifiers.ctrl || modifiers.alt || modifiers.meta }
+    private var anyModifier: Bool { Typing.anyHeld(modifiers) }
 
     private func press(_ key: TabletKey) {
         try? session.pressKey(key: key, modifiers: modifiers)

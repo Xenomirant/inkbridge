@@ -17,11 +17,52 @@ use crate::{Fingerprint, Identity, TransportError};
 /// ALPN protocol id; bumped with the protocol's major version.
 pub const ALPN: &[u8] = b"inkbridge/0";
 
+/// Ports tried when any port will do but the one the OS gave can't be
+/// used.
+const BIND_ATTEMPTS: usize = 8;
+
 /// Binds a UDP socket. IPv6 sockets are made **dual-stack** explicitly:
 /// Windows defaults to IPv6-only (unlike Linux), which would make a host
 /// bound to `[::]` unreachable for IPv4 tablets and a client unable to reach
 /// IPv4 hosts.
 fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    #[cfg(target_vendor = "apple")]
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        return bind_dual_stack(addr);
+    }
+    bind_udp_as_is(addr)
+}
+
+/// Binds a dual-stack socket on a port no IPv4 socket holds. Apple's
+/// kernels don't check: a dual-stack socket bound to port 0 can get a port
+/// an IPv4 socket holds, and one may bind a port held on `0.0.0.0`. IPv4
+/// datagrams to that port then reach the IPv4 socket, never this one: a
+/// host that IPv4 tablets can't reach, or a client that never hears the
+/// host (its handshake times out). So the port is taken over IPv4 first,
+/// where the kernel does check, and then bound dual-stack.
+#[cfg(target_vendor = "apple")]
+fn bind_dual_stack(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let mut taken = None;
+    for _ in 0..BIND_ATTEMPTS {
+        let ipv4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+        // Held until the dual-stack bind is done: dropped earlier, another
+        // IPv4 socket could get the port in between.
+        let reserved = bind_udp_as_is(ipv4)?;
+        let port = reserved.local_addr()?.port();
+        let bound = bind_udp_as_is(SocketAddr::new(addr.ip(), port));
+        drop(reserved);
+        match bound {
+            // Taken in between, over IPv6: try another.
+            Err(e) if addr.port() == 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                taken = Some(e);
+            }
+            bound => return bound,
+        }
+    }
+    Err(taken.unwrap_or_else(|| std::io::ErrorKind::AddrInUse.into()))
+}
+
+fn bind_udp_as_is(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
@@ -29,6 +70,37 @@ fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     }
     socket.bind(&addr.into())?;
     Ok(socket.into())
+}
+
+/// Binds UDP on `addr` and, with `bind_tcp`, TCP on the same port. A
+/// port the OS chose (`addr` has port 0) whose TCP side is taken is given
+/// up for another, so the fallback listens wherever QUIC does. A port
+/// asked for is kept: without TCP if TCP can't have it.
+fn bind_both<T>(
+    addr: SocketAddr,
+    mut bind_tcp: impl FnMut(SocketAddr) -> Result<T, TransportError>,
+) -> Result<(std::net::UdpSocket, Option<T>), TransportError> {
+    // Held until the end, so the OS doesn't hand out a port given up again.
+    let mut given_up = Vec::new();
+    loop {
+        let udp = bind_udp(addr)?;
+        let port = udp.local_addr()?.port();
+        match bind_tcp(SocketAddr::new(addr.ip(), port)) {
+            Ok(tcp) => return Ok((udp, Some(tcp))),
+            Err(TransportError::Io(e))
+                if addr.port() == 0
+                    && e.kind() == std::io::ErrorKind::AddrInUse
+                    && given_up.len() + 1 < BIND_ATTEMPTS =>
+            {
+                tracing::debug!("TCP port {port} taken, trying another port");
+                given_up.push(udp);
+            }
+            Err(e) => {
+                tracing::warn!("TCP fallback unavailable on port {port}: {e}");
+                return Ok((udp, None));
+            }
+        }
+    }
 }
 
 /// Stream bytes that may be buffered or in flight, unacknowledged: about
@@ -118,29 +190,21 @@ pub struct HostEndpoint {
 
 impl HostEndpoint {
     /// Binds QUIC on `addr`, and TCP on the same port if it is free (the
-    /// host works without the fallback otherwise).
+    /// host works without the fallback otherwise). On port 0, a port is
+    /// found that is free for both.
     pub fn bind(identity: &Identity, addr: SocketAddr) -> Result<Self, TransportError> {
         let verifier = Arc::new(AnyClientCert {
             provider: provider(),
         });
         let cfg = server_config(identity, verifier.clone())?;
+        let tls = Arc::new(tls_server_config(identity, verifier)?);
+        let (udp, tcp) = bind_both(addr, |at| TcpAcceptor::bind(at, tls.clone()))?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(cfg),
-            bind_udp(addr)?,
+            udp,
             Arc::new(quinn::TokioRuntime),
         )?;
-        let port = endpoint.local_addr()?.port();
-        let tcp = match TcpAcceptor::bind(
-            SocketAddr::new(addr.ip(), port),
-            Arc::new(tls_server_config(identity, verifier)?),
-        ) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                tracing::warn!("TCP fallback unavailable on port {port}: {e}");
-                None
-            }
-        };
         Ok(Self {
             endpoint,
             tcp,
@@ -592,6 +656,96 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} at {at}"))
         }
+    }
+
+    /// On port 0, a port whose TCP side is taken is given up for another:
+    /// the TCP fallback always listens beside QUIC.
+    #[test]
+    fn any_port_is_one_free_for_tcp_too() {
+        let mut tried = Vec::new();
+        let (udp, tcp) = bind_both("127.0.0.1:0".parse().unwrap(), |at| {
+            tried.push(at.port());
+            if tried.len() < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into())
+            } else {
+                Ok(at)
+            }
+        })
+        .unwrap();
+        assert_eq!(tried.len(), 3);
+        assert!(tried[0] != tried[1] && tried[1] != tried[2] && tried[0] != tried[2]);
+        assert_eq!(tcp.unwrap().port(), udp.local_addr().unwrap().port());
+        assert_eq!(tried[2], udp.local_addr().unwrap().port());
+    }
+
+    /// A port asked for stays the host's port even when TCP can't have it,
+    /// and a port 0 whose TCP side never comes free ends without TCP.
+    #[test]
+    fn a_port_asked_for_is_kept_without_tcp() {
+        let taken = || -> Result<(), TransportError> {
+            Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into())
+        };
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut tries = 0;
+        let (udp, tcp) = bind_both(SocketAddr::from(([127, 0, 0, 1], port)), |_| {
+            tries += 1;
+            taken()
+        })
+        .unwrap();
+        assert_eq!(
+            (udp.local_addr().unwrap().port(), tcp, tries),
+            (port, None, 1)
+        );
+
+        let mut tries = 0;
+        let (_, tcp) = bind_both("127.0.0.1:0".parse().unwrap(), |_| {
+            tries += 1;
+            taken()
+        })
+        .unwrap();
+        assert_eq!((tcp, tries), (None, BIND_ATTEMPTS));
+    }
+
+    /// A dual-stack socket on any port never gets one an IPv4 socket
+    /// holds: IPv4 datagrams to it would reach the other socket. (macOS
+    /// handed out such ports to about one bind in eight with a few hundred
+    /// IPv4 sockets open, and test clients timed out.)
+    #[cfg(unix)]
+    #[test]
+    fn a_dual_stack_port_is_free_over_ipv4_too() {
+        let held: Vec<_> = (0..200)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let held: std::collections::HashSet<u16> = held
+            .iter()
+            .map(|s| s.local_addr().unwrap().port())
+            .collect();
+        let shared = (0..2000)
+            .filter(|_| {
+                let socket = bind_udp("[::]:0".parse().unwrap()).unwrap();
+                held.contains(&socket.local_addr().unwrap().port())
+            })
+            .count();
+        assert_eq!(
+            shared, 0,
+            "dual-stack sockets on a port an IPv4 socket holds"
+        );
+    }
+
+    /// A port that an IPv4 socket holds on all addresses is taken: the host
+    /// picks another rather than listen where IPv4 tablets can't reach it.
+    #[cfg(unix)]
+    #[test]
+    fn a_port_held_over_ipv4_is_taken() {
+        let ipv4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = ipv4.local_addr().unwrap().port();
+        let dual = bind_udp(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)));
+        assert_eq!(
+            dual.map(|_| ()).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::AddrInUse)
+        );
     }
 
     fn pair() -> (HostEndpoint, Identity, ClientEndpoint, Identity) {
