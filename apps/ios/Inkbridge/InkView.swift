@@ -7,7 +7,9 @@ import UIKit
 /// stroke is under it, and fades within a few frames; this view draws what
 /// the core says, every frame while there is any. A short predicted
 /// extension, from the touches iPadOS predicts, runs ahead of the tip.
-/// A faint see-through grey, same look and widths as on Android.
+/// A faint see-through grey, same look and widths as on Android. While
+/// the computer's pen is on another tablet the core's trail is empty and
+/// the prediction isn't drawn either: the stroke wouldn't land.
 final class InkView: UIView {
     /// Grey at the ink's full strength; each piece's own fade on top.
     private static let opacity: CGFloat = 0.35
@@ -59,16 +61,23 @@ final class InkView: UIView {
     func predict(_ points: [CGPoint], pressure: CGFloat) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let from = last, !points.isEmpty {
-            let path = CGMutablePath()
-            path.move(to: from)
-            points.forEach { path.addLine(to: $0) }
+        let elsewhere = !points.isEmpty && trail.hidden()
+        let path = Self.predictionPath(from: last, through: points, penElsewhere: elsewhere)
+        if path != nil {
             prediction.lineWidth = width(pressure)
-            prediction.path = path
-        } else {
-            prediction.path = nil
         }
+        prediction.path = path
         CATransaction.commit()
+    }
+
+    /// The prediction from the last real point `from` through `points`;
+    /// none without them, or while the pen is on another tablet.
+    static func predictionPath(from: CGPoint?, through points: [CGPoint], penElsewhere: Bool) -> CGPath? {
+        guard let from, !points.isEmpty, !penElsewhere else { return nil }
+        let path = CGMutablePath()
+        path.move(to: from)
+        points.forEach { path.addLine(to: $0) }
+        return path
     }
 
     /// The pen lifted: what is left of the trail fades on its own.

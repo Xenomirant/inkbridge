@@ -433,6 +433,20 @@ Tested on fake time (30 fps measured on the frames' encode times, every frame ag
 first hover, a single tablet never held back) and on loopback with two fake tablets. Not checked
 on devices yet.
 
+Step 8 done (decision 11): protocol 0.7 adds `PenElsewhere`. The pen thread tells each session of a
+0.7 tablet whether another session holds the pen, after the input that moved it, and only when that
+changes for the session (`ib-host/src/pen_thread.rs`, `Input::WatchPen`). The session sends it to its
+tablet. Older apps get nothing and keep drawing their ink. In the core, `Session.penElsewhere()`
+follows it and `InkTrail.visible()` is empty meanwhile. The trail keeps its points, so a stroke that
+takes the pen back shows its trail about a round trip later, when the computer says so. Until then
+the first part of that stroke has no local ink. Both apps also hide the prediction and add "pen on
+another tablet" to the status line. The pen thread's time per pen batch stays at 40–58 ns in
+release on the MacBook. Tested with simulated tablets in the pen thread (told once per change, the
+holder first, after the taking sample is injected, a tablet starting while another holds the pen
+told at once), on loopback (two 0.7 tablets told at hand-over, a 0.6 app never), in the core (a fake
+computer saying the pen is elsewhere and back), and the apps' rules in unit tests. Not checked yet
+on two real tablets.
+
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
   its fix (`ib-host/src/problems.rs`): screen capture that can't start or falls back to the test

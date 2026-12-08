@@ -19,6 +19,11 @@
 //! sink to the new holder's display if it differs, and then injects the new
 //! sample. What a display is (the extra screen, its own input) reaches the
 //! sink when a session says it shows it, so hand-over looks nothing up.
+//!
+//! A session that asked ([`Input::WatchPen`]) is told when the pen moves to
+//! another tablet and when it comes back or is free (ADR-0014, decision
+//! 11), after the sample that moved it was injected. Only at hand-over:
+//! the holder's own samples cost nothing more.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -86,9 +91,22 @@ pub enum Input {
     Text(String),
     /// A key or shortcut from the tablet.
     Key(ib_protocol::Key, ib_protocol::Modifiers),
+    /// Tell the session, through `PenWatch`, whether the pen is on another
+    /// tablet: at once if it is, then whenever that changes.
+    WatchPen(PenWatch),
     /// The tablet disconnected: release the pen if it held it, and forget
     /// the session.
     Disconnected,
+}
+
+/// Hears whether the pen is on another tablet (`true`) or not. Runs on the
+/// pen thread at hand-over, so it must not block.
+pub struct PenWatch(pub Box<dyn FnMut(bool) + Send>);
+
+impl std::fmt::Debug for PenWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PenWatch")
+    }
 }
 
 pub type SinkFactory = Box<dyn FnOnce() -> Result<Box<dyn PenSink>, InjectError> + Send>;
@@ -180,6 +198,9 @@ struct PenThread {
     /// The last pen sample failed: one that goes through clears the
     /// problem. A flag, so samples that go through cost nothing more.
     failing: bool,
+    /// The pen changed hands (or a session started watching it): the
+    /// watching sessions are told once the input is handled.
+    moved: bool,
 }
 
 /// One session's input state.
@@ -204,6 +225,16 @@ struct Source {
     fling_due_us: u64,
     /// Host time (µs) the fingers were last sent to the sink.
     last_touch_us: u64,
+    /// Told whether the pen is on another tablet, if the session asked.
+    watch: Option<Watching>,
+}
+
+/// A session's [`PenWatch`] and what it was last told (a session starts
+/// with `false`).
+#[derive(Debug)]
+struct Watching {
+    watch: PenWatch,
+    told: bool,
 }
 
 impl Source {
@@ -221,6 +252,18 @@ impl Source {
             scroll_open: false,
             fling_due_us: 0,
             last_touch_us: 0,
+            watch: None,
+        }
+    }
+
+    /// Tells the session whether the pen is on another tablet, if it
+    /// watches and that changed.
+    fn tell(&mut self, elsewhere: bool) {
+        if let Some(w) = &mut self.watch
+            && w.told != elsewhere
+        {
+            w.told = elsewhere;
+            (w.watch.0)(elsewhere);
         }
     }
 
@@ -388,6 +431,7 @@ impl PenThread {
             },
             problems,
             failing: false,
+            moved: false,
         }
     }
 
@@ -401,8 +445,28 @@ impl PenThread {
         source_in(&mut self.holder, &mut self.others, self.region, id)
     }
 
-    /// Handles one input of session `id` at host time `now_us`.
+    /// Handles one input of session `id` at host time `now_us`, then tells
+    /// the watching sessions if the pen changed hands.
     fn handle(&mut self, id: SessionId, input: Input, now_us: u64) {
+        self.handle_input(id, input, now_us);
+        if self.moved {
+            self.moved = false;
+            self.tell_where_the_pen_is();
+        }
+    }
+
+    /// Tells each watching session whether another session holds the pen.
+    fn tell_where_the_pen_is(&mut self) {
+        let held = self.holder.is_some();
+        if let Some((_, src)) = &mut self.holder {
+            src.tell(false);
+        }
+        for src in self.others.values_mut() {
+            src.tell(held);
+        }
+    }
+
+    fn handle_input(&mut self, id: SessionId, input: Input, now_us: u64) {
         match input {
             Input::Batch(batch) => {
                 for s in self.source(id).stream.on_batch(batch) {
@@ -470,11 +534,16 @@ impl PenThread {
                     tracing::warn!("{e}");
                 }
             }
+            Input::WatchPen(watch) => {
+                self.source(id).watch = Some(Watching { watch, told: false });
+                self.moved = true;
+            }
             Input::Disconnected => {
                 if self.holds(id) {
                     if let Some((_, mut src)) = self.holder.take() {
                         src.let_go(&mut *self.sink);
                     }
+                    self.moved = true;
                     tracing::debug!(session = %id, "the pen is free");
                 } else {
                     self.others.remove(&id);
@@ -543,6 +612,7 @@ impl PenThread {
             self.sink_display = next.display;
         }
         self.holder = Some((to, next));
+        self.moved = true;
     }
 
     /// Host time (µs) the next periodic job is due, if any is pending. Only
@@ -1356,6 +1426,116 @@ mod tests {
         let Simulated { fake, .. } = simulate(script);
         assert_eq!(xs(&fake), [250, 750]);
         assert_eq!(fake.releases, 1, "A's pen is lifted once, when A leaves");
+    }
+
+    /// What the watching sessions were told, in order: (session, the pen
+    /// is on another tablet).
+    type Told = Arc<Mutex<Vec<(SessionId, bool)>>>;
+
+    /// Session `id` watches the pen, recording into `told`.
+    fn watch(id: SessionId, told: &Told) -> PenInput {
+        let told = Arc::clone(told);
+        PenInput::Session(
+            id,
+            Input::WatchPen(PenWatch(Box::new(move |elsewhere| {
+                told.lock().unwrap().push((id, elsewhere));
+            }))),
+        )
+    }
+
+    /// Each tablet hears when the pen goes to another tablet and when it
+    /// comes back or is free, once per change, not with every sample.
+    #[test]
+    fn tablets_hear_when_the_pen_moves_to_another_tablet_and_back() {
+        let told = Told::default();
+        let script = vec![
+            (0, watch(A, &told)),
+            (0, watch(B, &told)),
+            (1_000, a(pen(1, 1_000, 0.25, PenState::Hover))),
+            (2_000, a(pen(2, 2_000, 0.25, PenState::Contact))),
+            (3_000, a(pen(3, 3_000, 0.25, PenState::Hover))),
+            (4_000, b(pen(1, 4_000, 0.75, PenState::Contact))),
+            (5_000, b(pen(2, 5_000, 0.75, PenState::Contact))),
+            (6_000, b(pen(3, 6_000, 0.75, PenState::OutOfRange))),
+            (7_000, a(pen(4, 7_000, 0.25, PenState::Contact))),
+            (8_000, a(Input::Disconnected)),
+            (9_000, PenInput::Shutdown),
+        ];
+        let Simulated { fake, .. } = simulate(script);
+        assert_eq!(xs(&fake), [250, 250, 250, 750, 750, 750, 250]);
+        assert_eq!(
+            *told.lock().unwrap(),
+            [
+                (B, true),  // A's hover takes the free pen
+                (B, false), // B's contact takes it (the holder hears first)
+                (A, true),
+                (A, false), // A's contact takes it back
+                (B, true),
+                (B, false), // A leaves: the pen is free
+            ]
+        );
+    }
+
+    /// A tablet that starts watching while another holds the pen hears it at
+    /// once. A tablet whose contact doesn't get the pen (the other stroke
+    /// runs) hears nothing new.
+    #[test]
+    fn a_tablet_starting_while_another_holds_the_pen_hears_it_at_once() {
+        let told = Told::default();
+        let script = vec![
+            (0, watch(A, &told)),
+            (1_000, a(pen(1, 1_000, 0.25, PenState::Contact))),
+            (2_000, watch(B, &told)),
+            (3_000, b(pen(1, 3_000, 0.75, PenState::Contact))),
+            (4_000, b(Input::Disconnected)),
+            (5_000, PenInput::Shutdown),
+        ];
+        simulate(script);
+        assert_eq!(
+            *told.lock().unwrap(),
+            [(B, true)],
+            "A holding the pen hears nothing, nor does B when it leaves"
+        );
+    }
+
+    /// Only sessions that asked are told, and a third tablet hears nothing
+    /// while the pen goes between the other two.
+    #[test]
+    fn only_watching_tablets_hear_and_only_when_it_changes_for_them() {
+        const C: SessionId = SessionId(3);
+        let told = Told::default();
+        let script = vec![
+            (0, watch(C, &told)),
+            (1_000, a(pen(1, 1_000, 0.25, PenState::Contact))),
+            (2_000, a(pen(2, 2_000, 0.25, PenState::Hover))),
+            (3_000, b(pen(1, 3_000, 0.75, PenState::Contact))),
+            (4_000, b(pen(2, 4_000, 0.75, PenState::Hover))),
+            (5_000, a(pen(3, 5_000, 0.25, PenState::Contact))),
+            (6_000, PenInput::Shutdown),
+        ];
+        simulate(script);
+        assert_eq!(*told.lock().unwrap(), [(C, true)]);
+    }
+
+    /// The sample that takes the pen is injected before anyone is told.
+    #[test]
+    fn the_taking_sample_goes_first() {
+        let fake = Arc::new(Mutex::new(FakePenSink::default()));
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut t = PenThread::new(Box::new(Shared(fake.clone())), region, Problems::default());
+        let injected_when_told = Arc::new(Mutex::new(Vec::new()));
+        let (f, seen) = (fake.clone(), injected_when_told.clone());
+        let watch = PenWatch(Box::new(move |_| {
+            seen.lock().unwrap().push(f.lock().unwrap().events.len());
+        }));
+        t.handle(A, Input::WatchPen(watch), 0);
+        t.handle(B, pen(1, 1_000, 0.5, PenState::Contact), 0);
+        assert_eq!(*injected_when_told.lock().unwrap(), [1]);
     }
 
     /// Fingers on the other tablet wait for the stroke to end, then take the

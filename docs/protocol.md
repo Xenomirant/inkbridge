@@ -31,6 +31,18 @@ By default the host serves one tablet at a time, and a tablet whose user asks fo
 
 Older hosts send no `InUse`: a 0.6 client there waits until the other session ends, as before. Older clients never get the new messages.
 
+## The pen on another tablet (0.7)
+With several tablets in session the computer has still one pen, and one tablet holds it (ADR-0014,
+`docs/architecture.md` §5.5). A tablet whose pen touches its screen while another tablet's stroke
+runs is not drawn, and its local ink would show a stroke that never lands. So the host sends
+`PenElsewhere { elsewhere: true }` to a tablet when the pen moves to another tablet (or another
+tablet takes the free pen), and `PenElsewhere { elsewhere: false }` when its own pen takes it back or
+the tablet holding it leaves. It is sent at hand-over, never with a sample. A session starts as
+`false`, and a tablet that starts while another holds the pen is told at once. While `elsewhere`,
+the tablet draws no local ink (it keeps the points, so a stroke that takes the pen back shows its
+trail once `false` arrives) and may say so in its status line. Only sent to clients of 0.7 or
+later; older ones keep drawing their ink, as before.
+
 ## Running session
 - **Pen:** the client sends `PenBatch` datagrams as soon as samples arrive. Each `PenSample` has coordinates normalised to the streamed region (`0..=1`), pressure, tilt, rotation, state (`Hover`/`Contact`/`OutOfRange`), tool and buttons. Every change of state, tool or buttons is **also** sent as `ControlMessage::PenTransition` on the reliable stream, so a lost datagram can never leave the pen "stuck down". The host sanitises every sample before injecting it.
 - **Clock sync:** either side sends `Ping { t0 }` about once a second, and the peer answers `Pong { t0, t1, t2 }`. `ib-clock::ClockSync` keeps a min-RTT estimate of the offset.
@@ -53,7 +65,7 @@ Older hosts send no `InUse`: a 0.6 client there waits until the other session en
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning
-`PROTOCOL_VERSION` (currently 0.6). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
+`PROTOCOL_VERSION` (currently 0.7). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
 
 ### Golden bytes
 `crates/ib-protocol/tests/golden.rs` holds the encoded bytes of one message of each kind (every

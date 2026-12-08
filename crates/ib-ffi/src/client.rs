@@ -1152,6 +1152,90 @@ mod tests {
         assert_eq!(*answers.lock().unwrap(), [true], "no automatic reconnect");
     }
 
+    /// A host that pairs with the code's secret and, in each session, says
+    /// the pen is on another tablet, then, once the tablet sent a
+    /// `Viewport`, that it is back.
+    fn pen_elsewhere_host() -> (String, tokio::runtime::Runtime) {
+        use ib_protocol::ControlMessage;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let code = runtime.block_on(async {
+            let identity = Identity::generate().unwrap();
+            let endpoint = HostEndpoint::bind(&identity, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let secret = PairingSecret::random();
+            let offer = PairingOffer {
+                addrs: vec![endpoint.local_addr().unwrap()],
+                fingerprint: identity.fingerprint(),
+                secret,
+            };
+            tokio::spawn(async move {
+                let store = tokio::sync::Mutex::new(PairingStore::in_memory());
+                while let Some(Ok(conn)) = endpoint.accept().await {
+                    let Ok(mut ctl) = conn.accept_control().await else {
+                        continue;
+                    };
+                    let peer = conn.peer_fingerprint();
+                    let settings = test_settings();
+                    let handshake =
+                        ib_session::host_handshake(&mut ctl, peer, &settings, &store, Some(secret));
+                    if handshake.await.is_err() {
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        let _keep = conn;
+                        let elsewhere = ControlMessage::PenElsewhere { elsewhere: true };
+                        let _ = ctl.send(&elsewhere).await;
+                        while let Ok(msg) = ctl.recv().await {
+                            if matches!(msg, ControlMessage::Viewport { .. }) {
+                                let back = ControlMessage::PenElsewhere { elsewhere: false };
+                                let _ = ctl.send(&back).await;
+                            }
+                        }
+                    });
+                }
+            });
+            offer.to_uri()
+        });
+        (code, runtime)
+    }
+
+    /// Waits up to 5 s for `done`.
+    fn wait_until(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    }
+
+    /// The computer says the pen is on another tablet: the session says
+    /// so, and the local ink draws nothing until the pen is back.
+    #[test]
+    fn local_ink_is_hidden_while_the_pen_is_on_another_tablet() {
+        let (code, _host) = pen_elsewhere_host();
+        let client =
+            Client::open(temp_dir("pen-elsewhere"), "Tablet".into(), UsbLink::None).unwrap();
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
+        let ink = crate::InkTrail::new(session.clone(), true);
+        assert!(
+            wait_until(|| session.pen_elsewhere()),
+            "told the pen is elsewhere"
+        );
+        assert!(ink.hidden());
+        ink.pen_to(0.0, 0.0, 0.5);
+        ink.pen_to(10.0, 0.0, 0.5);
+        assert_eq!(ink.visible(), [], "a stroke that doesn't land isn't drawn");
+
+        session.send_viewport(1920, 1200).unwrap();
+        assert!(wait_until(|| !session.pen_elsewhere()), "the pen is back");
+        assert!(!ink.hidden());
+        ink.lift();
+        ink.pen_to(0.0, 50.0, 0.5);
+        ink.pen_to(10.0, 50.0, 0.5);
+        assert!(!ink.visible().is_empty(), "ink again");
+    }
+
     /// Reconnects are the app's own doing: they don't take the computer
     /// from the tablet using it.
     #[test]

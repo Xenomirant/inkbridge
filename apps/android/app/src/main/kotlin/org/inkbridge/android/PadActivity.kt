@@ -146,12 +146,12 @@ class PadActivity : ComponentActivity() {
             }
             // On screen: the short form; tap it for every figure.
             val problem = decoder?.problem
+            val line = when {
+                detailed || !s.hasVideo() -> full
+                else -> "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
+            }
             status(
-                when {
-                    problem != null -> "${host.name} · $problem"
-                    detailed || !s.hasVideo() -> full
-                    else -> "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
-                },
+                if (problem != null) "${host.name} · $problem" else PenElsewhere.status(line, s.penElsewhere()),
                 warning = problem != null
             )
             lastFigures = full

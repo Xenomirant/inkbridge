@@ -115,14 +115,19 @@ class InkLayer(context: Context, session: Session, enabled: Boolean) {
         prediction = p
     }
 
-    /** Draws the trail as it is now; keeps redrawing every frame while any is left. */
+    /**
+     * Draws the trail as it is now; keeps redrawing every frame while any is left. While the
+     * computer's pen is on another tablet the core's trail is empty and the prediction is not drawn
+     * ([PenElsewhere]).
+     */
     fun refresh() {
         val shown = trail.visible()
-        if (shown.isEmpty() && prediction == null) {
+        val ahead = PenElsewhere.prediction(prediction, trail.hidden())
+        if (shown.isEmpty() && ahead == null) {
             renderer?.clear() // also drops the frames kept for a commit
             return
         }
-        renderer?.renderFrontBufferedLayer(Frame(shown, prediction))
+        renderer?.renderFrontBufferedLayer(Frame(shown, ahead))
         if (!ticking) {
             ticking = true
             view.postOnAnimation(tick)

@@ -25,7 +25,7 @@ use tracing::Instrument;
 
 use crate::clock::now_us;
 use crate::displays::{Displays, Owner};
-use crate::pen_thread::{Input, PenInput, SessionId};
+use crate::pen_thread::{Input, PenInput, PenWatch, SessionId};
 use crate::touch::TouchMapping;
 use crate::video::VideoPipeline;
 
@@ -171,6 +171,10 @@ enum Command {
     /// taken or is gone, try the picture again if there is none, and send
     /// the menu again if it changed.
     DisplaysChanged,
+    /// The pen thread's arbiter gave the computer's pen to another tablet
+    /// (`true`), or this one has it again or it is free (`false`): tell the
+    /// tablet (protocol 0.7 `PenElsewhere`), so it hides its local ink.
+    PenElsewhere(bool),
 }
 
 /// When a session's pen last touched its screen, for the rule "the pen used
@@ -1123,6 +1127,9 @@ impl Host {
         // Ends the session in the display model also when this task is
         // aborted (the host stops).
         let (shown, in_session) = self.displays().session_started(owner);
+        if admitted.hello.version.minor >= ib_protocol::PEN_ELSEWHERE_MINOR {
+            self.watch_pen(owner, pen);
+        }
         let started = Started {
             transport,
             shown,
@@ -1917,6 +1924,27 @@ impl Host {
         }
     }
 
+    /// Asks the pen thread to tell session `pen` of tablet `owner` whether
+    /// the pen is on another tablet, through the session's commands. The
+    /// pen thread holds only a weak sender, so the session still ends when
+    /// the host drops its own.
+    fn watch_pen(&self, owner: Owner, pen: SessionId) {
+        let Some(commands) = self
+            .sessions()
+            .get(&owner)
+            .filter(|e| e.pen == pen)
+            .map(|e| e.commands.downgrade())
+        else {
+            return;
+        };
+        let watch = PenWatch(Box::new(move |elsewhere| {
+            if let Some(commands) = commands.upgrade() {
+                let _ = commands.send(Command::PenElsewhere(elsewhere));
+            }
+        }));
+        self.to_pen(pen, Input::WatchPen(watch));
+    }
+
     /// Picks the region of `display` (its bounds) for the tablet's current
     /// viewport and tells both the pen thread and the tablet.
     async fn apply_viewport(
@@ -1949,6 +1977,30 @@ impl Host {
         Ok(())
     }
 
+    /// Carries out a command to the session (`None`: every sender is
+    /// gone). Returns why the session stops, if it does.
+    async fn obey(
+        &self,
+        ctl: &mut ib_transport::Control,
+        session: &mut SessionState,
+        command: Option<Command>,
+    ) -> anyhow::Result<Option<Stop>> {
+        match command {
+            Some(Command::DisplaysChanged) => self.follow_displays(ctl, session).await?,
+            Some(Command::PenElsewhere(elsewhere)) => {
+                tracing::debug!(
+                    elsewhere,
+                    "telling the tablet whether the pen is on another one"
+                );
+                ctl.send(&ControlMessage::PenElsewhere { elsewhere })
+                    .await?;
+            }
+            Some(Command::Stop(why)) => return Ok(Some(why)),
+            None => return Ok(Some(Stop::Replaced)),
+        }
+        Ok(None)
+    }
+
     /// Handles the tablet's messages until it leaves or a command stops the
     /// session; then returns why it was stopped.
     async fn control_loop(
@@ -1965,13 +2017,9 @@ impl Host {
             // raced, a half-sent message would break the stream.
             let msg = tokio::select! {
                 msg = ctl.recv() => msg?,
-                command = commands.recv() => match command {
-                    Some(Command::DisplaysChanged) => {
-                        self.follow_displays(ctl, session).await?;
-                        continue;
-                    }
-                    Some(Command::Stop(why)) => return Ok(Some(why)),
-                    None => return Ok(Some(Stop::Replaced)),
+                command = commands.recv() => match self.obey(ctl, session, command).await? {
+                    Some(why) => return Ok(Some(why)),
+                    None => continue,
                 },
             };
             match msg {
@@ -3221,6 +3269,18 @@ mod tests {
         tablet: &Identity,
         name: &str,
     ) -> (Connection, ib_transport::Control) {
+        let minor = ib_protocol::PROTOCOL_VERSION.minor;
+        connect_with_video_at(identity, addr, tablet, name, minor).await
+    }
+
+    /// [`connect_with_video`] with an app of protocol 0.`minor`.
+    async fn connect_with_video_at(
+        identity: &Identity,
+        addr: SocketAddr,
+        tablet: &Identity,
+        name: &str,
+        minor: u16,
+    ) -> (Connection, ib_transport::Control) {
         let endpoint = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
         let conn = within(endpoint.connect(addr, identity.fingerprint()))
             .await
@@ -3228,7 +3288,10 @@ mod tests {
         std::mem::forget(endpoint);
         let mut ctl = conn.open_control().await.unwrap();
         let hello = ib_protocol::ClientHello {
-            version: ib_protocol::PROTOCOL_VERSION,
+            version: ib_protocol::ProtocolVersion {
+                minor,
+                ..ib_protocol::PROTOCOL_VERSION
+            },
             device_name: name.into(),
             caps: Capabilities {
                 video_codecs: vec![VideoCodec::H264],
@@ -3440,6 +3503,85 @@ mod tests {
             "after its hover: {gap} µs apart at least, {frames} frames"
         );
         hovering.abort();
+    }
+
+    /// The `PenElsewhere` messages the tablet on `ctl` gets within `wait`,
+    /// skipping the others.
+    async fn pen_elsewhere_within(
+        ctl: &mut ib_transport::Control,
+        wait: std::time::Duration,
+    ) -> Vec<bool> {
+        let mut told = Vec::new();
+        let deadline = tokio::time::Instant::now() + wait;
+        while let Ok(Ok(msg)) = tokio::time::timeout_at(deadline, ctl.recv()).await {
+            if let ControlMessage::PenElsewhere { elsewhere } = msg {
+                told.push(elsewhere);
+            }
+        }
+        told
+    }
+
+    /// The next `PenElsewhere` message the tablet on `ctl` gets.
+    async fn next_pen_elsewhere(ctl: &mut ib_transport::Control) -> bool {
+        within(async {
+            loop {
+                if let ControlMessage::PenElsewhere { elsewhere } = ctl.recv().await.unwrap() {
+                    return elsewhere;
+                }
+            }
+        })
+        .await
+    }
+
+    /// The tablets of protocol 0.7 hear when the pen moves to another
+    /// tablet and back, an older app hears nothing, and the tablet drawing
+    /// isn't told anything while it keeps the pen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tablets_are_told_when_the_pen_is_on_another_tablet() {
+        let (host, identity, addr, sink) = several_host(3);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let b = paired_as(&host, &identity, addr, "Pad B").await;
+        let old = paired_as(&host, &identity, addr, "Old pad").await;
+        let (conn_a, mut ctl_a) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        in_session(&host, "Pad A").await;
+        let (conn_b, mut ctl_b) = connect_with_video(&identity, addr, &b, "Pad B").await;
+        in_session(&host, "Pad B").await;
+        let old_minor = ib_protocol::PEN_ELSEWHERE_MINOR - 1;
+        let (_conn_old, mut ctl_old) =
+            connect_with_video_at(&identity, addr, &old, "Old pad", old_minor).await;
+        in_session(&host, "Old pad").await;
+
+        // A takes the free pen and draws a stroke.
+        for (seq, t_us) in [(1, 1_000), (2, 2_000)] {
+            conn_a
+                .pen()
+                .send(&pen_batch(seq, t_us, 0.25, Some(0.3)))
+                .unwrap();
+        }
+        conn_a.pen().send(&pen_batch(3, 3_000, 0.25, None)).unwrap();
+        until(|| sink.pressures().contains(&0.3)).await;
+        assert!(next_pen_elsewhere(&mut ctl_b).await, "B: the pen is on A");
+
+        // B's pen takes it.
+        conn_b
+            .pen()
+            .send(&pen_batch(1, 7_200_000_000, 0.75, Some(0.7)))
+            .unwrap();
+        until(|| sink.pressures().contains(&0.7)).await;
+        assert!(!next_pen_elsewhere(&mut ctl_b).await, "B has the pen again");
+        assert!(next_pen_elsewhere(&mut ctl_a).await, "A: the pen is on B");
+
+        let quiet = std::time::Duration::from_millis(300);
+        assert_eq!(
+            pen_elsewhere_within(&mut ctl_a, quiet).await,
+            [],
+            "once per hand-over, not per sample"
+        );
+        assert_eq!(
+            pen_elsewhere_within(&mut ctl_old, quiet).await,
+            [],
+            "an app before 0.7 is never sent it"
+        );
     }
 
     /// The size of [`SmallScreen`]'s frames.
