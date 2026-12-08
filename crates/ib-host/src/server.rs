@@ -2042,7 +2042,8 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// How the pen reaches display `id`: whether it is an extra screen (and
-/// which), and that screen's own input session (Linux portal). Looked up
+/// which), that screen's own input session (Linux portal) and how long it
+/// lives (so the Linux sink frees its pen devices once it goes). Looked up
 /// by the session, so the pen thread never waits for the display model.
 /// Waits for no reshape of an extra screen (see
 /// [`Displays::extra_input_sink`]).
@@ -2051,6 +2052,7 @@ fn display_route(displays: &Displays, id: u64) -> ib_inject::DisplayRoute {
     ib_inject::DisplayRoute {
         extra_screen,
         own_input: extra_screen.and_then(|_| displays.extra_input_sink(id)),
+        alive: extra_screen.and_then(|_| displays.extra_alive(id)),
     }
 }
 

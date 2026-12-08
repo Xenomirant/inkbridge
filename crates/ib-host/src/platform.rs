@@ -235,8 +235,8 @@ pub fn pen_sink(
         sink.map(|s| {
             use crate::linux_sink::{DisplaySink, GnomeMapper, Uinput};
             let uinput = (s.name() == "linux-uinput").then(|| Uinput {
-                make_extra: Box::new(move || {
-                    ib_inject::UinputPenSink::for_extra_screen(desktop)
+                make_extra: Box::new(move |place| {
+                    ib_inject::UinputPenSink::for_extra_screen(desktop, place)
                         .map(|d| Box::new(d) as Box<dyn ib_inject::PenSink>)
                 }),
                 mapper: Box::new(GnomeMapper::default()),

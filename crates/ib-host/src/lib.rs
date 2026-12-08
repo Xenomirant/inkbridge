@@ -7,6 +7,9 @@
 pub mod adb;
 pub mod clock;
 pub mod displays;
+// Built for tests everywhere: file names and moves only.
+#[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
+pub mod extra_tokens;
 pub mod links;
 // Built for tests everywhere: its routing runs on fakes.
 #[cfg(any(all(target_os = "linux", feature = "wayland"), test))]

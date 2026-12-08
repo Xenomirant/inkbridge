@@ -1535,7 +1535,7 @@ mod tests {
     struct CountingMapper(Arc<std::sync::atomic::AtomicUsize>);
 
     impl crate::linux_sink::Mapper for CountingMapper {
-        fn extra_screen_shown(&mut self) {
+        fn extra_screen_shown(&mut self, _: usize) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -1558,9 +1558,9 @@ mod tests {
             Some(Uinput {
                 make_extra: Box::new({
                     let (extra, made) = (extra.clone(), made.clone());
-                    move || {
+                    move |_| {
                         made.fetch_add(1, Ordering::SeqCst);
-                        Ok(Box::new(Shared(extra)) as Box<dyn PenSink>)
+                        Ok(Box::new(Shared(extra.clone())) as Box<dyn PenSink>)
                     }
                 }),
                 mapper: Box::new(CountingMapper(mapped.clone())),
@@ -1577,7 +1577,7 @@ mod tests {
         t.handle(A, hover(1, 1), 0);
         let extra_screen = DisplayRoute {
             extra_screen: Some(0),
-            own_input: None,
+            ..DisplayRoute::default()
         };
         t.handle(B, Input::SetDisplay(7, region, extra_screen), 0);
         assert_eq!(made.load(Ordering::SeqCst), 1, "made when B shows it");
