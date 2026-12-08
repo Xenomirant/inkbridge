@@ -476,6 +476,7 @@ one stream of it. Every session showing the main display reads it through one
   cursor, which is drawn into the frames).
 - The portal stream itself stays granted for the whole run (it also carries the no-setup pointer).
   While no session shows the main display, PipeWire's thread copies nothing out of it.
+
 X11 is unchanged: each session captures on its own. Tested with fake and pattern screens: two
 consumers each get their own region, a consumer alone gets the frames without a copy, a slow
 consumer gets the newest frame, a long wait holds up no one, a consumer that moves, the source
