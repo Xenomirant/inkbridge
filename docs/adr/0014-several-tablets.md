@@ -1,6 +1,6 @@
 # ADR-0014: Several tablets on one host
 
-- Status: Accepted (option B, built in steps; steps 1–4 and the shared part of step 7 done, see `docs/status.md`)
+- Status: Accepted (option B, built in steps; steps 1–4, the shared part of step 7 and macOS serials done, see `docs/status.md`)
 - Date: 2026-12-08
 
 ## Context
@@ -178,8 +178,11 @@ Steps, each one approvable on its own:
    tablet). A place has one screen at a time: a new one there waits until the last one is gone from
    the OS. Open, for the maintainer: what a tablet gets when every extra screen is in use (built
    for now: it takes that of a tablet not in session, else the one held longest). Per OS still to
-   do: macOS: serial per tablet, and a guard against FB17797423 (restart the other capture after a
-   virtual display comes or goes, check the first frame size). Windows: VDD count 2 at install, a
+   do: macOS: serial per tablet (done: from the fingerprint, one per tablet and kind), and a guard
+   against FB17797423 (restart the other capture after a virtual display comes or goes, check the
+   first frame size). The guard is not built. The forum thread says the bug hits a stream started
+   after the change, so a restart may cause it, and the frame keeps the size the stream was set
+   to, so the size can't show it. Open for the maintainer. Windows: VDD count 2 at install, a
    monitor per tablet, migration for existing installs. Linux: a token file per
    tablet, and a uinput pen and touchscreen per extra screen with distinct product ids, cleaned up on
    exit. With step 4's one extra screen, Linux already has two pairs: the main one, mapped to the
@@ -239,7 +242,11 @@ Claims in the three studies to verify before building, weakest first:
   shared sink there.
 - **FB17797423.** It comes from one forum thread. Whether it hits virtual displays our own process
   creates with our ScreenCaptureKit setup on macOS 27 is unknown. Needs an ignored hardware test with
-  two `CGVirtualDisplay`s, one removed while the other is captured.
+  two `CGVirtualDisplay`s, one removed while the other is captured. The thread says: with two or
+  more virtual displays, after one is removed and added again, a *new* `SCStream` may show another
+  virtual display, although its filter names the right one, and the picture is clipped to the
+  filter's size. Only removing every virtual display and adding them again cleared it.
+  Nothing there says whether a stream that keeps running is hit.
 - **NVENC session cap.** The studies give "well above 2", "8, I believe" and "12 (SDK 13.1)". All
   exceed 2, but check two concurrent sessions on the RTX 5060 with the installed driver.
 - **Mirroring the same display twice.** Two ScreenCaptureKit streams were confirmed for *different*

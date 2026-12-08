@@ -438,12 +438,18 @@ rule is provisional: the ADR does not decide it, and it awaits the maintainer's 
 Listing, `is_extra`, `extra_input_sink`, `extra_capture` and the pen's route work per screen id.
 The pen's route (`DisplayRoute::extra_screen`) now gives the screen's place, and the Linux display
 sink keeps each extra screen's own portal input, so two extra screens each get their tablet's pen.
-The macOS, Windows and Linux backends still make one screen (`max_screens` 1), so nothing changes
-on a real host until they make more. Tested on the fake backend: two tablets with an extra screen
+The Windows and Linux backends still make one screen (`max_screens` 1).
+macOS makes one per tablet (step 7, macOS part): each `CGVirtualDisplay` has a serial of its own
+tablet and kind, taken from the fingerprint (`mac_serial`), so macOS keeps each tablet's
+arrangement, and the second one is named "Inkbridge tablet 2". A screen can't be reshaped for
+another tablet, as its serial is the old tablet's: the tablet taking it gets a new one, made once
+the old one is gone. The old shared serials (1 and 2) are no longer used, so each tablet's first
+extra screen after the update starts at macOS's default place. Not built: the guard against
+FB17797423 (see ADR-0014, step 7). Tested on the fake backend: two tablets with an extra screen
 each, one leaving removes only its own, a new request replaces only the tablet's own (also one in
 flight), a new screen waiting for the last one at its place to go, a grace per tablet, a
 renumbered screen followed by its own tablet, a host stop with one screen being made, every screen in use, the session limit capping the screens, routes per screen
-id; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
+id, a screen that stays its tablet's made anew for the tablet taking it, and the macOS serials; on loopback two tablets as extra screens at once; and the Linux sink with two extra screens.
 
 ## Problems in sight (2026-12-08)
 - **Host problems:** `HostStatus::problems` lists what keeps the host from working fully, each with
