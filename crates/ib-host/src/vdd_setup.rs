@@ -117,18 +117,11 @@ pub fn install() -> anyhow::Result<()> {
             "the installation didn't finish (the admin prompt was declined, or see {})",
             home().join("install.log").display()
         );
-        // The new monitors join the desktop; one belongs there only while a
-        // tablet is an extra screen. (Display settings are per user, so
-        // this runs here, not in the elevated process.)
-        for _ in 0..50 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            if u32::try_from(ib_capture::vdd_monitor_count())
-                .is_ok_and(|n| n >= ib_capture::VDD_MONITORS)
-            {
-                break;
-            }
-        }
-        ib_capture::detach_virtual_monitor()?;
+        // The new monitors join the desktop, some a moment after they are
+        // listed; one belongs there only while a tablet is an extra
+        // screen. (Display settings are per user, so this runs here, not in
+        // the elevated process.)
+        ib_capture::vdd_settle_new_monitors();
         println!("Done. The tablet's Screen menu now offers \"extra screen\".");
         return Ok(());
     }

@@ -13,10 +13,13 @@
 //!   the tablet's shape there when it is missing.
 //! - The driver has [`MONITORS`] monitors, one per tablet that is an extra
 //!   screen at the same time (it treats a count of 0 as invalid). The host
-//!   **attaches** a free one to the desktop with the tablet's mode while
-//!   the tablet is an extra screen and **detaches** it otherwise, with the
-//!   normal display settings API, as the Settings app does. No driver
-//!   restart is involved.
+//!   **attaches** one that no other extra screen holds to the desktop with
+//!   the tablet's mode while the tablet is an extra screen and **detaches**
+//!   it otherwise, with the normal display settings API, as the Settings
+//!   app does. No driver restart is involved. Windows may put a monitor on
+//!   the desktop by itself (one new to it, after the driver starts), so
+//!   the host keeps track of which monitors its extra screens hold, and
+//!   takes the others off the desktop before it places one.
 //! - The driver rereads its settings on `RELOAD_DRIVER` on its control pipe
 //!   (`\\.\pipe\MTTVirtualDisplayPipe`, UTF-16 commands). This driver
 //!   version's process restarts then (Windows logs a user-mode driver crash
@@ -27,8 +30,8 @@
 //!
 //! Note: the driver's pipe accepts commands from any local program.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,7 +52,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::CaptureError;
 use crate::vdd_settings::{
-    self, MONITORS, Monitor, choose_monitor, display_number, place, settings_count,
+    self, MONITORS, Monitor, choose_monitor, display_number, place, settings_count, strays,
 };
 
 /// The driver's control pipe.
@@ -57,19 +60,54 @@ const PIPE: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 /// The adapter name the driver's INF gives its device.
 const ADAPTER_NAME: &str = "Virtual Display Driver";
 
-/// Held while this process changes the driver or its monitors: choosing a
-/// free monitor and attaching it, detaching one, reloading the driver. Two
+/// What this process knows of the driver.
+#[derive(Debug)]
+struct Driver {
+    /// Device names of the monitors that live extra screens
+    /// ([`WindowsVirtualDisplay`]) hold. Being on the desktop doesn't say
+    /// it: Windows may put a monitor there by itself.
+    owned: BTreeSet<String>,
+    /// Set once the host reloaded the driver in this run. Monitors the
+    /// settings have but Windows doesn't list ask for one reload only:
+    /// each reload is a logged crash, and Windows stops a driver that
+    /// crashes often.
+    reloaded: bool,
+}
+
+impl Driver {
+    /// `listed` as [`Monitor`]s: held ones are those another extra screen
+    /// than the caller's (`own`) holds.
+    fn monitors(&self, listed: &[Listed], own: Option<&str>) -> Vec<Monitor> {
+        listed
+            .iter()
+            .filter_map(|m| {
+                Some(Monitor {
+                    number: display_number(&m.device)?,
+                    attached: m.attached,
+                    owned: self.owned.contains(&m.device) && Some(m.device.as_str()) != own,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Locked while this process changes the driver or its monitors: choosing
+/// a monitor and attaching it, detaching one, reloading the driver. Two
 /// tablets' extra screens may be made, reshaped and dropped at once.
-static DRIVER: Mutex<()> = Mutex::new(());
+static DRIVER: Mutex<Driver> = Mutex::new(Driver {
+    owned: BTreeSet::new(),
+    reloaded: false,
+});
 
-/// Set once the host reloaded the driver in this run. Monitors the settings
-/// have but Windows doesn't list ask for one reload only: each reload is a
-/// logged crash, and Windows stops a driver that crashes often.
-static RELOADED: AtomicBool = AtomicBool::new(false);
-
-fn driver_lock() -> MutexGuard<'static, ()> {
+fn driver_lock() -> MutexGuard<'static, Driver> {
     DRIVER.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// After the driver starts, how long no monitor must come onto the
+/// desktop by itself before the host places one, and the longest it
+/// waits for that.
+const SETTLE: Duration = Duration::from_secs(2);
+const SETTLE_AT_MOST: Duration = Duration::from_secs(10);
 
 fn failed(e: impl std::fmt::Display) -> CaptureError {
     CaptureError::Failed(e.to_string())
@@ -159,31 +197,23 @@ fn settings_dir() -> Option<PathBuf> {
 }
 
 /// Makes sure the driver offers `mode` and has its monitors, reloading it
-/// if that is needed and allowed. `own`: the monitor the caller has on the
-/// desktop now, if any (a reshape). Returns whether the driver was
-/// reloaded: every monitor is off the desktop then.
-fn prepare(mode: (u32, u32), own: Option<&str>) -> Result<bool, CaptureError> {
+/// if that is needed and allowed. `own`: the monitor the caller holds now,
+/// if any (a reshape). Returns whether the driver was reloaded: every
+/// monitor is off the desktop then.
+fn prepare(driver: &mut Driver, mode: (u32, u32), own: Option<&str>) -> Result<bool, CaptureError> {
     let dir = settings_dir().ok_or_else(|| {
         CaptureError::Unavailable("the virtual display driver isn't set up by Inkbridge".into())
     })?;
     let path = dir.join("vdd_settings.xml");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let listed = find_monitors();
-    let needs = vdd_settings::needs(
-        &text,
-        mode,
-        &render_gpu(),
-        listed.len(),
-        !RELOADED.load(Ordering::SeqCst),
-    );
+    let needs = vdd_settings::needs(&text, mode, &render_gpu(), listed.len(), !driver.reloaded);
     if !needs.reload() {
         return Ok(false);
     }
     // A reload takes every monitor away for a moment, also another
     // tablet's extra screen: never under it.
-    let busy = listed
-        .iter()
-        .any(|(device, attached)| *attached && Some(device.as_str()) != own);
+    let busy = driver.monitors(&listed, own).iter().any(|m| m.owned);
     let written = if busy {
         Err("another tablet's extra screen is on the driver".to_owned())
     } else if let Some(xml) = &needs.settings {
@@ -210,7 +240,7 @@ fn prepare(mode: (u32, u32), own: Option<&str>) -> Result<bool, CaptureError> {
          user-mode driver (MttVDD) and starts the driver again",
         needs.reason()
     );
-    RELOADED.store(true, Ordering::SeqCst);
+    driver.reloaded = true;
     command("RELOAD_DRIVER")?;
     // The old monitors may still be listed for a moment: wait for them to
     // go (at most briefly, a restart quicker than the polling is missed).
@@ -222,15 +252,41 @@ fn prepare(mode: (u32, u32), own: Option<&str>) -> Result<bool, CaptureError> {
         .settings
         .as_deref()
         .map_or_else(|| settings_count(&text), settings_count);
-    wait_for_monitors(usize::try_from(count).unwrap_or(usize::MAX));
-    // Windows may put monitors new to it on the desktop at once, and
-    // brings back those it had there.
-    for (device, attached) in find_monitors() {
-        if attached {
-            detach(&device)?;
-        }
-    }
+    // No other extra screen holds a monitor (not busy), and the caller's
+    // own went with the reload.
+    settle(driver, usize::try_from(count).unwrap_or(usize::MAX));
     Ok(true)
+}
+
+/// Waits for the driver's `count` monitors, then takes every monitor that
+/// no extra screen holds off the desktop as Windows puts it there, until
+/// none came for [`SETTLE`]. Windows may list a monitor before it arrives,
+/// puts monitors new to it on the desktop, and brings back those it had
+/// there. The log says when, so the wait can be measured.
+fn settle(driver: &Driver, count: usize) {
+    let start = Instant::now();
+    wait_for_monitors(count);
+    let mut quiet = Instant::now();
+    while quiet.elapsed() < SETTLE && start.elapsed() < SETTLE_AT_MOST {
+        let listed = find_monitors();
+        for number in strays(&driver.monitors(&listed, None), None) {
+            let Some(device) = device_of(&listed, number) else {
+                continue;
+            };
+            match detach(device) {
+                Ok(()) => {
+                    tracing::info!(
+                        "virtual display driver: took {device} off the desktop, {} ms after \
+                         the driver started",
+                        start.elapsed().as_millis()
+                    );
+                    quiet = Instant::now();
+                }
+                Err(e) => tracing::warn!("virtual display driver: {e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The graphics adapter that drives the main monitor, by name. The driver
@@ -268,17 +324,33 @@ fn display_devices() -> Vec<(DISPLAY_DEVICEW, u32)> {
     all
 }
 
-/// The driver's monitors: device name (`\\.\DISPLAYn`) and whether each is
-/// part of the desktop.
-fn find_monitors() -> Vec<(String, bool)> {
+/// One of the driver's monitors as Windows lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    /// Its device name (`\\.\DISPLAYn`).
+    device: String,
+    /// Part of the desktop.
+    attached: bool,
+}
+
+/// The driver's monitors.
+fn find_monitors() -> Vec<Listed> {
     display_devices()
         .into_iter()
         .filter(|(device, _)| wide(&device.DeviceString) == ADAPTER_NAME)
-        .map(|(device, flags)| {
-            let attached = flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0 != 0;
-            (wide(&device.DeviceName), attached)
+        .map(|(device, flags)| Listed {
+            device: wide(&device.DeviceName),
+            attached: flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0 != 0,
         })
         .collect()
+}
+
+/// The device name of monitor `number` in `listed`.
+fn device_of(listed: &[Listed], number: u32) -> Option<&str> {
+    listed
+        .iter()
+        .map(|m| m.device.as_str())
+        .find(|device| display_number(device) == Some(number))
 }
 
 /// Where monitor `device` (its NUL-terminated name) is on the desktop, if
@@ -404,22 +476,28 @@ fn detach(device: &str) -> Result<(), CaptureError> {
     Ok(())
 }
 
-/// Takes the driver's monitors off the desktop. For start-up (after a
-/// crash or restart) and the installer: a monitor belongs on the desktop
-/// only while a tablet is an extra screen.
+/// Takes the driver's monitors that no extra screen holds off the desktop.
+/// For start-up (after a crash or restart) and by hand: a monitor belongs
+/// on the desktop only while a tablet is an extra screen.
 pub fn detach_virtual_monitor() -> Result<(), CaptureError> {
-    let _driver = driver_lock();
-    for (device, attached) in find_monitors() {
-        if attached {
-            detach(&device)?;
+    let driver = driver_lock();
+    let listed = find_monitors();
+    for number in strays(&driver.monitors(&listed, None), None) {
+        if let Some(device) = device_of(&listed, number) {
+            detach(device)?;
         }
     }
     Ok(())
 }
 
-/// How many monitors the driver has (on the desktop or not).
-pub fn monitor_count() -> usize {
-    find_monitors().len()
+/// For the installer, once the driver is installed: waits for its
+/// [`MONITORS`] monitors and takes them off the desktop, also those that
+/// come a moment later.
+pub fn settle_new_monitors() {
+    settle(
+        &driver_lock(),
+        usize::try_from(MONITORS).unwrap_or(usize::MAX),
+    );
 }
 
 /// One of the driver's monitors, shaped like the tablet, for as long as it
@@ -457,10 +535,10 @@ impl WindowsVirtualDisplay {
         picture: (u32, u32),
         sharp: bool,
     ) -> Result<Self, CaptureError> {
-        let device = show(index, (width, height), None)?;
+        let (device, id) = show(index, (width, height), None)?;
         Ok(Self {
             index,
-            id: number(&device)?,
+            id,
             device,
             size: (width, height),
             picture,
@@ -476,8 +554,8 @@ impl WindowsVirtualDisplay {
         picture: (u32, u32),
     ) -> Result<(), CaptureError> {
         if self.size != (width, height) {
-            let device = show(self.index, (width, height), Some(&self.device))?;
-            self.id = number(&device)?;
+            let (device, id) = show(self.index, (width, height), Some(&self.device))?;
+            self.id = id;
             self.device = device;
             self.size = (width, height);
         }
@@ -506,50 +584,70 @@ fn number(device: &str) -> Result<u32, CaptureError> {
 
 /// Attaches a monitor of the driver with `mode` for the extra screen at
 /// `index` (adding the mode to the driver's settings first if it is new):
-/// `own` if the caller has one on the desktop, else a free one. Returns
-/// its device name.
-fn show(index: usize, mode: (u32, u32), own: Option<&str>) -> Result<String, CaptureError> {
-    let _driver = driver_lock();
+/// `own` if the caller holds one, else one no other extra screen holds.
+/// Returns its device name and number, and from then on it is held. If it
+/// fails after changing a monitor that wasn't the caller's, that monitor
+/// is taken off the desktop again.
+fn show(index: usize, mode: (u32, u32), own: Option<&str>) -> Result<(String, u32), CaptureError> {
+    let mut driver = driver_lock();
     // Right after installing, starting or reloading, the monitors take a
     // moment.
     wait_for_monitors(1);
-    let reloaded = prepare(mode, own)?;
+    let reloaded = prepare(&mut driver, mode, own)?;
     wait_for_monitors(1);
     let listed = find_monitors();
-    let device =
-        if let Some(own) = own.filter(|own| !reloaded && listed.iter().any(|(d, _)| d == own)) {
-            own.to_owned()
-        } else {
-            free_monitor(listed, index)?
-        };
+    let monitors = driver.monitors(&listed, own);
+    let device = if let Some(own) =
+        own.filter(|own| !reloaded && listed.iter().any(|m| m.device == **own))
+    {
+        own.to_owned()
+    } else {
+        free_monitor(&listed, &monitors, index)?
+    };
+    let id = number(&device)?;
+    // Monitors Windows put on the desktop by itself would take the place.
+    for number in strays(&monitors, Some(id)) {
+        if let Some(stray) = device_of(&listed, number)
+            && let Err(e) = detach(stray)
+        {
+            tracing::warn!("virtual display driver: {e}");
+        }
+    }
     let (real, virtual_) = desktop(&device);
-    set_mode(&device, mode, place(index, &real, &virtual_, mode.0))?;
-    wait_until_attached(&device)?;
-    Ok(device)
+    let shown = set_mode(&device, mode, place(index, &real, &virtual_, mode.0))
+        .and_then(|()| wait_until_attached(&device));
+    if let Err(e) = shown {
+        // The caller's own stays held until it is dropped; any other one
+        // must not stay on the desktop with nobody holding it.
+        if Some(device.as_str()) != own
+            && let Err(undo) = detach(&device)
+        {
+            tracing::warn!("virtual display driver: {undo}");
+        }
+        return Err(e);
+    }
+    if let Some(own) = own {
+        driver.owned.remove(own);
+    }
+    driver.owned.insert(device.clone());
+    Ok((device, id))
 }
 
-/// The device name of a monitor in `listed` that is off the desktop, for
-/// the extra screen at `index`.
-fn free_monitor(listed: Vec<(String, bool)>, index: usize) -> Result<String, CaptureError> {
-    let monitors: Vec<Monitor> = listed
-        .iter()
-        .filter_map(|(device, attached)| {
-            Some(Monitor {
-                number: display_number(device)?,
-                attached: *attached,
-            })
-        })
-        .collect();
-    let chosen = choose_monitor(&monitors, index).ok_or_else(|| {
+/// The device name of a monitor in `listed` that no other extra screen
+/// holds, for the extra screen at `index`.
+fn free_monitor(
+    listed: &[Listed],
+    monitors: &[Monitor],
+    index: usize,
+) -> Result<String, CaptureError> {
+    let chosen = choose_monitor(monitors, index).ok_or_else(|| {
         CaptureError::Unavailable(format!(
             "every monitor of the virtual display driver is in use ({} there, {MONITORS} wanted)",
             monitors.len()
         ))
     })?;
-    listed
-        .into_iter()
-        .map(|(device, _)| device)
-        .find(|device| display_number(device) == Some(chosen))
+    device_of(listed, chosen)
+        .map(str::to_owned)
         .ok_or_else(|| failed("the virtual monitor went away"))
 }
 
@@ -567,7 +665,7 @@ fn wait_until_attached(device: &str) -> Result<(), CaptureError> {
     loop {
         if find_monitors()
             .iter()
-            .any(|(d, attached)| d == device && *attached)
+            .any(|m| m.device == device && m.attached)
         {
             return Ok(());
         }
@@ -579,16 +677,17 @@ fn wait_until_attached(device: &str) -> Result<(), CaptureError> {
 }
 
 impl Drop for WindowsVirtualDisplay {
-    /// Takes its own monitor off the desktop, not another tablet's.
-    /// Windows moves the windows on it to the other monitors.
+    /// Takes its own monitor off the desktop, not another tablet's, and
+    /// lets it go. Windows moves the windows on it to the other monitors.
     fn drop(&mut self) {
-        let _driver = driver_lock();
+        let mut driver = driver_lock();
         let attached = find_monitors()
             .iter()
-            .any(|(d, attached)| *d == self.device && *attached);
+            .any(|m| m.device == self.device && m.attached);
         if attached && let Err(e) = detach(&self.device) {
             tracing::warn!("virtual display driver: {e}");
         }
+        driver.owned.remove(&self.device);
     }
 }
 
@@ -599,7 +698,7 @@ mod tests {
     fn attached(device: &str) -> bool {
         find_monitors()
             .iter()
-            .any(|(d, attached)| d == device && *attached)
+            .any(|m| m.device == device && m.attached)
     }
 
     /// Needs the driver installed (`--install-virtual-display`) and changes

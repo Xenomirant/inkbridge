@@ -161,21 +161,36 @@ pub fn needs(
 pub struct Monitor {
     /// Windows' number for it (`\\.\DISPLAY3` → 3).
     pub number: u32,
-    /// Part of the desktop: some tablet shows it.
+    /// Part of the desktop. Windows may put a monitor there by itself (one
+    /// new to it, after the driver starts), so this doesn't mean in use.
     pub attached: bool,
+    /// Another tablet's extra screen holds it (not the caller's own).
+    pub owned: bool,
 }
 
 /// The monitor for the extra screen at `index` (a place below
-/// [`MONITORS`]): the `index`-th by number if it is free, else the first
-/// free one. `None` when every monitor is on the desktop.
+/// [`MONITORS`]): the `index`-th by number if no other extra screen holds
+/// it, else the first one none holds, attached or not. `None` when every
+/// monitor is held.
 pub fn choose_monitor(monitors: &[Monitor], index: usize) -> Option<u32> {
     let mut sorted = monitors.to_vec();
     sorted.sort_by_key(|m| m.number);
     sorted
         .get(index)
-        .filter(|m| !m.attached)
-        .or_else(|| sorted.iter().find(|m| !m.attached))
+        .filter(|m| !m.owned)
+        .or_else(|| sorted.iter().find(|m| !m.owned))
         .map(|m| m.number)
+}
+
+/// Monitors on the desktop that no extra screen holds, besides the
+/// caller's own (`own`): Windows put them there by itself, and they go
+/// off it before a monitor is placed.
+pub fn strays(monitors: &[Monitor], own: Option<u32>) -> Vec<u32> {
+    monitors
+        .iter()
+        .filter(|m| m.attached && !m.owned && Some(m.number) != own)
+        .map(|m| m.number)
+        .collect()
 }
 
 /// Where the monitor for the extra screen at `index` goes, `width` pixels
@@ -320,27 +335,58 @@ mod tests {
         assert_eq!(count.reason(), "to go from 1 to 2 monitors");
     }
 
-    /// Each place gets its own monitor while it is free, and another free
-    /// one when it isn't; none when all are on the desktop.
+    fn monitor(number: u32, attached: bool, owned: bool) -> Monitor {
+        Monitor {
+            number,
+            attached,
+            owned,
+        }
+    }
+
+    /// Each place gets its own monitor while no other extra screen holds
+    /// it, and another one when it is held; none when all are held.
     #[test]
-    fn a_tablet_gets_a_free_monitor() {
-        let free = |number| Monitor {
-            number,
-            attached: false,
-        };
-        let taken = |number| Monitor {
-            number,
-            attached: true,
-        };
+    fn a_tablet_gets_a_monitor_nobody_holds() {
+        let free = |number| monitor(number, false, false);
+        let held = |number| monitor(number, true, true);
         assert_eq!(choose_monitor(&[free(7), free(5)], 0), Some(5));
         assert_eq!(choose_monitor(&[free(7), free(5)], 1), Some(7));
-        assert_eq!(choose_monitor(&[taken(5), free(7)], 0), Some(7));
-        assert_eq!(choose_monitor(&[taken(5), free(7)], 1), Some(7));
-        assert_eq!(choose_monitor(&[free(5), taken(7)], 1), Some(5));
-        assert_eq!(choose_monitor(&[taken(5), taken(7)], 0), None);
+        assert_eq!(choose_monitor(&[held(5), free(7)], 0), Some(7));
+        assert_eq!(choose_monitor(&[held(5), free(7)], 1), Some(7));
+        assert_eq!(choose_monitor(&[free(5), held(7)], 1), Some(5));
+        assert_eq!(choose_monitor(&[held(5), held(7)], 0), None);
         // An older install has one monitor until the driver is reloaded.
-        assert_eq!(choose_monitor(&[taken(5)], 1), None);
+        assert_eq!(choose_monitor(&[held(5)], 1), None);
         assert_eq!(choose_monitor(&[], 0), None);
+    }
+
+    /// A monitor Windows put on the desktop by itself (after the driver
+    /// started) is not in use: a tablet takes it.
+    #[test]
+    fn a_monitor_windows_attached_is_still_free() {
+        let stray = |number| monitor(number, true, false);
+        let held = |number| monitor(number, true, true);
+        assert_eq!(choose_monitor(&[held(5), stray(7)], 1), Some(7));
+        assert_eq!(choose_monitor(&[held(5), stray(7)], 0), Some(7));
+        assert_eq!(choose_monitor(&[stray(5), stray(7)], 1), Some(7));
+        // A held monitor that is off the desktop for a moment (its tablet
+        // is being reshaped) stays held.
+        assert_eq!(choose_monitor(&[monitor(5, false, true)], 0), None);
+    }
+
+    /// Monitors on the desktop that nobody holds go off it; the caller's
+    /// own, held ones and detached ones stay.
+    #[test]
+    fn strays_are_attached_monitors_nobody_holds() {
+        let all = [
+            monitor(3, true, false),
+            monitor(4, true, true),
+            monitor(5, false, false),
+            monitor(6, true, false),
+        ];
+        assert_eq!(strays(&all, None), [3, 6]);
+        assert_eq!(strays(&all, Some(6)), [3]);
+        assert_eq!(strays(&[], None), Vec::<u32>::new());
     }
 
     /// The first extra screen goes right of the computer's monitors, the

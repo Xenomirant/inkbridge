@@ -34,8 +34,8 @@ pub use vdd_settings::{
 mod windows_virtual;
 #[cfg(windows)]
 pub use windows_virtual::{
-    WindowsVirtualDisplay, detach_virtual_monitor, monitor_count as vdd_monitor_count,
-    render_gpu as vdd_render_gpu,
+    WindowsVirtualDisplay, detach_virtual_monitor, render_gpu as vdd_render_gpu,
+    settle_new_monitors as vdd_settle_new_monitors,
 };
 #[cfg(target_os = "linux")]
 mod x11;
