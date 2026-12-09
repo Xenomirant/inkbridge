@@ -629,9 +629,20 @@ after the tap. Not yet measured on the TB331FC (tap to cable with the cable paus
 connection the tablet held and closed is logged at debug level, not as a "connection not
 admitted" warning.
 
+## A tap after leaving the pad went over Wi-Fi (2026-12-09, TB331FC, Windows)
+Moving a Wi-Fi session onto the cable worked, but leaving the pad and tapping the computer again
+connected over Wi-Fi, and the computer's dials on the cable timed out for good. The tablet still had
+a UDP socket on the cable's port: the pad's `PenInput` and `InkTrail` held the ended session until
+Android's garbage collector freed them, and a quinn connection keeps its socket while any handle of
+it lives. So the computer's dials reached a listener that accepted nothing, and the tap's own
+listener couldn't bind and gave the race to Wi-Fi at once. Now the pad objects hold the session
+weakly (both apps), a session drops its endpoint when its connection closes, and listening on the
+tethering address retries while the port is being freed, as on `usbmux`. Tests:
+`a_usb_listener_frees_its_port_with_its_last_connection` (ib-transport),
+`the_pad_objects_do_not_keep_the_session` and `an_ended_session_lets_its_link_go_while_still_held`
+(ib-ffi). Two timing-dependent core tests were made robust. Confirmed on the TB331FC: both taps, before and after leaving the pad, connect over USB at once.
+
 ## Open issues
-- `client::tests::a_restored_pad_does_not_take_over` (ib-ffi) failed once in a full `cargo test`
-  run under load (2026-12-09, WSL) and passes alone: a timing-dependent test.
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
   ("Ethernet 3") is taken for the local network.
