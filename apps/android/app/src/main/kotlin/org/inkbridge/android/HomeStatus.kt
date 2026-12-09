@@ -52,10 +52,9 @@ object HomeStatus {
      * firewall may keep this tablet out, but the computer can reach the tablet once its user
      * types [code] there.
      */
-    fun tabletCode(code: String): String =
-        "No answer from the computer yet: its firewall may block this tablet.\n" +
-            "On the computer, enter this code in Inkbridge's pairing window:\n\n$code\n\n" +
-            "(or run: inkbridge-host --tablet-code $code)"
+    fun tabletCode(code: String): String = "No answer from the computer yet: its firewall may block this tablet.\n" +
+        "On the computer, enter this code in Inkbridge's pairing window:\n\n$code\n\n" +
+        "(or run: inkbridge-host --tablet-code $code)"
 
     /** Over the pad while a lost connection to [computer] is made again. */
     fun reconnecting(computer: String): String = "Connection lost. Reconnecting to $computer…"

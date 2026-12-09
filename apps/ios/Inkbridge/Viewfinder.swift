@@ -36,11 +36,11 @@ struct Viewfinder: View {
                 .fill(Color.black.opacity(0.6), style: FillStyle(eoFill: true))
                 Path { path in
                     let arm = frame.width * Self.corner
-                    for (x, dx) in [(frame.minX, arm), (frame.maxX, -arm)] {
-                        for (y, dy) in [(frame.minY, arm), (frame.maxY, -arm)] {
-                            path.move(to: CGPoint(x: x, y: y + dy))
-                            path.addLine(to: CGPoint(x: x, y: y))
-                            path.addLine(to: CGPoint(x: x + dx, y: y))
+                    for (edgeX, armX) in [(frame.minX, arm), (frame.maxX, -arm)] {
+                        for (edgeY, armY) in [(frame.minY, arm), (frame.maxY, -arm)] {
+                            path.move(to: CGPoint(x: edgeX, y: edgeY + armY))
+                            path.addLine(to: CGPoint(x: edgeX, y: edgeY))
+                            path.addLine(to: CGPoint(x: edgeX + armX, y: edgeY))
                         }
                     }
                 }
