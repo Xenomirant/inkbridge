@@ -860,6 +860,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "futures-util",
  "ib-capture",
  "ib-clock",
  "ib-encode",

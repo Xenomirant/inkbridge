@@ -52,6 +52,10 @@ pub enum Request {
     /// Unpairs tablet `which`: its number in [`Request::Paired`] (from 1),
     /// its fingerprint, or `all`.
     Forget { which: String },
+    /// Dials the tablet that shows this code because it can't reach the
+    /// computer (ADR-0017); its session or pairing then goes on as usual.
+    /// Pairing must be open for a tablet not yet paired.
+    TabletCode { code: String },
     /// Re-reads the settings and restarts the host with them.
     Reload,
     /// Stops the host.
@@ -291,6 +295,10 @@ pub async fn answer(service: &ServiceHandle, runner: Runner, request: &Request) 
             Reply::done()
         }
         Request::Paired => Reply::with(paired_views(&host.paired_devices().await)),
+        Request::TabletCode { code } => match host.dial_tablet_code(code).await {
+            Ok(()) => Reply::done(),
+            Err(e) => Reply::failed(format!("{e:#}")),
+        },
         Request::Forget { which } => match which_tablets(&host.paired_devices().await, which) {
             Ok(devices) => {
                 for d in &devices {

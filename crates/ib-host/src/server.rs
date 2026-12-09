@@ -409,6 +409,11 @@ pub struct HostConfig {
 /// later.
 pub const PAIRING_VALID: std::time::Duration = std::time::Duration::from_mins(5);
 
+/// Dials of a typed tablet code ([`Host::dial_tablet_code`]), and how long
+/// each may take.
+const TABLET_CODE_TRIES: usize = 3;
+const TABLET_CODE_DIAL: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// What the host is doing, for a user interface (the tray app).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostStatus {
@@ -718,6 +723,66 @@ impl Host {
     pub async fn close_pairing(&self) {
         *self.pairing.lock().await = None;
         self.status.send_modify(|s| s.pairing_open = false);
+    }
+
+    /// Dials the tablet whose code its user typed here (ADR-0017): the
+    /// tablet couldn't reach this computer, and listens at that address
+    /// while it waits. While pairing is open any tablet may answer (the
+    /// session then needs the pairing secret, as for a tablet that
+    /// connects here); otherwise only a paired one. The session runs as
+    /// any other.
+    pub async fn dial_tablet_code(&self, typed: &str) -> anyhow::Result<()> {
+        let addr = SocketAddr::V4(ib_protocol::tablet_code::parse(typed)?);
+        let pairing = self.pairing_secret().await.is_some();
+        let paired: Vec<ib_transport::Fingerprint> = self
+            .store
+            .lock()
+            .await
+            .devices()
+            .iter()
+            .map(|d| d.fingerprint)
+            .collect();
+        if !pairing && paired.is_empty() {
+            anyhow::bail!(
+                "pairing isn't open: show the pairing code first (inkbridge-host --pair)"
+            );
+        }
+        tracing::info!(%addr, pairing, "dialling the tablet whose code was typed");
+        let mut last = None;
+        // QUIC resends its first packet by itself; a few tries cover a
+        // tablet that is a moment late to listen.
+        for _ in 0..TABLET_CODE_TRIES {
+            let dial = async {
+                if pairing {
+                    self.endpoint.dial_unpaired(addr).await
+                } else {
+                    self.endpoint.dial(addr, paired.clone()).await
+                }
+            };
+            match tokio::time::timeout(TABLET_CODE_DIAL, dial).await {
+                Ok(Ok(conn)) => {
+                    self.dialed_tx
+                        .send(conn)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("the host is stopping"))?;
+                    return Ok(());
+                }
+                Ok(Err(e)) => last = Some(anyhow::Error::from(e)),
+                Err(_) => last = Some(anyhow::anyhow!("no answer")),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no answer")).context(format!(
+            "the tablet at {addr} didn't answer: check the code, and that the tablet still shows it"
+        )))
+    }
+
+    /// Where a tablet in session says it listens while it connects
+    /// ([`crate::links::NetworkLink`] dials it there).
+    async fn remember_addresses(&self, tablet: Owner, addrs: &[SocketAddr]) {
+        tracing::debug!(?addrs, "the tablet listens here while it connects");
+        if let Err(e) = self.store.lock().await.set_addresses(tablet, addrs) {
+            tracing::warn!("couldn't save the tablet's addresses: {e}");
+        }
     }
 
     /// The paired tablets.
@@ -1042,9 +1107,9 @@ impl Host {
                 continue;
             }
             let want = self.cable_want().await;
-            for link in links {
-                link.reach(&want, self).await;
-            }
+            // At once: a link waiting for an unanswered dial must not hold
+            // up the cable's.
+            futures_util::future::join_all(links.iter().map(|link| link.reach(&want, self))).await;
         }
     }
 
@@ -2021,6 +2086,9 @@ impl Host {
                         }
                     }
                 }
+                ControlMessage::Addresses(addrs) => {
+                    self.remember_addresses(session.owner, &addrs).await;
+                }
                 ControlMessage::RequestView(requested) => {
                     let region =
                         ib_geometry::clamp_view(session.display, requested, session.aspect);
@@ -2094,6 +2162,12 @@ impl crate::links::LinkHost for Host {
 
     fn tcp_handshake_failure(&self, from: SocketAddr) -> Option<ib_transport::HandshakeFailure> {
         self.endpoint.tcp_handshake_failure(from)
+    }
+
+    fn addresses(&self, tablet: ib_transport::Fingerprint) -> Vec<SocketAddr> {
+        self.store
+            .try_lock()
+            .map_or_else(|_| Vec::new(), |s| s.addresses(tablet))
     }
 
     fn dial<'a>(
@@ -2497,7 +2571,7 @@ mod tests {
         r.unwrap();
         in_session(&host, "Pad B").await;
 
-        let cable = ib_transport::UsbListener::bind(
+        let cable = ib_transport::TabletListener::bind(
             &a,
             "127.0.0.1:0".parse().unwrap(),
             identity.fingerprint(),
@@ -2656,7 +2730,7 @@ mod tests {
         within(join(&old, Some(offer.secret))).await.unwrap();
 
         // What usb_loop does once it finds the tethering link.
-        let listener = ib_transport::UsbListener::bind(
+        let listener = ib_transport::TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
             identity.fingerprint(),
@@ -5040,6 +5114,98 @@ mod tests {
         }
         assert_eq!(text.as_deref(), Some("paint\n"));
         assert_eq!(key, Some(ib_protocol::Key::Meta));
+    }
+
+    /// ADR-0017: a tablet that can't reach the computer shows a code; typed
+    /// here while pairing is open, the host dials the tablet, which pairs
+    /// over that connection and says where it listens. Without pairing open
+    /// and paired tablets, or with a mistyped code, nothing is dialled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_tablet_code_pairs_a_tablet_the_host_dials() {
+        let identity = Identity::generate().unwrap();
+        let config = HostConfig {
+            host_name: "Host".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            pen_features: PenFeatures::default(),
+            keyboard: false,
+            touch: false,
+            video: false,
+            max_sessions: 1,
+        };
+        let (pen, pen_rx) = std::sync::mpsc::channel();
+        std::mem::forget(pen_rx);
+        let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
+        tokio::spawn(Arc::clone(&host).run(|_| {}));
+
+        let tablet = Identity::generate().unwrap();
+        let listener = ib_transport::TabletListener::bind(
+            &tablet,
+            "127.0.0.1:0".parse().unwrap(),
+            identity.fingerprint(),
+        )
+        .unwrap();
+        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let code = ib_protocol::tablet_code::encode(at);
+        let closed = host.dial_tablet_code(&code).await.unwrap_err();
+        assert!(
+            format!("{closed:#}").contains("pairing isn't open"),
+            "{closed:#}"
+        );
+        assert!(
+            host.dial_tablet_code("K7Q4-MZP3").await.is_err(),
+            "mistyped"
+        );
+
+        let offer = host.open_pairing().await.unwrap();
+        let (dialled, accepted) = tokio::join!(host.dial_tablet_code(&code), listener.accept());
+        dialled.unwrap();
+        let conn = accepted.unwrap().unwrap();
+        let mut ctl = conn.open_control().await.unwrap();
+        let hello = ib_protocol::ClientHello {
+            version: ib_protocol::PROTOCOL_VERSION,
+            device_name: "Tablet".into(),
+            caps: Capabilities {
+                video_codecs: vec![],
+                max_width: 1920,
+                max_height: 1088,
+                max_fps: 0,
+                pen: PenFeatures::default(),
+            },
+            screen_width: 1920,
+            screen_height: 1200,
+        };
+        ib_session::client_handshake(
+            &mut ctl,
+            hello,
+            Some((offer.secret.0, "Tablet".into())),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.paired_count().await, 1);
+
+        let wifi: SocketAddr = "10.200.71.98:27841".parse().unwrap();
+        ctl.send(&ControlMessage::Addresses(vec![wifi]))
+            .await
+            .unwrap();
+        let fingerprint = tablet.fingerprint();
+        let mut remembered = Vec::new();
+        for _ in 0..100 {
+            remembered = host.store.lock().await.addresses(fingerprint);
+            if !remembered.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(remembered, [wifi]);
     }
 
     /// A code that has been on the screen too long no longer pairs.

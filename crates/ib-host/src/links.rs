@@ -13,6 +13,10 @@
 //! - [`AdbLink`] (Advanced): `adb reverse`, so a tablet with USB debugging
 //!   dials this host over the cable itself.
 //!
+//! The network is one more link ([`NetworkLink`], ADR-0017): the host dials
+//! a paired tablet at the addresses it reported, for when the tablet can't
+//! reach the host (a firewall blocks incoming connections).
+//!
 //! A new kind of cable connection is one more [`CableLink`].
 
 use std::collections::{HashMap, HashSet};
@@ -257,6 +261,10 @@ pub trait LinkHost: Send + Sync {
     /// `from` failed its handshake, if it did (asked once).
     fn tcp_handshake_failure(&self, from: SocketAddr) -> Option<HandshakeFailure>;
 
+    /// Where paired tablet `tablet` last said it listens on the network
+    /// (empty while the store is busy: the next look asks again).
+    fn addresses(&self, tablet: Fingerprint) -> Vec<SocketAddr>;
+
     /// Dials a tablet listening at `addr` (QUIC), accepting only `tablets`,
     /// and starts its session. `Ok(true)` once a session is handed over.
     fn dial<'a>(
@@ -285,12 +293,63 @@ pub trait CableLink: Send + Sync + std::fmt::Debug {
     fn hurry(&self) {}
 }
 
-/// The links every host has: tethering and `usbmuxd` need no setup.
+/// The links every host has: tethering, `usbmuxd` and the network need no
+/// setup.
 pub fn defaults() -> Vec<Arc<dyn CableLink>> {
     vec![
         Arc::new(TetherLink::default()),
         Arc::new(UsbmuxLink::new(MuxAddress::system(), UsbmuxLink::IPAD_PORT)),
+        Arc::new(NetworkLink::default()),
     ]
+}
+
+/// The network (ADR-0017): dials the paired tablets not in session at the
+/// addresses they reported. A tablet listens there only while its app
+/// connects (a tap, a scanned code, a reconnect), so most dials go
+/// unanswered: each address is dialled at most every [`BUSY_REDIAL`], all
+/// at once, whether or not sessions run. The tablet's own connection and
+/// this one race; the tablet keeps the first.
+#[derive(Debug, Default)]
+pub struct NetworkLink {
+    pace: Pace<SocketAddr>,
+}
+
+impl NetworkLink {
+    /// The tablets to dial: not those in session (an `upgrade` is for the
+    /// cable).
+    fn wanted(want: &Want) -> &[Fingerprint] {
+        match want {
+            Want::Any(all) => all,
+            Want::Busy { others, .. } => others,
+        }
+    }
+}
+
+impl CableLink for NetworkLink {
+    fn name(&self) -> &'static str {
+        "network"
+    }
+
+    fn reach<'a>(&'a self, want: &'a Want, host: &'a dyn LinkHost) -> LinkFuture<'a> {
+        Box::pin(async move {
+            let mut dials = Vec::new();
+            for &tablet in Self::wanted(want) {
+                for addr in host.addresses(tablet) {
+                    if self.pace.due(addr, true) {
+                        dials.push(async move { (addr, host.dial(addr, vec![tablet]).await) });
+                    }
+                }
+            }
+            for (addr, dialled) in futures_util::future::join_all(dials).await {
+                match dialled {
+                    Ok(true) => tracing::info!(%addr, "reached a tablet on the network"),
+                    Ok(false) => {}
+                    // Unanswered is the usual case: the app isn't connecting.
+                    Err(e) => tracing::trace!(%addr, "no tablet on the network: {e:#}"),
+                }
+            }
+        })
+    }
 }
 
 /// Android USB tethering: the tablet is this computer's gateway on the
@@ -552,6 +611,84 @@ impl CableLink for AdbLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host whose tablets report addresses and whose dials are recorded.
+    #[derive(Default)]
+    struct Dials {
+        addresses: HashMap<Fingerprint, Vec<SocketAddr>>,
+        dialled: Mutex<Vec<(SocketAddr, Vec<Fingerprint>)>>,
+    }
+
+    impl LinkHost for Dials {
+        fn tcp_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        fn tcp_handshake_failure(&self, _from: SocketAddr) -> Option<HandshakeFailure> {
+            None
+        }
+
+        fn addresses(&self, tablet: Fingerprint) -> Vec<SocketAddr> {
+            self.addresses.get(&tablet).cloned().unwrap_or_default()
+        }
+
+        fn dial<'a>(
+            &'a self,
+            addr: SocketAddr,
+            tablets: Vec<Fingerprint>,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+            self.dialled.lock().unwrap().push((addr, tablets));
+            Box::pin(async { anyhow::bail!("unanswered") })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_network_link_dials_each_tablet_at_its_addresses_paced() {
+        let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
+        let at = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        let host = Dials {
+            addresses: HashMap::from([
+                (a, vec![at("10.0.0.1:27841"), at("[2001:db8::1]:27841")]),
+                (b, vec![at("10.0.0.2:27841")]),
+            ]),
+            ..Dials::default()
+        };
+        let link = NetworkLink::default();
+        link.reach(&Want::Any(vec![a, b]), &host).await;
+        let mut dialled = host.dialled.lock().unwrap().clone();
+        dialled.sort_by_key(|(addr, _)| *addr);
+        assert_eq!(
+            dialled,
+            [
+                (at("10.0.0.1:27841"), vec![a]),
+                (at("10.0.0.2:27841"), vec![b]),
+                (at("[2001:db8::1]:27841"), vec![a]),
+            ]
+        );
+        // Unanswered addresses wait for BUSY_REDIAL before the next dial.
+        link.reach(&Want::Any(vec![a, b]), &host).await;
+        assert_eq!(host.dialled.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_network_link_leaves_tablets_in_session_alone() {
+        let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
+        let host = Dials {
+            addresses: HashMap::from([
+                (a, vec!["10.0.0.1:27841".parse().unwrap()]),
+                (b, vec!["10.0.0.2:27841".parse().unwrap()]),
+            ]),
+            ..Dials::default()
+        };
+        let want = Want::Busy {
+            others: vec![b],
+            upgrade: vec![a],
+            sessions: vec!["10.0.0.1".parse().unwrap()],
+        };
+        NetworkLink::default().reach(&want, &host).await;
+        let dialled = host.dialled.lock().unwrap().clone();
+        assert_eq!(dialled, [("10.0.0.2:27841".parse().unwrap(), vec![b])]);
+    }
 
     fn fingerprint() -> Fingerprint {
         ib_transport::Identity::generate().unwrap().fingerprint()

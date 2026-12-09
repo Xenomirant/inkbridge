@@ -32,6 +32,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 thiserror = "2"
 proptest = "1"
 tracing = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "sync", "io-util"] }
 bytes = "1"
 # QUIC with the `ring` crypto provider: aws-lc-rs would need CMake + NASM on Windows.

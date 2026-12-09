@@ -4,7 +4,7 @@
 //! It runs the host in the terminal (the default) or in the background
 //! (`--background`, what starts at login), and talks to the host that
 //! runs, whoever runs it: `--status`, `--pair`, `--stop`, `--reload`,
-//! `--list-paired`, `--forget`. `--json` makes the output machine-readable;
+//! `--list-paired`, `--forget`, `--tablet-code`. `--json` makes the output machine-readable;
 //! `--help` lists everything. Exit codes: [`OK`], [`FAILED`], [`USAGE`],
 //! [`NOT_RUNNING`].
 
@@ -52,6 +52,7 @@ enum Action {
     ListPaired,
     Forget(String),
     ListEncoders,
+    TabletCode(String),
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +186,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Args> {
                 args.command(Action::Forget(which))?;
             }
             "--list-encoders" => args.command(Action::ListEncoders)?,
+            "--tablet-code" => {
+                let code = value(&mut it, "--tablet-code needs the code the tablet shows")?;
+                args.command(Action::TabletCode(code))?;
+            }
             "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
@@ -275,6 +280,8 @@ The running host (the app's, a terminal's or the background one):
   inkbridge-host --reload             restart it with the current settings
   inkbridge-host --list-paired        the paired tablets (forgotten after 90 days unused)
   inkbridge-host --forget N|FP|all    unpair tablet N of --list-paired (or by fingerprint)
+  inkbridge-host --tablet-code CODE   connect to the tablet showing CODE (it can't reach this computer);
+                                      a tablet not yet paired needs --pair open first
 
 Settings (settings.json, shared with the app; a running host takes them at once):
   inkbridge-host --settings           show them
@@ -420,6 +427,7 @@ async fn run(args: Args) -> u8 {
         Action::ListPaired => list_paired(json).await,
         Action::Forget(which) => forget(&which, json).await,
         Action::ListEncoders => Ok(list_encoders(json)),
+        Action::TabletCode(code) => tablet_code(&code, json).await,
     };
     result.unwrap_or_else(|e| {
         if json {
@@ -1038,6 +1046,36 @@ async fn forget(which: &str, json: bool) -> anyhow::Result<u8> {
     Ok(OK)
 }
 
+/// Has the running host dial the tablet showing `code`.
+async fn tablet_code(code: &str, json: bool) -> anyhow::Result<u8> {
+    ib_protocol::tablet_code::parse(code).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let reply = match ask(Request::TabletCode {
+        code: code.to_owned(),
+    })
+    .await
+    {
+        Ok(reply) => reply,
+        Err(SendError::NotRunning) => {
+            output(
+                json,
+                &json!({ "ok": false, "error": "not running" }),
+                || {
+                    "Inkbridge isn't running: start it (inkbridge-host --start), then show a pairing code \
+                 (--pair --no-wait) for a new tablet."
+                    .into()
+                },
+            );
+            return Ok(NOT_RUNNING);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    reply.into_data::<serde_json::Value>()?;
+    output(json, &json!({ "ok": true }), || {
+        "Connected to the tablet: it pairs or starts its session now.".to_owned()
+    });
+    Ok(OK)
+}
+
 fn list_encoders(json: bool) -> u8 {
     if json {
         let list: Vec<_> = crate::video::encoders()
@@ -1150,6 +1188,10 @@ mod tests {
         assert_eq!(
             parsed(&["--forget", "2"]).unwrap().action,
             Action::Forget("2".into())
+        );
+        assert_eq!(
+            parsed(&["--tablet-code", "K7Q4-MZP2"]).unwrap().action,
+            Action::TabletCode("K7Q4-MZP2".into())
         );
         let set = parsed(&["--set", "adb=true", "--set", "max_tablets = 3"]).unwrap();
         assert_eq!(set.action, Action::Set);
