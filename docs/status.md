@@ -696,6 +696,26 @@ virtual display driver showed up as a second "RTX 5060" adapter in DXGI; it is n
 it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus 38–39 ms on the iGPU, encode
 5 versus 11 ms. Still to see: the desktop app's new menu on screen.
 
+## Capture after leaving the extra screen (Windows, 2026-12-08)
+Seen twice in a live session: a tablet that left its extra screen for the main display kept the
+extra screen's last frame, frozen, while the pen worked on the main display. The host log said
+`video pipeline stopped: screen capture unavailable: ItemConvertFailed` about 0.7 s after the
+switch. Leaving the extra screen takes the virtual monitor off the desktop, and Windows is still
+reconfiguring when capture of the main display starts. The monitor is found (the capture backend
+looks it up again at every start, so nothing stale is used), but Windows refuses to make a
+capture item for it (`CreateForMonitor` in windows-capture). The video thread gave up on that first
+error, and nothing restarted it: choosing the display again did nothing because both apps
+never sent a choice of the display already shown. A new session worked.
+- The video pipeline now tries to start capture 8 times, 250 ms apart (about 1.75 s), logging each
+  failure, before it reports the screen-capture problem, and for at most 2 s when each try is slow.
+  Only an unavailable screen is retried; a missing permission or another failure is not.
+- A session whose pipeline stopped this way tries again when the displays change, as one without
+  a picture did.
+- Both apps send the choice of the display already shown too (the ink is cleared only for another
+  display). The host restarts the picture for it, so choosing the display again retries capture.
+- Tried live 2026-12-09 (HP OMEN Slim 16, Samsung SM-X610): six display switches, the picture back
+  each time in 0.5-0.7 s.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
