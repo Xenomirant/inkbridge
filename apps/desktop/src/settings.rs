@@ -15,6 +15,9 @@ pub struct Settings {
     /// How many tablets at once while `several_tablets` is on. Not in the
     /// window: edited here.
     pub max_tablets: usize,
+    /// Advanced: the video encoder (a GPU, or the CPU) by its id from
+    /// `inkbridge-host --list-encoders`; `None` chooses automatically.
+    pub encoder: Option<String>,
 }
 
 impl Default for Settings {
@@ -23,6 +26,7 @@ impl Default for Settings {
             adb: false,
             several_tablets: false,
             max_tablets: ib_host::service::DEFAULT_MAX_TABLETS,
+            encoder: None,
         }
     }
 }

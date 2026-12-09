@@ -168,6 +168,12 @@ async function loadAdvanced() {
   $("autostart").checked = a.autostart;
   $("adb").checked = a.adb;
   $("several-tablets").checked = a.several_tablets;
+  const enc = $("encoder");
+  enc.replaceChildren();
+  const auto = new Option("Automatic (recommended)", "auto");
+  enc.add(auto);
+  for (const e of a.encoders) enc.add(new Option(e.label, e.id));
+  enc.value = a.encoders.some((e) => e.id === a.encoder) ? a.encoder : "auto";
   const win = a.os === "windows";
   $("extra-screen-win").hidden = !win;
   $("extra-screen-mac").hidden = !(a.os === "macos" && a.extra_screen_installed);
@@ -215,6 +221,19 @@ $("several-tablets").onchange = async (e) => {
     $("advanced-note").textContent = e.target.checked
       ? "Several tablets at once is on. Open Inkbridge on each tablet."
       : "One tablet at a time: a tablet you open takes over from the other.";
+  } catch (err) {
+    $("advanced-note").textContent = String(err);
+  }
+  loadAdvanced();
+};
+$("encoder").onchange = async (e) => {
+  $("advanced-note").textContent = "Restarting Inkbridge…";
+  try {
+    const id = e.target.value === "auto" ? null : e.target.value;
+    await invoke("set_encoder", { id });
+    $("advanced-note").textContent = id
+      ? "Tablets now use " + e.target.selectedOptions[0].text + "."
+      : "Tablets now use the automatic choice.";
   } catch (err) {
     $("advanced-note").textContent = String(err);
   }

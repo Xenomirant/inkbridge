@@ -57,6 +57,10 @@ button {
   border-radius: 10px; padding: 7px 14px; margin-top: 10px; cursor: pointer;
 }
 button:hover { border-color: var(--accent); }
+select {
+  font: inherit; color: var(--text); background: var(--bg, transparent); border: 1px solid var(--outline);
+  border-radius: 10px; padding: 7px 10px; margin-top: 10px; max-width: 100%;
+}
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 button.link { border: none; padding: 4px 0; margin: 0; color: var(--muted); }
 button.link:hover { color: var(--warn); }

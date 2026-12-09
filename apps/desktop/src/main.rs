@@ -202,6 +202,36 @@ struct AdvancedView {
     os: &'static str,
     /// Windows: whether the virtual display driver is installed.
     extra_screen_installed: bool,
+    /// The video encoder chosen, `None` for automatic.
+    encoder: Option<String>,
+    /// The encoders to choose from, hardware first.
+    encoders: Vec<EncoderView>,
+}
+
+/// A video encoder as the window lists it.
+#[derive(Debug, Clone, Serialize)]
+struct EncoderView {
+    id: String,
+    /// For people, the device and whether it is hardware.
+    label: String,
+}
+
+fn encoder_views() -> Vec<EncoderView> {
+    ib_host::video::encoders()
+        .into_iter()
+        .map(|e| EncoderView {
+            label: format!(
+                "{} ({})",
+                e.device.name,
+                if e.device.hardware {
+                    "hardware"
+                } else {
+                    "software"
+                }
+            ),
+            id: e.device.id,
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -214,6 +244,8 @@ fn advanced(app: AppHandle) -> AdvancedView {
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         os: std::env::consts::OS,
         extra_screen_installed: ib_host::platform::extend_supported(),
+        encoder: settings.encoder,
+        encoders: encoder_views(),
     }
 }
 
@@ -251,6 +283,16 @@ async fn set_adb(app: AppHandle, enabled: bool) -> Result<(), String> {
 async fn set_several_tablets(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut s = settings::load();
     s.several_tablets = enabled;
+    settings::save(&s).map_err(|e| e.to_string())?;
+    restart_service(&app)
+}
+
+/// Chooses the video encoder (`None`: automatic); the host restarts to
+/// apply it (the tablets connected now connect again).
+#[tauri::command]
+async fn set_encoder(app: AppHandle, id: Option<String>) -> Result<(), String> {
+    let mut s = settings::load();
+    s.encoder = id.filter(|id| id != "auto");
     settings::save(&s).map_err(|e| e.to_string())?;
     restart_service(&app)
 }
@@ -349,6 +391,7 @@ fn options_from(settings: &settings::Settings) -> ServiceOptions {
         adb: settings.adb,
         several_tablets: settings.several_tablets,
         max_tablets: settings.max_tablets,
+        encoder: settings.encoder.clone(),
         runner: Runner::App,
         ..ServiceOptions::default()
     }
@@ -724,6 +767,7 @@ fn main() {
             set_autostart,
             set_adb,
             set_several_tablets,
+            set_encoder,
             install_extra_screen,
             remove_extra_screen,
             fix_usb_routing,
@@ -847,6 +891,18 @@ mod tests {
             ..settings::Settings::default()
         });
         assert_eq!(on.max_sessions(), 2);
+    }
+
+    /// The chosen encoder reaches the host; none is automatic.
+    #[test]
+    fn the_chosen_encoder_reaches_the_host() {
+        assert_eq!(options_from(&settings::Settings::default()).encoder, None);
+        let chosen = options_from(&settings::Settings {
+            encoder: Some("pci-8086-7d67".into()),
+            ..settings::Settings::default()
+        });
+        assert_eq!(chosen.encoder.as_deref(), Some("pci-8086-7d67"));
+        assert!(encoder_views().iter().any(|e| e.id == "cpu"));
     }
 
     /// Exiting waits for the host to stop, but not forever.
