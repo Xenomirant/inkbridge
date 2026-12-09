@@ -14,6 +14,7 @@ use ib_inject::{FakePenSink, KeySink, PenSink, PointerSink};
 use ib_session::PairingStore;
 use ib_transport::PairingOffer;
 
+use crate::leftovers::{self, LeftoverScreens};
 use crate::pen_thread::{self, PenInput, SinkFactory};
 use crate::problems::{Problems, Runner};
 use crate::{Host, HostConfig, HostStatus, platform, storage};
@@ -48,6 +49,9 @@ pub struct ServiceOptions {
     /// Advanced: the encode device to use ([`crate::video::encoders`]);
     /// `None` chooses automatically (hardware, the capture GPU's first).
     pub encoder: Option<String>,
+    /// Extra screens a crashed host left on the desktop. Tests pass
+    /// [`LeftoverScreens::Leave`]: they must never change the displays.
+    pub leftover_screens: LeftoverScreens,
 }
 
 /// Tablets at once while "Several tablets at once" is on, unless set.
@@ -77,6 +81,7 @@ impl Default for ServiceOptions {
             several_tablets: false,
             max_tablets: DEFAULT_MAX_TABLETS,
             encoder: None,
+            leftover_screens: LeftoverScreens::default(),
         }
     }
 }
@@ -141,12 +146,7 @@ impl Service {
         crate::video::choose_encoder(options.encoder.clone());
         // After a crash or restart the driver's monitor may be left on the
         // desktop; it belongs there only while a tablet is an extra screen.
-        #[cfg(windows)]
-        if !platform::extend_by_default()
-            && let Err(e) = ib_capture::detach_virtual_monitor()
-        {
-            tracing::warn!("virtual display: {e}");
-        }
+        leftovers::at_startup(options.leftover_screens, platform::extend_by_default());
 
         let dir = options
             .config_dir
@@ -454,6 +454,7 @@ mod tests {
             port: 0,
             fake_sink: true,
             config_dir: Some(dir.clone()),
+            leftover_screens: LeftoverScreens::Leave,
             ..ServiceOptions::default()
         })
         .unwrap();
@@ -486,6 +487,7 @@ mod tests {
             port,
             fake_sink: true,
             config_dir: Some(dir.clone()),
+            leftover_screens: LeftoverScreens::Leave,
             ..ServiceOptions::default()
         };
         let first = Service::start(&options(0)).unwrap();
