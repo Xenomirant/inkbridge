@@ -237,6 +237,19 @@ Still to do for M4:
 Checked on Windows: start, window, pairing list, resizing. To do: installers (M6), macOS and Linux
 runs, the tablet's display choice and keyboard state in the window, a first-run guide.
 
+## The computer dials the tablet (ADR-0017, 2026-12-09)
+On the campus network the PC's firewall blocks incoming connections (silent Block rules for the
+installed programs on a domain network), so the tablet couldn't reach the host over Wi-Fi. Now
+the computer dials the tablet: at the addresses each paired tablet reports in its sessions
+(protocol 0.8), and, for a first pairing or a changed address, at a short code the tablet shows
+after 3 s without an answer, typed in the app's pairing section or with `--tablet-code`. The QR
+scanner on Android and the iPad got a frame to aim into.
+- Checked on the PC with the TB331FC, firewall blocking: paired over Wi-Fi with the typed code
+  (the host's dial took 180 ms), then a tap connected without a code in about a second, and after
+  a host restart the tablet came back by itself.
+- To do: discovery (mDNS with a keyed tag) for a changed address on a flat network, the iPad on
+  the device, and the security review (ADR-0017).
+
 ## Headless host and agent setup (ADR-0016, 2026-12-09)
 One host per user, whoever runs it (the app, a terminal, the background host), with a local
 control endpoint (`ib_host::control`: a named pipe on Windows, a Unix socket elsewhere; binding it
@@ -695,9 +708,13 @@ it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus
   are still in the pipeline; the tablet drops its preview stretch on `SetRegion`, so those frames
   show at the new scale for a moment. Fix when confirmed: each `VideoChunk` names the region it
   shows (a protocol minor version), and the tablet switches the layout with the first such frame.
-- Windows, Media Foundation: "hardware encoder produced no output in time" about once in three
-  hours on the RTX 5060 (three times in a few minutes on the Intel iGPU with the iPad); the host
-  reopens the encoder within 120 ms and the picture carries on.
+- Windows, Media Foundation, under GPU load from another process: the encoder slows to 50-90 ms a
+  frame (median 65 ms with a WebGL page holding the RTX 5060 at 100%), about 15 fps with that much
+  more delay. Until 2026-12-09 the host took any frame over 50 ms for a stuck encoder and reopened
+  it (8 times in 7 s under that load, about 100 ms without a picture plus a keyframe each time; the
+  rare "no output in time" seen before was most likely this). Now it waits up to 500 ms: 0 reopens
+  in 60 s under the same load. Still to try: a higher GPU priority for the host's own work
+  (`IDXGIDevice::SetGPUThreadPriority`), if Windows grants it without admin rights.
 - Wi-Fi stalls: on the campus network the link pauses for 100-230 ms every 5-10 s and loses 14-40
   packets in a burst (host log, `RUST_LOG=info,ib_host::server=debug`, "video link" lines). The
   picture freezes for that long. QUIC used to buffer up to 10 MB of video unseen during a pause and
