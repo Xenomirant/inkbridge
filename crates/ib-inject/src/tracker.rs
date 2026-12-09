@@ -32,6 +32,7 @@ impl Step {
 }
 
 /// What came of handing steps to the OS one by one, see [`inject_steps`].
+#[cfg(any(windows, test))] // only the Windows sink injects step by step
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Injected<E> {
     /// Steps the OS took, from the first.
@@ -46,6 +47,7 @@ pub struct Injected<E> {
 
 /// Hands `steps` to the OS with `inject`, stopping at the first one it
 /// rejects. `was_touching` is whether its pen touched before them.
+#[cfg(any(windows, test))]
 pub fn inject_steps<E>(
     was_touching: bool,
     steps: &[Step],

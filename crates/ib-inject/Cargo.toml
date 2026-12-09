@@ -13,7 +13,6 @@ publish.workspace = true
 ib-protocol.workspace = true
 ib-geometry.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [features]
 # Linux Wayland pointer fallback through the RemoteDesktop portal.
@@ -28,6 +27,7 @@ objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
