@@ -237,6 +237,25 @@ Still to do for M4:
 Checked on Windows: start, window, pairing list, resizing. To do: installers (M6), macOS and Linux
 runs, the tablet's display choice and keyboard state in the window, a first-run guide.
 
+## Headless host and agent setup (ADR-0016, 2026-12-09)
+One host per user, whoever runs it (the app, a terminal, the background host), with a local
+control endpoint (`ib_host::control`: a named pipe on Windows, a Unix socket elsewhere; binding it
+is the single-instance check). `inkbridge-host` gained `--background`, `--start`, `--stop`,
+`--restart`, `--reload`, `--status`, `--pair [--no-wait]` through the running host,
+`--settings`/`--set KEY=VALUE` (the shared `settings.json`, `ib_host::settings`),
+`--install-service`/`--remove-service` (`ib_host::autostart`: HKCU Run key, LaunchAgent, systemd user
+unit or XDG autostart) and `--json` on all of them; documented exit codes; `inkbridge-hostw.exe`
+(Windows, no console). The desktop app shares the settings and log, serves the endpoint and takes
+over from a background host. Guide: `docs/agents.md`.
+- Checked on Windows (2026-12-09): install-service (Run key, `inkbridge-hostw --background`, no
+  window), status/pair/set/reload/stop through it, a second background host leaving, an iPad
+  connecting to the background host. Found and fixed there: the background host inherited the
+  caller's output pipe (a shell capturing `--start` waited forever), and a restart for new
+  settings moved the host to another port (stopping now waits until the port is free).
+- Checked on Linux (WSL, fake pen): the same commands against a terminal and a background host.
+- To check: the LaunchAgent on the Mac, the systemd unit on a Linux desktop, the app taking over
+  on macOS/Linux.
+
 ## In progress — iPad client (M4)
 `apps/ios` (Swift, XcodeGen project; the Rust core as an XCFramework, `apps/ios/build-core.sh`).
 Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:

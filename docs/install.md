@@ -15,6 +15,9 @@ You need two things: **Inkbridge on the computer** and **the Inkbridge app on th
    **More info**, then **Run anyway**.
 3. At the first connection, Windows Firewall asks about Inkbridge: allow it on **private networks**.
 
+The installer also puts the command-line host, `inkbridge-host`, beside the app and on your PATH
+(in terminals opened afterwards). For a silent install add `/S`.
+
 The tablet as an extra screen needs a display driver: **Advanced → Install the driver…** in the
 Inkbridge window (asks for administrator rights once). It gives two tablets an extra screen each.
 A driver installed by an older Inkbridge is moved to two screens by the first extra screen after
@@ -65,6 +68,13 @@ ID: see [apps/ios/README.md](../apps/ios/README.md).
 1. In Inkbridge on the computer, click **Pair a tablet**. A QR code appears.
 2. In the app on the tablet, tap **Pair with a computer** and scan it.
 3. Draw. Next time, tap the computer in the tablet's list.
+
+## Without the window: the command line, agents, start at login
+Everything above also works from a terminal, and Inkbridge can run in the background from login
+with no window at all: `inkbridge-host --install-service`, then `inkbridge-host --pair`. The
+commands print JSON with `--json`, so a script or an AI agent can set Inkbridge up for you. See
+[agents.md](agents.md). The app and the command line share settings and pairings, and only one of
+them runs at a time: opening the app takes over from the background host.
 
 ## Wi-Fi or USB cable
 Wi-Fi works when the computer and the tablet are on the same network. A USB cable gives a steadier

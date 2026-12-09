@@ -50,6 +50,10 @@ Alpha builds for testing are on the [Releases page](https://github.com/Xenomiran
 3. Draw. Next time, tap the computer in the app; with the USB cable and USB tethering on, the
    tablet connects by itself.
 
+No window needed: `inkbridge-host --install-service` runs Inkbridge in the background from login,
+and `inkbridge-host --pair --json` pairs a tablet. Every command has JSON output, so scripts and AI
+agents can set it up: [docs/agents.md](docs/agents.md).
+
 ## Building
 Needs Rust (the version is pinned in `rust-toolchain.toml`); the tablet app also needs the Android
 SDK, NDK and `cargo-ndk`.

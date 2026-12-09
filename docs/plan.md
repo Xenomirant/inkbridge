@@ -119,17 +119,24 @@ app are in; a v0.1.1 release is drafted on GitHub. The order from here:
    `--encoder` and the desktop app's Advanced choice, capture on the chosen adapter on Windows (done
    2026-12-09, checked with the Intel iGPU; measured in `docs/latency.md`: the RTX 12–13 ms faster).
    Hardware stays the default.
-3. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
+3. **The app and the command line for agents (ADR-0016, asked 2026-12-09).** One host per user
+   with a local control endpoint; `inkbridge-host --background`, `--install-service` (start at
+   login without a window on all three OSes), `--status`/`--pair`/`--set`/`--stop` reaching the
+   running host, `--json` everywhere; shared settings; the Windows installer with the CLI beside
+   the app and on PATH; `docs/agents.md`. Then: check the LaunchAgent on the Mac and the systemd
+   unit on a Linux desktop; pasting a pairing code in the Android app (agents can relay text, not
+   only a QR code).
+4. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
    long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide (done
    2026-12-09), and the latency table (`docs/latency.md`: Windows over Wi-Fi).
-4. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
+5. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
    refactors: real touch through uinput and the portal, two sessions, the extra screen; the iPad over
    `usbmuxd`; then NVENC on Linux (ADR-0015 step 3).
-5. **Desktop app.** The tablet's display choice and keyboard state in the window, a first-run guide,
+6. **Desktop app.** The tablet's display choice and keyboard state in the window, a first-run guide,
    the encoder/GPU view; macOS and Linux runs.
-6. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–5 have no blockers:
+7. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–6 have no blockers:
    per-user installers, the macOS permission guide, troubleshooting notes, a security review.
-7. **Handwriting (M5)**, then the rest of M6.
+8. **Handwriting (M5)**, then the rest of M6.
 
 Later, not scheduled: HEVC/AV1 (when a tablet and encoder pair benefits), V4L2 encoders for ARM
 Linux boards, `cargo-fuzz` and criterion benchmarks (from the engineering practices).
