@@ -826,7 +826,13 @@ pub(crate) async fn listen_network(
     let any = std::net::Ipv4Addr::UNSPECIFIED;
     let listener = TabletListener::bind(identity, (any, ib_protocol::TABLET_PORT).into(), host)
         .or_else(|_| TabletListener::bind(identity, (any, 0).into(), host))
-        .map_err(InkbridgeError::connection)?;
+        .map_err(InkbridgeError::connection)?
+        // Bound to every interface, it takes the computer only on the local
+        // network: not on mobile data or a VPN (ADR-0017, security).
+        .only_at(|ip| match ip {
+            std::net::IpAddr::V4(v4) => local_network_now().contains(&v4),
+            std::net::IpAddr::V6(_) => false,
+        });
     let port = listener
         .local_addr()
         .map_err(InkbridgeError::connection)?
@@ -855,7 +861,12 @@ pub(crate) async fn listen_network(
         }
     };
     match accepted {
-        Some(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
+        Some(Some(Ok(c))) => {
+            // Kept for the session (the connection shares its socket), it
+            // takes nobody else in.
+            listener.stop_accepting();
+            Ok((KeepAlive::Usb(listener), c))
+        }
         Some(Some(Err(e))) => Err(InkbridgeError::connection(e)),
         Some(None) | None => Err(InkbridgeError::no_cable()),
     }

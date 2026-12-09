@@ -388,11 +388,33 @@ impl ClientEndpoint {
 /// Tablet side: waits for the computer to dial in, over the USB tethering
 /// link (bound to that interface's address) or the network while the
 /// tablet connects (ADR-0017). Accepts only that computer's certificate.
-#[derive(Debug)]
 pub struct TabletListener {
     endpoint: quinn::Endpoint,
     host: Fingerprint,
+    /// The local addresses connections may arrive at, see [`Self::only_at`].
+    local: Option<LocalFilter>,
 }
+
+type LocalFilter = Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync>;
+
+impl std::fmt::Debug for TabletListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabletListener")
+            .field("endpoint", &self.endpoint)
+            .field("host", &self.host)
+            .field("local", &self.local.is_some())
+            .finish()
+    }
+}
+
+/// Handshakes a tablet's listener runs at once: anyone on the network can
+/// start one, and a stranger's must not hold up the computer's (ADR-0017).
+const LISTENER_HANDSHAKES: usize = 4;
+
+/// Connections a tablet's listener keeps waiting beyond those, and the
+/// bytes it keeps for them: a flood costs it little.
+const LISTENER_QUEUE: usize = 16;
+const LISTENER_QUEUE_BYTES: u64 = 256 * 1024;
 
 impl TabletListener {
     pub fn bind(
@@ -404,25 +426,74 @@ impl TabletListener {
             expected: host,
             provider: provider(),
         });
-        let cfg = server_config(identity, verifier)?;
+        let mut cfg = server_config(identity, verifier)?;
+        cfg.max_incoming(LISTENER_QUEUE)
+            .incoming_buffer_size(LISTENER_QUEUE_BYTES / 4)
+            .incoming_buffer_size_total(LISTENER_QUEUE_BYTES);
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(cfg),
             bind_udp(addr)?,
             Arc::new(quinn::TokioRuntime),
         )?;
-        Ok(Self { endpoint, host })
+        Ok(Self {
+            endpoint,
+            host,
+            local: None,
+        })
+    }
+
+    /// Takes connections only at the local addresses `local` accepts (the
+    /// local network, for a listener bound to every interface). The check
+    /// runs per connection, so it follows the tablet across networks.
+    /// Where the OS doesn't tell the address a connection came to, it is
+    /// taken.
+    #[must_use]
+    pub fn only_at(
+        mut self,
+        local: impl Fn(std::net::IpAddr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.local = Some(Arc::new(local));
+        self
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Waits for the computer. `None` once closed.
+    /// Takes no more connections; those already in go on. For a listener
+    /// anyone on the network can reach, once the computer is in.
+    pub fn stop_accepting(&self) {
+        self.endpoint.set_server_config(None);
+    }
+
+    /// Waits for the computer, its certificate checked. Connections that
+    /// fail their handshake (anyone else on the network) are skipped, and
+    /// run side by side so none holds up the computer's. `None` once
+    /// closed.
     pub async fn accept(&self) -> Option<Result<Connection, TransportError>> {
-        let incoming = self.endpoint.accept().await?;
-        let host = self.host;
-        Some(async move { Ok(Connection::quic(incoming.await?, host)) }.await)
+        let mut handshakes = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                incoming = self.endpoint.accept(), if handshakes.len() < LISTENER_HANDSHAKES => {
+                    let incoming = incoming?;
+                    let elsewhere = match (&self.local, incoming.local_ip()) {
+                        (Some(ok), Some(ip)) => !ok(ip.to_canonical()),
+                        _ => false,
+                    };
+                    if elsewhere {
+                        incoming.ignore();
+                        continue;
+                    }
+                    handshakes.spawn(async move { incoming.await });
+                }
+                Some(done) = handshakes.join_next() => match done {
+                    Ok(Ok(conn)) => return Some(Ok(Connection::quic(conn, self.host))),
+                    Ok(Err(e)) => tracing::debug!("a connection to the tablet failed: {e}"),
+                    Err(e) => tracing::debug!("a handshake stopped: {e}"),
+                },
+            }
+        }
     }
 }
 
@@ -687,6 +758,82 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} at {at}"))
         }
+    }
+
+    /// Anyone on the network can reach a tablet's listener (ADR-0017): a
+    /// stranger's connection fails and is skipped, and doesn't hold up the
+    /// computer's. Once the computer is in and the listener stops
+    /// accepting, nobody else gets in.
+    #[tokio::test]
+    async fn a_strangers_connection_doesnt_end_the_tablets_wait() {
+        let (tablet, computer, stranger) = (
+            Identity::generate().unwrap(),
+            Identity::generate().unwrap(),
+            Identity::generate().unwrap(),
+        );
+        let listener = TabletListener::bind(
+            &tablet,
+            "127.0.0.1:0".parse().unwrap(),
+            computer.fingerprint(),
+        )
+        .unwrap();
+        let at = listener.local_addr().unwrap();
+        let accepting = listener.accept();
+        tokio::pin!(accepting);
+        let other = HostEndpoint::bind(&stranger, "127.0.0.1:0".parse().unwrap()).unwrap();
+        // In TLS 1.3 the stranger's side may finish first; the tablet then
+        // closes the connection.
+        tokio::select! {
+            r = other.dial(at, vec![tablet.fingerprint()]) => {
+                if let Ok(conn) = r {
+                    tokio::select! {
+                        () = within(conn.closed()) => {}
+                        _ = &mut accepting => panic!("the stranger got in"),
+                    }
+                }
+            }
+            _ = &mut accepting => panic!("the stranger got in"),
+        }
+
+        let host = HostEndpoint::bind(&computer, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let (dialled, accepted) = tokio::join!(
+            within(host.dial(at, vec![tablet.fingerprint()])),
+            within(&mut accepting)
+        );
+        let (_dialled, _accepted) = (dialled.unwrap(), accepted.unwrap().unwrap());
+        listener.stop_accepting();
+
+        let late = HostEndpoint::bind(&computer, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let again = tokio::time::timeout(
+            Duration::from_secs(2),
+            late.dial(at, vec![tablet.fingerprint()]),
+        )
+        .await;
+        assert!(
+            !matches!(again, Ok(Ok(_))),
+            "the listener takes no more connections"
+        );
+    }
+
+    /// A listener on every interface takes connections only at the
+    /// addresses it is told are the local network.
+    #[tokio::test]
+    async fn a_listener_ignores_connections_at_other_addresses() {
+        let (tablet, computer) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let listener = TabletListener::bind(
+            &tablet,
+            "127.0.0.1:0".parse().unwrap(),
+            computer.fingerprint(),
+        )
+        .unwrap()
+        .only_at(|ip| !ip.is_loopback());
+        let at = listener.local_addr().unwrap();
+        let host = HostEndpoint::bind(&computer, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let ignored = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(host.dial(at, vec![tablet.fingerprint()]), listener.accept())
+        })
+        .await;
+        assert!(ignored.is_err(), "taken at an address not on the list");
     }
 
     /// A tablet's USB listener frees its port once the listener and every
@@ -1001,14 +1148,12 @@ mod tests {
                 "no session may run with a rejected computer"
             );
         }
-        let tablet_side = tokio::time::timeout(Duration::from_secs(5), accepted)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            tablet_side,
-            Some(false),
-            "tablet must reject a computer it isn't paired with"
+        // The tablet skips that connection and keeps waiting for its own
+        // computer (ADR-0017: anyone on the network can try).
+        let tablet_side = tokio::time::timeout(Duration::from_secs(2), accepted).await;
+        assert!(
+            tablet_side.is_err(),
+            "tablet must not take a computer it isn't paired with: {tablet_side:?}"
         );
     }
 
