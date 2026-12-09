@@ -5,8 +5,15 @@
 //! that hasn't connected for [`FORGET_AFTER`] is dropped and has to scan
 //! the QR code again. Lines from before last-use dates (`<fingerprint>
 //! <name>`) count as used when they are loaded.
+//!
+//! Beside it, [`ADDRESSES_FILE`]: where each paired tablet listens on the
+//! network while it connects, as it last said (ADR-0017), one
+//! `<fingerprint hex> <address> <address>...` per line. Kept apart so an
+//! older host reading the folder sees the store it knows.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,10 +37,57 @@ impl PairedDevice {
     }
 }
 
+/// The file of tablets' addresses, beside the store's.
+pub const ADDRESSES_FILE: &str = "tablet-addresses.txt";
+
+/// Most addresses kept per tablet.
+pub const MAX_TABLET_ADDRESSES: usize = ib_protocol::MAX_ADDRESSES;
+
 #[derive(Debug, Default)]
 pub struct PairingStore {
     devices: Vec<PairedDevice>,
+    addresses: HashMap<Fingerprint, Vec<SocketAddr>>,
     path: Option<PathBuf>,
+}
+
+/// Whether the computer could dial a tablet at `addr`: a unicast address
+/// with a port, not this machine's loopback nor a link-local one (which
+/// needs the interface it was seen on).
+fn dialable(addr: &SocketAddr) -> bool {
+    let ip = addr.ip();
+    let link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    addr.port() != 0
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !link_local
+}
+
+/// The addresses a tablet reported that are kept: dialable, no repeats,
+/// at most [`MAX_TABLET_ADDRESSES`].
+pub fn kept_addresses(reported: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut kept: Vec<SocketAddr> = Vec::new();
+    for a in reported.iter().filter(|a| dialable(a)) {
+        if !kept.contains(a) && kept.len() < MAX_TABLET_ADDRESSES {
+            kept.push(*a);
+        }
+    }
+    kept
+}
+
+fn parse_addresses(text: &str) -> HashMap<Fingerprint, Vec<SocketAddr>> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let fp = Fingerprint::from_hex(words.next()?)?;
+            let addrs: Vec<SocketAddr> = words.filter_map(|w| w.parse().ok()).collect();
+            Some((fp, kept_addresses(&addrs)))
+        })
+        .filter(|(_, a)| !a.is_empty())
+        .collect()
 }
 
 /// Unix seconds now.
@@ -84,10 +138,19 @@ impl PairingStore {
                 .is_some_and(|(_, rest)| !rest.starts_with('@'))
         });
         let devices: Vec<PairedDevice> = all.into_iter().filter(|d| !d.expired(now)).collect();
+        let mut addresses = parse_addresses(
+            &std::fs::read_to_string(path.with_file_name(ADDRESSES_FILE)).unwrap_or_default(),
+        );
+        let known = addresses.len();
+        addresses.retain(|fp, _| devices.iter().any(|d| d.fingerprint == *fp));
         let store = Self {
             devices,
+            addresses,
             path: Some(path.to_owned()),
         };
+        if store.addresses.len() < known {
+            store.save_addresses()?;
+        }
         if store.devices.len() < count {
             tracing::info!(
                 forgotten = count - store.devices.len(),
@@ -155,13 +218,76 @@ impl PairingStore {
 
     pub fn remove(&mut self, fingerprint: Fingerprint) -> std::io::Result<()> {
         self.devices.retain(|d| d.fingerprint != fingerprint);
+        if self.addresses.remove(&fingerprint).is_some() {
+            self.save_addresses()?;
+        }
         self.save()
     }
 
     /// Forgets every paired tablet.
     pub fn clear(&mut self) -> std::io::Result<()> {
         self.devices.clear();
+        self.addresses.clear();
+        self.save_addresses()?;
         self.save()
+    }
+
+    /// Where a paired tablet last said it listens while it connects.
+    pub fn addresses(&self, fingerprint: Fingerprint) -> Vec<SocketAddr> {
+        self.addresses
+            .get(&fingerprint)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A paired tablet said where it listens ([`kept_addresses`] of
+    /// `reported`). Written only when that changed; ignored for a tablet
+    /// that isn't paired.
+    pub fn set_addresses(
+        &mut self,
+        fingerprint: Fingerprint,
+        reported: &[SocketAddr],
+    ) -> std::io::Result<()> {
+        if !self.devices.iter().any(|d| d.fingerprint == fingerprint) {
+            return Ok(());
+        }
+        let kept = kept_addresses(reported);
+        if self
+            .addresses
+            .get(&fingerprint)
+            .map_or(kept.is_empty(), |a| *a == kept)
+        {
+            return Ok(());
+        }
+        if kept.is_empty() {
+            self.addresses.remove(&fingerprint);
+        } else {
+            self.addresses.insert(fingerprint, kept);
+        }
+        self.save_addresses()
+    }
+
+    fn save_addresses(&self) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let path = path.with_file_name(ADDRESSES_FILE);
+        if self.addresses.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let mut lines: Vec<String> = self
+            .addresses
+            .iter()
+            .map(|(fp, addrs)| {
+                let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+                format!("{} {}", fp.to_hex(), addrs.join(" "))
+            })
+            .collect();
+        lines.sort();
+        write_atomically(&path, &(lines.join("\n") + "\n"))
     }
 
     fn save(&self) -> std::io::Result<()> {
@@ -181,11 +307,18 @@ impl PairingStore {
                 d.name
             );
         }
-        // Write-then-rename so a crash never leaves a truncated file.
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, path)
+        write_atomically(path, &text)
     }
+}
+
+/// Write-then-rename, so a crash never leaves a truncated file.
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -259,6 +392,79 @@ mod tests {
                 last_used: 1_900_000_000,
             }]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn at(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_tablets_addresses_are_kept_until_it_is_forgotten() {
+        let (path, dir) = temp_file("addresses");
+        let (tab, stranger) = (Fingerprint([5; 32]), Fingerprint([6; 32]));
+        let mut s = PairingStore::load(&path).unwrap();
+        s.add(tab, "Tab").unwrap();
+        s.set_addresses(tab, &[at("10.200.71.98:27841"), at("[2001:db8::7]:27841")])
+            .unwrap();
+        s.set_addresses(stranger, &[at("10.0.0.9:27841")]).unwrap();
+
+        let mut back = PairingStore::load(&path).unwrap();
+        assert_eq!(
+            back.addresses(tab),
+            [at("10.200.71.98:27841"), at("[2001:db8::7]:27841")]
+        );
+        assert!(back.addresses(stranger).is_empty(), "only paired tablets");
+        back.remove(tab).unwrap();
+        assert!(!dir.join(ADDRESSES_FILE).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_dialable_addresses_are_kept_and_at_most_four() {
+        let reported = [
+            at("127.0.0.1:27841"),
+            at("0.0.0.0:27841"),
+            at("169.254.3.4:27841"),
+            at("[fe80::1]:27841"),
+            at("224.0.0.251:5353"),
+            at("10.0.0.2:0"),
+            at("10.0.0.2:27841"),
+            at("10.0.0.2:27841"),
+            at("10.0.0.3:27841"),
+            at("10.0.0.4:27841"),
+            at("10.0.0.5:27841"),
+            at("10.0.0.6:27841"),
+        ];
+        assert_eq!(
+            kept_addresses(&reported),
+            [
+                at("10.0.0.2:27841"),
+                at("10.0.0.3:27841"),
+                at("10.0.0.4:27841"),
+                at("10.0.0.5:27841")
+            ]
+        );
+    }
+
+    #[test]
+    fn addresses_of_tablets_no_longer_paired_are_dropped_on_load() {
+        let (path, dir) = temp_file("stale-addresses");
+        let (tab, gone) = (Fingerprint([7; 32]), Fingerprint([8; 32]));
+        std::fs::write(&path, format!("{} @{} Tab\n", tab.to_hex(), now())).unwrap();
+        std::fs::write(
+            dir.join(ADDRESSES_FILE),
+            format!(
+                "{} 10.0.0.7:27841\n{} 10.0.0.8:27841 nonsense\n",
+                tab.to_hex(),
+                gone.to_hex()
+            ),
+        )
+        .unwrap();
+        let s = PairingStore::load(&path).unwrap();
+        assert_eq!(s.addresses(tab), [at("10.0.0.7:27841")]);
+        let text = std::fs::read_to_string(dir.join(ADDRESSES_FILE)).unwrap();
+        assert!(!text.contains(&gone.to_hex()), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
