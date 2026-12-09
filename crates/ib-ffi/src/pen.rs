@@ -150,6 +150,14 @@ const GESTURE_SLOP_MM: f32 = 4.0;
 /// How long after the pen leaves hover range it counts as away: it may be
 /// touching down, which some OSes report as leaving hover first.
 pub const PEN_AWAY_MS: u64 = 60;
+/// A two-finger pan on a computer with real touch keeps the fingers' spread
+/// and angle as they landed: fingers moving together drift apart and back
+/// by several millimetres, which the computer would show as the picture
+/// zooming in and out (maps) or turning (Krita) all the time. Spreading
+/// further than this, or turning more than [`PAN_ESCAPE_DEG`], frees the
+/// gesture (a pinch or a rotation after all).
+const PAN_ESCAPE_MM: f32 = 12.0;
+const PAN_ESCAPE_DEG: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Gesture {
@@ -180,6 +188,9 @@ pub(crate) struct Pad {
     start: [(f32, f32); 2],
     centroid: (f32, f32),
     frame: Vec<Finger>,
+    /// A touch pan held rigid: half the vector from the first finger to the
+    /// second as they landed (see [`PAN_ESCAPE_MM`]).
+    rigid: Option<(f32, f32)>,
 }
 
 impl Pad {
@@ -197,6 +208,7 @@ impl Pad {
             start: [(0.0, 0.0); 2],
             centroid: (0.0, 0.0),
             frame: Vec::new(),
+            rigid: None,
         }
     }
 
@@ -331,6 +343,8 @@ impl Pad {
             }
             if self.native_touch || spread > translation {
                 self.gesture = Gesture::Touch;
+                self.rigid =
+                    (spread <= translation).then_some(((sb.0 - sa.0) / 2.0, (sb.1 - sa.1) / 2.0));
                 let frame = vec![
                     self.finger(0, sa, FingerPhase::Down),
                     self.finger(1, sb, FingerPhase::Down),
@@ -360,6 +374,7 @@ impl Pad {
                 self.centroid = mid;
             }
             Gesture::Touch => {
+                let (a, b) = self.held(a, b);
                 let frame = vec![
                     self.finger(0, a, FingerPhase::Move),
                     self.finger(1, b, FingerPhase::Move),
@@ -391,6 +406,29 @@ impl Pad {
         }
         self.gesture = Gesture::None;
         self.frame.clear();
+        self.rigid = None;
+    }
+
+    /// Where the fingers are sent: during a rigid pan, as they landed moved
+    /// by their midpoint, until they spread or turn past the escape.
+    fn held(&mut self, a: (f32, f32), b: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+        let Some(half) = self.rigid else {
+            return (a, b);
+        };
+        let now = (b.0 - a.0, b.1 - a.1);
+        let then = (2.0 * half.0, 2.0 * half.1);
+        let spread = (f32::hypot(now.0, now.1) - f32::hypot(then.0, then.1)).abs();
+        let turn = (now.1.atan2(now.0) - then.1.atan2(then.0)).to_degrees();
+        let turn = (turn + 180.0).rem_euclid(360.0) - 180.0;
+        if spread > PAN_ESCAPE_MM * self.px_per_mm || turn.abs() > PAN_ESCAPE_DEG {
+            self.rigid = None;
+            return (a, b);
+        }
+        let mid = (f32::midpoint(a.0, b.0), f32::midpoint(a.1, b.1));
+        (
+            (mid.0 - half.0, mid.1 - half.1),
+            (mid.0 + half.0, mid.1 + half.1),
+        )
     }
 }
 
@@ -685,5 +723,31 @@ mod tests {
         let (down, last_move) = (touches[0][0], touches[2][0]);
         assert!(down.y < last_move.y, "the fingers moved down: {touches:?}");
         assert!(out.scrolls.lock().unwrap().is_empty());
+    }
+
+    /// A pan with real touch keeps the fingers' spread and angle, so the
+    /// computer doesn't zoom or turn with their wobble; a clear spread
+    /// frees it, and it zooms.
+    #[test]
+    fn a_touch_pan_holds_the_spread_until_the_fingers_clearly_spread() {
+        let (mut p, out) = (pad(), Recorder::default());
+        p.set_native_touch(true);
+        p.fingers(&two((100.0, 400.0), (200.0, 400.0)), 0, &out);
+        // Down 60 units (6 mm) with a 30-unit wobble and a slight turn.
+        p.fingers(&two((90.0, 460.0), (220.0, 470.0)), 1, &out);
+        p.fingers(&two((110.0, 500.0), (190.0, 495.0)), 2, &out);
+        let held: Vec<Vec<Finger>> = out.touches.lock().unwrap().clone();
+        let gap = |f: &[Finger]| f32::hypot(f[1].x - f[0].x, f[1].y - f[0].y);
+        let landed = gap(&held[0]);
+        for f in &held {
+            assert!((gap(f) - landed).abs() < 1e-5, "spread held: {held:?}");
+            assert!((f[1].y - f[0].y).abs() < 1e-5, "angle held: {held:?}");
+        }
+        assert!(held[2][0].y > held[0][0].y, "the midpoint moved down");
+
+        // 150 units (15 mm) wider: a pinch after all.
+        p.fingers(&two((50.0, 500.0), (300.0, 500.0)), 3, &out);
+        let touches = out.touches.lock().unwrap();
+        assert!(gap(&touches[3]) > landed * 2.0, "{touches:?}");
     }
 }
