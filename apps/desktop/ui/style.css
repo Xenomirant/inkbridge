@@ -61,6 +61,14 @@ select {
   font: inherit; color: var(--text); background: var(--bg, transparent); border: 1px solid var(--outline);
   border-radius: 10px; padding: 7px 10px; margin-top: 10px; max-width: 100%;
 }
+.tablet-code { margin: 14px 0 0; text-align: left; }
+.tablet-code .row { display: flex; gap: 8px; align-items: center; }
+.tablet-code input {
+  font: inherit; font-family: ui-monospace, monospace; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--text); background: transparent; border: 1px solid var(--outline);
+  border-radius: 10px; padding: 7px 10px; margin-top: 10px; flex: 1; min-width: 0;
+}
+.tablet-code input:focus { outline: none; border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 button.link { border: none; padding: 4px 0; margin: 0; color: var(--muted); }
 button.link:hover { color: var(--warn); }

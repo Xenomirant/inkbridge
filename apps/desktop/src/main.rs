@@ -173,6 +173,16 @@ async fn open_pairing(state: tauri::State<'_, AppState>) -> Result<PairingView, 
     })
 }
 
+/// The code a tablet shows when it can't reach this computer: the host
+/// dials the tablet (ADR-0017).
+#[tauri::command]
+async fn tablet_code(state: tauri::State<'_, AppState>, code: String) -> Result<(), String> {
+    let host = state.with(|s| s.host().clone())?;
+    host.dial_tablet_code(&code)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 async fn close_pairing(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let host = state.with(|s| s.host().clone())?;
@@ -770,6 +780,7 @@ fn main() {
             status,
             open_pairing,
             close_pairing,
+            tablet_code,
             forget,
             advanced,
             set_autostart,
