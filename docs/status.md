@@ -715,14 +715,25 @@ writing).
   after the grace and fingers touch a second later. Not checked on devices yet: whether every
   hovering pen sends hover within 60 ms of its lift (one that doesn't shows out of range on the
   computer for a moment, and comes back with its next hover).
+- A palm the OS rejects while other fingers stay (Android 13 and later flag it, iPadOS cancels its
+  touch) is cancelled on its own: no click, and the other fingers go on.
+- Windows marks as primary (the one apps take as the mouse) the contact that went down while no
+  other was down, for its whole life; after it lifts, no contact is primary until every finger is
+  up, as on a real touchscreen (`ib-inject/src/primary.rs`).
 - **Limitation:** macOS, Linux without touch injection and pen-only sessions have no one-finger
   touch, and the switch is hidden there: the host can't inject real touch, or the tablet shows no
   picture to touch. Fingers keep scroll and pinch.
+- **Limitation (Linux):** the uinput and portal touch backends lift a cancelled contact like an
+  ended one, so a direct touch cancelled by the pen, a rejected palm or the switch may click there.
+  uinput could mark the slot as a palm (`MT_TOOL_PALM`) first; the portal has no cancel. Not built
+  or checked on Linux yet.
 - With several tablets only this tablet's own pen counts. While the computer's pen is on another
   tablet (`PenElsewhere`), fingers here may still touch: the host drops them while that tablet's
   stroke runs, and otherwise they take the pen, as any finger does (ADR-0014).
-To check on devices: the Android app (builds, linters clean) and the iPad app (needs a build on the
-Mac) with the Windows host: tap, drag, long press, five fingers, the pen arriving mid-touch.
+Checked on 2026-12-08 with the Android app and the Windows host: a tap clicks and a drag scrolls with
+the pen away, a finger within 1 s of the pen and beside a resting or hovering pen does nothing, the
+switch off stops it, a palm while drawing makes no stray clicks. Still to check: the iPad app (needs
+a build on the Mac), long press, five fingers, several tablets, Linux hosts.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

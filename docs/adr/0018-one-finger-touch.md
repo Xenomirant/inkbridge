@@ -1,7 +1,8 @@
 # ADR-0018: One finger touches the computer when no pen is around
 
 - Status: Accepted. Amended 2026-12-08: a pen in range counts as around however long it rests
-  (decision 1), and every pen lift asks whether the pen left (decision 7).
+  (decision 1), and every pen lift asks whether the pen left (decision 7). Decisions 8 and 9 added
+  the same day.
 - Date: 2026-12-07
 
 ## Context
@@ -72,6 +73,13 @@ Rejected by ADR-0010: the rules would exist twice and drift.
    nothing after a lift, so by decision 1 it would stay around for good. Both apps therefore ask the
    core for "away" at every lift; a pen that hovers sends its hover within the 60 ms grace
    (`PEN_AWAY_MS`) and stays around.
+8. **One finger cancelled alone:** a palm the OS rejects while other fingers stay (Android 13 and
+   later flag its pointer going up with `FLAG_CANCELED`, iPadOS cancels its `UITouch`) ends with
+   `Cancel` on its own; the other contacts go on. A two-finger gesture it is part of is cancelled.
+9. **One primary contact on Windows:** Windows takes the primary contact as the mouse. It is the
+   contact that went down while no other was down, for its whole life; after it lifts no contact is
+   primary until every finger is up, as on a real touchscreen (`ib-inject/src/primary.rs`). Marking
+   the frame's first contact instead moved the mouse between fingers.
 
 Not done: a finger as a mouse on hosts without real touch, a configurable delay, the app's own
 long-press or right-click (the computer's touch handling does that).
@@ -87,4 +95,10 @@ long-press or right-click (the computer's touch handling does that).
 - − A pen that never hovers leaves range on the computer 60 ms after each stroke. A hovering pen
   whose hover comes later than that does too, for a moment, until its next hover.
 - Fingers now come and go within one touch, which two-finger gestures never did, so the touch
-  injection on the host sees contacts start and end at any time.
+  injection on the host sees contacts start and end at any time (decision 9).
+- − On Linux the uinput and portal backends lift a cancelled contact like an ended one, so a
+  cancelled touch may click there. uinput could mark the slot as a palm (`MT_TOOL_PALM`) first; the
+  portal has no cancel. Not built or checked on Linux yet.
+- With several tablets ([ADR-0014](0014-several-tablets.md)) only this tablet's own pen counts.
+  While the computer's pen is on another tablet (`PenElsewhere`), fingers here may still touch: the
+  host drops them while that tablet's stroke runs, and otherwise they take the pen.
