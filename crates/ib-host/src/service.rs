@@ -322,9 +322,7 @@ fn wait_until_free(port: u16, limit: Duration) -> bool {
             SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
         ]
         .iter()
-        .all(|&a| {
-            std::net::UdpSocket::bind(a).is_ok() && std::net::TcpListener::bind(a).is_ok()
-        })
+        .all(|&a| std::net::UdpSocket::bind(a).is_ok() && std::net::TcpListener::bind(a).is_ok())
     };
     let start = std::time::Instant::now();
     loop {
