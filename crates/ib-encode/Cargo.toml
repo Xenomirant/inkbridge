@@ -34,6 +34,7 @@ objc2-core-video.workspace = true
 objc2-video-toolbox.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",
