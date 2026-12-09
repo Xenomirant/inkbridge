@@ -85,6 +85,7 @@ picture and lower latency, and a running session moves onto the cable when you p
 |---|---|
 | The tablet doesn't find the computer | Both on the same network? Networks at universities, hotels and offices often keep devices apart: use the USB cable, or the phone's hotspot for both. On Windows, check the firewall allows Inkbridge on private networks. |
 | The picture shows, but the pen does nothing | macOS: the Accessibility permission (see above). Linux: the pen works as a mouse until the setup above. |
+| The pen draws on Windows, but without pressure (Krita and other apps that use WinTab) | Inkbridge makes a Windows pen, which WinTab doesn't see. In Krita: Settings → Configure Krita → Tablet settings → **Windows 8+ Pointer Input (Windows Ink)**, then restart Krita, and use a brush whose size or opacity follows pressure. Other apps have a similar "Windows Ink" switch. |
 | The tablet shows a black screen | macOS: the Screen Recording permission. Linux on Wayland: allow screen sharing when asked. |
 | The picture stutters or lags | Wi-Fi interference: try the USB cable, or a 5 GHz network. The status at the top of the pad shows the latency; tap it for details. |
 | Two fingers don't zoom on macOS | Pinching works in apps that zoom with Ctrl + scroll (Krita, Inkscape, Rnote, GIMP, browsers), not in Preview, Safari or Maps. |
