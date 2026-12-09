@@ -1,6 +1,6 @@
 # ADR-0017: The computer dials the tablet on the local network too
 
-- Status: Accepted (2026-12-09); not implemented
+- Status: Accepted (2026-12-09), amended the same day after step 1's measurement; not implemented
 - Date: 2026-12-09
 
 ## Context
@@ -33,8 +33,17 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
    The computer browses for that service through the OS's own DNS-SD service (Windows
    `DnsServiceBrowse`, Apple `dns_sd`, Avahi on Linux, with a small querier of our own only where
    none runs), whose mDNS traffic the OS already allows, and dials the tablets that are its own
-   (point 3) with an outgoing QUIC connection. It is another link of the host's link loop (like
+   (point 3) with an outgoing QUIC connection. It also dials the addresses each paired tablet last
+   reported (point 2a), since discovery doesn't cross routers. It is another link of the host's link loop (like
    `TetherLink`), so pacing, take-over and the session rules stay as they are.
+2a. **Remembered addresses.** In every session the tablet tells the computer its current addresses
+   (a new control message, protocol minor 8; Wi-Fi and Ethernet, not the cable's). The computer
+   keeps them with the pairing and, while no session runs, dials each paired tablet's last
+   addresses at the links' pace (a QUIC Initial every few seconds, answered only by the tablet's
+   listener while its app is connecting). This is what works on routed networks (measured, below);
+   discovery covers a tablet whose address changed on a flat network. A tablet whose address
+   changed on a routed network, and the first Wi-Fi pairing there, can't be reached without a
+   cable or the firewall exception: pairing over the USB cable teaches the computer the address.
 3. **Nothing on the network names anyone.** The advertisement's instance name is random, and its
    TXT record holds a fresh random nonce and `HMAC-SHA256(K, nonce)` truncated to 8 bytes, renewed
    at every connection attempt. `K` is a key of this pairing that only the two devices hold: derived
@@ -67,10 +76,19 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
   owner-only).
 - A security review of the implementation precedes turning it on by default.
 
+## Measured (2026-12-09, campus network, Windows 11, inbound rules blocking)
+- Tablet (Wi-Fi, 10.200.64.0/18) to PC (Ethernet, 10.204.80.0/21): TCP to the host's port times
+  out (the firewall).
+- PC to tablet: UDP datagrams and a TCP connection get through, one routed hop, ~4 ms.
+- The two are on different subnets, so mDNS (link-local, never forwarded) can't find the tablet
+  there: discovery alone would not have fixed the case that prompted this ADR. Hence 2a.
+
 ## Consequences
 - + Wi-Fi works with no firewall prompt, admin rights or system change, on Windows and macOS, on
   domain networks too.
 - + The computer needs no listening port reachable from the network for the usual case.
+- − On a routed network the first Wi-Fi pairing still needs the cable (or the Advanced firewall
+  exception), and a tablet whose address changed is found only once it connects by cable again.
 - − Networks that block multicast or keep devices apart (client isolation) still need the cable,
   as now.
 - − More moving parts: DNS-SD on five OSes, a listener on the tablet over Wi-Fi, a stored key and a
@@ -79,11 +97,13 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
 - − The tablet's Wi-Fi port is open while it connects: it accepts only the pinned computer.
 
 ## Order
-1. Check on this Windows PC that `DnsServiceBrowse` from a per-user process sees an advertised
+1. (Done, see Measured; discovery to be checked on a flat network.) Check on this Windows PC that `DnsServiceBrowse` from a per-user process sees an advertised
    service with its TXT record, and that an outgoing QUIC dial to the tablet's Wi-Fi address gets
    through with the inbound rules blocking.
-2. The key (derivation, storage both sides, the control message), the tag, with tests.
-3. Android: listener on Wi-Fi and `NsdManager` advertisement; the host's browse link on Windows.
+2. The address report and the computer dialling remembered addresses (protocol minor 8), with
+   tests; checked on this network first, since it is what works here.
+3. The key (derivation, storage both sides, the control message), the tag, with tests.
+4. Android: listener on Wi-Fi and `NsdManager` advertisement; the host's browse link on Windows.
    Checked with the TB331FC on the campus network with the firewall blocking.
-4. The iPad (Bonjour) and the macOS and Linux hosts.
-5. Security review; the problem report and Advanced "Allow incoming connections"; docs.
+5. The iPad (Bonjour) and the macOS and Linux hosts.
+6. Security review; the problem report and Advanced "Allow incoming connections"; docs.
