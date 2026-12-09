@@ -1273,7 +1273,7 @@ mod tests {
         }
 
         /// Capture of a display that the OS is still reconfiguring fails
-        /// for a moment: the pipeline tries again, the picture comes, and no
+        /// for a moment: the pipeline tries again, frames flow, and no
         /// problem is raised.
         #[tokio::test(flavor = "multi_thread")]
         async fn capture_that_fails_to_start_a_few_times_is_tried_again() {
@@ -1325,7 +1325,7 @@ mod tests {
         }
 
         /// A pipeline stopped while it waits to try again stops at once,
-        /// and that is no problem.
+        /// without raising a problem.
         #[test]
         fn a_pipeline_waiting_to_retry_capture_stops_at_once() {
             let problems = Problems::default();

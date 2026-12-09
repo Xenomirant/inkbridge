@@ -2325,8 +2325,8 @@ fn transport_of(remote: IpAddr, tcp: bool, tether_tablets: &[Ipv4Addr]) -> Trans
 }
 
 /// Whether a session lacks its picture: it sends video (`out`, still
-/// open), but its pipeline (`video`) never started or has stopped. A
-/// session whose stream to the tablet is gone has none to get back.
+/// open), but its pipeline (`video`) never started or has stopped.
+/// `false` once the stream to the tablet is closed.
 fn picture_missing(
     video: Option<&VideoPipeline>,
     out: Option<&tokio::sync::mpsc::Sender<VideoChunk>>,
