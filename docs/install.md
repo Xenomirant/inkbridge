@@ -13,7 +13,10 @@ You need two things: **Inkbridge on the computer** and **the Inkbridge app on th
    doesn't ask for administrator rights.
 2. The build isn't signed by Microsoft yet, so SmartScreen may say "Windows protected your PC": click
    **More info**, then **Run anyway**.
-3. At the first connection, Windows Firewall asks about Inkbridge: allow it on **private networks**.
+3. If Windows Firewall asks about Inkbridge, you can choose either answer: Inkbridge works without
+   the exception. Where the tablet can't reach the computer, the tablet shows a short code after a
+   few seconds; type it in the Inkbridge window's pairing section (or run
+   `inkbridge-host --tablet-code CODE`), and the computer connects to the tablet instead.
 
 The installer also puts the command-line host, `inkbridge-host`, beside the app and on your PATH
 (in terminals opened afterwards). For a silent install add `/S`.
@@ -93,7 +96,7 @@ picture and lower latency, and a running session moves onto the cable when you p
 
 | What you see | What to try |
 |---|---|
-| The tablet doesn't find the computer | Both on the same network? Networks at universities, hotels and offices often keep devices apart: use the USB cable, or the phone's hotspot for both. On Windows, check the firewall allows Inkbridge on private networks. |
+| The tablet doesn't find the computer | Both on the same network? If the tablet shows a code, type it on the computer (pairing section of the Inkbridge window, or `inkbridge-host --tablet-code CODE`). Some networks at universities, hotels and offices keep devices apart completely: then use the USB cable, or the phone's hotspot for both. |
 | The picture shows, but the pen does nothing | macOS: the Accessibility permission (see above). Linux: the pen works as a mouse until the setup above. |
 | The pen draws on Windows, but without pressure (Krita and other apps that use WinTab) | Inkbridge makes a Windows pen, which WinTab doesn't see. In Krita: Settings → Configure Krita → Tablet settings → **Windows 8+ Pointer Input (Windows Ink)**, then restart Krita, and use a brush whose size or opacity follows pressure. Other apps have a similar "Windows Ink" switch. |
 | The tablet shows a black screen | macOS: the Screen Recording permission. Linux on Wayland: allow screen sharing when asked. |

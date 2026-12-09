@@ -74,6 +74,16 @@ app; or hand the `code` to the iPad app. The exit code is 0 once a tablet paired
 The code works once and only on the local network or the USB cable; it lets the tablet trust this
 computer and vice versa. Treat it like a one-time password.
 
+If the tablet can't reach this computer (a firewall that blocks incoming connections, common on
+office and campus networks), the tablet app shows a short **tablet code** after a few seconds, such
+as `K7Q4-MZP2`. Ask the person for it and, while pairing is open, run:
+```
+inkbridge-host --tablet-code K7Q4-MZP2 --json
+```
+The host dials the tablet and the pairing completes as usual (`{"ok":true}`, exit 0). The code is
+only the tablet's address; it needs no admin rights or firewall change. Later connections find the
+tablet by themselves at the address it reported.
+
 ## 4. Check
 ```sh
 inkbridge-host --status --json
@@ -113,6 +123,7 @@ shows the same. A running host restarts with new settings at once (connected tab
 | `--start` / `--stop` / `--restart` | the background host; `--stop` stops whichever host runs |
 | `--reload` | restart the running host with the current settings |
 | `--list-paired`, `--forget N\|FINGERPRINT\|all` | the paired tablets |
+| `--tablet-code CODE` | connect to the tablet showing CODE (it can't reach this computer) |
 | `--list-encoders`, `--list-displays` | what `encoder` and `--display` take |
 | `--help` | everything |
 
@@ -139,7 +150,7 @@ a line of JSON:
 ← {"ok":true,"data":{…the "host" object above…}}
 ```
 Commands: `status`, `pair` (`data`: `code`, `expires_in_s`), `close-pairing`, `paired`,
-`forget` (with `"which":"1"`), `reload`, `stop`. A failed request replies
+`forget` (with `"which":"1"`), `tablet-code` (with `"code":"K7Q4-MZP2"`), `reload`, `stop`. A failed request replies
 `{"ok":false,"error":"…"}`. The CLI is the supported interface; the endpoint is versioned (`v`)
 for programs that need it.
 

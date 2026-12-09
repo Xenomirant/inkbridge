@@ -1,6 +1,8 @@
 # ADR-0017: The computer dials the tablet on the local network too
 
-- Status: Accepted (2026-12-09), amended the same day after step 1's measurement; not implemented
+- Status: Accepted (2026-12-09), amended the same day after step 1's measurement and the user's
+  decision on the first pairing (2b); remembered addresses and the tablet code implemented
+  (2026-12-09), discovery to do
 - Date: 2026-12-09
 
 ## Context
@@ -36,14 +38,26 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
    (point 3) with an outgoing QUIC connection. It also dials the addresses each paired tablet last
    reported (point 2a), since discovery doesn't cross routers. It is another link of the host's link loop (like
    `TetherLink`), so pacing, take-over and the session rules stay as they are.
-2a. **Remembered addresses.** In every session the tablet tells the computer its current addresses
-   (a new control message, protocol minor 8; Wi-Fi and Ethernet, not the cable's). The computer
-   keeps them with the pairing and, while no session runs, dials each paired tablet's last
-   addresses at the links' pace (a QUIC Initial every few seconds, answered only by the tablet's
-   listener while its app is connecting). This is what works on routed networks (measured, below);
-   discovery covers a tablet whose address changed on a flat network. A tablet whose address
-   changed on a routed network, and the first Wi-Fi pairing there, can't be reached without a
-   cable or the firewall exception: pairing over the USB cable teaches the computer the address.
+2a. **Remembered addresses.** In every session the tablet tells the computer where it listens
+   while connecting (`Addresses`, protocol 0.8: its local-network IPv4 addresses with port 27841,
+   not the cable's, tunnels' or mobile data's; at most four). The computer keeps them with the
+   pairing (`tablet-addresses.txt` beside `paired-devices.txt`, dropped with the pairing) and dials
+   each paired tablet not in session there (`NetworkLink`), each address at most every 3 s
+   (`BUSY_REDIAL`), answered only by the tablet's listener while its app connects. This is what
+   works on routed networks (measured, below); discovery covers a tablet whose address changed on
+   a flat network.
+2b. **The tablet code (decided by the user, 2026-12-09: Wi-Fi must work as a first connection,
+   not only the cable).** For the first pairing on a routed network, and a tablet whose address
+   changed there, the computer has no address to dial. When a connection the user asked for (a
+   tap, a scanned code) gets no answer for 3 s, the tablet shows its address as a short code,
+   8 characters of Crockford base32 (`K7Q4-MZP2`: the IPv4 address and a CRC-8; 12 characters with
+   a port when 27841 was taken), and waits up to 3 minutes. Its user types the code on the
+   computer (the app's pairing window, `inkbridge-host --tablet-code`, the control request
+   `tablet-code`), which dials the tablet: while pairing is open it accepts any tablet certificate
+   there, and the session layer admits the tablet by the pairing secret exactly as when the tablet
+   connects in; otherwise only a paired tablet. The code grants nothing: a wrong or invented one
+   reaches nobody who knows the computer's pinned certificate and the QR code's secret. Bluetooth
+   as an automatic side channel was considered: many desktops have none (this PC hasn't).
 3. **Nothing on the network names anyone.** The advertisement's instance name is random, and its
    TXT record holds a fresh random nonce and `HMAC-SHA256(K, nonce)` truncated to 8 bytes, renewed
    at every connection attempt. `K` is a key of this pairing that only the two devices hold: derived
@@ -68,8 +82,13 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
   not its name, not which computer it pairs with; advertisements can't be linked to each other.
 - A forged advertisement (without `K`) is ignored; one replayed from a real tablet makes the
   computer dial the replayer's address, where pinned TLS fails: a wasted connection attempt, which
-  someone on the network can cause today. The computer dials each recognised tablet at most once a
-  second (the links' pacing).
+  someone on the network can cause today. The computer dials each address at most every 3 s.
+- The tablet code is only an address, typed by the computer's own user while pairing is open:
+  the tablet still pins the computer's certificate, and the computer admits the tablet only with
+  the QR code's one-time secret. Someone who types a stranger's code reaches a tablet that refuses
+  their certificate.
+- Remembered addresses come from a paired tablet, already trusted to inject input; the computer
+  keeps at most four, unicast and not loopback or link-local.
 - The tablet listens only while connecting, accepts only the pinned computer, and the computer no
   longer needs a port reachable from the network.
 - `K` is as secret as the stored pairing (the app's private storage; the host's config folder,
@@ -87,8 +106,10 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
 - + Wi-Fi works with no firewall prompt, admin rights or system change, on Windows and macOS, on
   domain networks too.
 - + The computer needs no listening port reachable from the network for the usual case.
-- − On a routed network the first Wi-Fi pairing still needs the cable (or the Advanced firewall
-  exception), and a tablet whose address changed is found only once it connects by cable again.
+- − On a routed network the first Wi-Fi pairing, and a tablet whose address changed there, need
+  the tablet code typed once on the computer (or the cable).
+- − While no tablet connects, the computer sends a QUIC Initial to each remembered address every
+  3 s; an address the network gave to another device meanwhile gets those packets.
 - − Networks that block multicast or keep devices apart (client isolation) still need the cable,
   as now.
 - − More moving parts: DNS-SD on five OSes, a listener on the tablet over Wi-Fi, a stored key and a
@@ -97,11 +118,13 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
 - − The tablet's Wi-Fi port is open while it connects: it accepts only the pinned computer.
 
 ## Order
-1. (Done, see Measured; discovery to be checked on a flat network.) Check on this Windows PC that `DnsServiceBrowse` from a per-user process sees an advertised
-   service with its TXT record, and that an outgoing QUIC dial to the tablet's Wi-Fi address gets
-   through with the inbound rules blocking.
-2. The address report and the computer dialling remembered addresses (protocol minor 8), with
-   tests; checked on this network first, since it is what works here.
+1. (Done, see Measured; discovery still to check on a flat network.) Check on this Windows PC
+   that `DnsServiceBrowse` from a per-user process sees an advertised service with its TXT record,
+   and that an outgoing QUIC dial to the tablet's Wi-Fi address gets through with the inbound rules
+   blocking.
+2. (Done 2026-12-09.) The address report and the computer dialling remembered addresses (protocol
+   0.8), the tablet code on both tablet apps, the computer's three ways to type it, with tests;
+   checked with the TB331FC on the campus network with the firewall blocking.
 3. The key (derivation, storage both sides, the control message), the tag, with tests.
 4. Android: listener on Wi-Fi and `NsdManager` advertisement; the host's browse link on Windows.
    Checked with the TB331FC on the campus network with the firewall blocking.
