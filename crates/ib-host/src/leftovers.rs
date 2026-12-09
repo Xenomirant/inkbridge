@@ -2,11 +2,11 @@
 //!
 //! A starting host takes the driver's monitors that no extra screen of its
 //! own holds off the desktop. A monitor another host process still shows
-//! as a tablet's extra screen looks the same from here, so the clean-up
-//! runs only in the only host: the one that serves the control endpoint
+//! as a tablet's extra screen is indistinguishable from a leftover, so the
+//! clean-up runs only in the host that serves the control endpoint
 //! (ADR-0016, binding it is the single-instance check). The command line
-//! and the app serve it before they start the host and say so
-//! ([`LeftoverScreens::serving`]). The endpoint is per user (on Windows a
+//! and the app bind it before they start the host and pass the result to
+//! [`LeftoverScreens::serving`]. The endpoint is per user (on Windows a
 //! pipe named after the user, the same in all their sign-in sessions), so
 //! hosts of two different users may still see each other's monitors.
 
@@ -17,16 +17,16 @@ pub enum LeftoverScreens {
     /// control endpoint: no other host runs, so no other extra screen
     /// is on the desktop.
     CleanUp,
-    /// Leaves the displays alone: another host may run (or nobody said),
-    /// and tests, which must never change the displays of the computer
-    /// they run on.
+    /// Leaves the displays alone. The default: for a host that does not serve
+    /// the control endpoint, and for tests, which must never change the
+    /// displays of the computer they run on.
     #[default]
     Leave,
 }
 
 impl LeftoverScreens {
-    /// For a host whose runner serves the control endpoint (`true`) or
-    /// doesn't: another host has it, or it couldn't be served.
+    /// For a host whose runner serves the control endpoint (`true`) or does
+    /// not, because another host has it or binding it failed.
     pub fn serving(endpoint: bool) -> Self {
         if endpoint { Self::CleanUp } else { Self::Leave }
     }
@@ -68,7 +68,7 @@ pub fn clean_up(choice: LeftoverScreens, os: &mut dyn StartupDisplays, extending
     }
 }
 
-/// Cleans up through the OS and logs what it left or what failed.
+/// Cleans up through the OS and logs the outcome.
 pub fn at_startup(choice: LeftoverScreens, extending: bool) {
     match clean_up(choice, &mut Os, extending) {
         CleanUp::Failed(e) => tracing::warn!("virtual display: {e}"),
@@ -122,7 +122,7 @@ mod tests {
         }
     }
 
-    /// Asked to, the host takes the leftovers off the desktop.
+    /// `CleanUp` takes the leftovers off the desktop.
     #[test]
     fn clean_up_detaches_the_leftovers() {
         let mut os = Fake::default();
@@ -156,9 +156,8 @@ mod tests {
     }
 
     /// Only a host that serves the control endpoint is the only host
-    /// (ADR-0016), so only it may take the leftovers off the desktop. One
-    /// that doesn't (another host has it, or it couldn't be served), and
-    /// any caller that doesn't say, leaves them.
+    /// (ADR-0016), so only it may take the leftovers off the desktop. Any
+    /// other host, and the default, leaves them.
     #[test]
     fn only_the_endpoint_holder_cleans_up() {
         assert_eq!(LeftoverScreens::default(), LeftoverScreens::Leave);
