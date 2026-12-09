@@ -713,8 +713,11 @@ it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus
   more delay. Until 2026-12-09 the host took any frame over 50 ms for a stuck encoder and reopened
   it (8 times in 7 s under that load, about 100 ms without a picture plus a keyframe each time; the
   rare "no output in time" seen before was most likely this). Now it waits up to 500 ms: 0 reopens
-  in 60 s under the same load. Still to try: a higher GPU priority for the host's own work
-  (`IDXGIDevice::SetGPUThreadPriority`), if Windows grants it without admin rights.
+  in 60 s under the same load. A higher GPU priority doesn't help (tried 2026-12-09): Windows
+  grants `IDXGIDevice::SetGPUThreadPriority(7)` and the "high" process class
+  (`D3DKMTSetProcessSchedulingPriorityClass`) without admin rights, but under the same 100% load the
+  fake tablet got the same picture with and without them (26 fps, frames 43 ms apart at the median,
+  65 ms at p99, 60 s each), so the limit is not the encoder's turn on the GPU. Not merged.
 - Wi-Fi stalls: on the campus network the link pauses for 100-230 ms every 5-10 s and loses 14-40
   packets in a burst (host log, `RUST_LOG=info,ib_host::server=debug`, "video link" lines). The
   picture freezes for that long. QUIC used to buffer up to 10 MB of video unseen during a pause and
