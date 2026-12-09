@@ -21,32 +21,32 @@ pub struct Step {
 
 impl Step {
     /// Whether this step only updates the pen, its state unchanged (an
-    /// `UPDATE` while it stays in range, touching or not: new place and
+    /// `UPDATE` while it stays in range, touching or not: new position and
     /// readings), given whether the pen was in range before it. If the OS
-    /// rejects such a step, its pen is still in the state the tracker
-    /// thinks, with the previous readings: nothing needs undoing.
+    /// rejects such a step, its pen keeps the tracked state with the
+    /// previous readings: nothing needs undoing.
     #[must_use]
     pub fn moves_only(self, was_in_range: bool) -> bool {
         was_in_range && self.in_range && !self.down && !self.up
     }
 }
 
-/// What came of handing steps to the OS one by one, see [`inject_steps`].
+/// Result of injecting steps one by one, see [`inject_steps`].
 #[cfg(any(windows, test))] // only the Windows sink injects step by step
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Injected<E> {
-    /// Steps the OS took, from the first.
+    /// Steps the OS accepted, from the first.
     pub accepted: usize,
-    /// Whether the OS's pen is touching after the steps it took: what a
-    /// resync after a rejection must undo, which the tracker (already at
-    /// the state the steps lead to) can't tell.
+    /// Whether the OS's pen is touching after the accepted steps: what a
+    /// resync after a rejection must undo. The tracker, already at the
+    /// state the steps lead to, does not know it.
     pub touching: bool,
     /// The rejection that stopped the steps, if one did.
     pub error: Option<E>,
 }
 
-/// Hands `steps` to the OS with `inject`, stopping at the first one it
-/// rejects. `was_touching` is whether its pen touched before them.
+/// Injects `steps` with `inject`, stopping at the first one the OS
+/// rejects. `was_touching` is whether the OS's pen touched before them.
 #[cfg(any(windows, test))]
 pub fn inject_steps<E>(
     was_touching: bool,

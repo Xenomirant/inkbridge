@@ -58,12 +58,12 @@ const MAX_PRESSURE: f32 = 1024.0;
 const WHEEL_PER_PX: f64 = 1.2;
 
 /// Rejected pen moves in a row that are dropped before the pen is resynced.
-/// A move the OS rejects leaves its pen where it was, so one is just a lost
+/// A move the OS rejects leaves its pen where it was, so it only loses that
 /// sample; resyncing at once would lift the pen and break the stroke.
 const MAX_DROPPED_MOVES: u32 = 3;
 
 /// Whether a rejected event, the `in_row`th rejected in a row, needs a
-/// resync: a transition does, a mere move only after [`MAX_DROPPED_MOVES`].
+/// resync: a transition always does, a move only after [`MAX_DROPPED_MOVES`].
 fn resync_after_rejection(moves_only: bool, in_row: u32) -> bool {
     !moves_only || in_row >= MAX_DROPPED_MOVES
 }
@@ -75,7 +75,7 @@ const MAX_TOUCHES: u32 = ib_protocol::TouchContact::MAX as u32;
 pub struct WindowsPenSink {
     device: HSYNTHETICPOINTERDEVICE,
     tracker: PenTracker,
-    /// The last point the OS took; where the pen lifts on a resync.
+    /// The last point the OS accepted; where the pen lifts on a resync.
     last_point: POINT,
     /// Synthetic touch device, created on first use.
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
@@ -85,8 +85,7 @@ pub struct WindowsPenSink {
     /// Desktop position of the display being drawn on: positions from the
     /// host are relative to it.
     origin: (f64, f64),
-    /// When the last pen sample came, to tell in the log how close a
-    /// rejected one followed it.
+    /// When the last pen sample arrived; a rejection logs the gap since it.
     last_emit: Option<Instant>,
     /// Pen moves rejected in a row, see [`MAX_DROPPED_MOVES`].
     rejected_moves: u32,
@@ -179,9 +178,9 @@ impl WindowsPenSink {
         }
     }
 
-    /// Adds to a rejection what tells its cause: whether the point is on a
-    /// monitor, and how soon after the previous sample it came. Enumerates
-    /// the monitors, so only for rejected events.
+    /// Adds diagnostics to a rejection: whether the point is on a monitor,
+    /// and how soon after the previous sample it came. Enumerates the
+    /// monitors, so it is used only for rejected events.
     fn explain(e: InjectError, point: POINT, gap: Option<Duration>) -> InjectError {
         let InjectError::Rejected(message) = e else {
             return e;
@@ -295,8 +294,8 @@ impl WindowsPenSink {
     /// Puts Windows' pen back into a known state (not touching, out of
     /// range) after a rejected event, so the pen can never stay "pressed"
     /// and turn hover into drags. `touching` is whether Windows' pen is
-    /// down after the events it took (the tracker is already past them).
-    /// At the last point Windows took. Errors are ignored: this is best
+    /// down after the events it accepted (the tracker is already past
+    /// them); it lifts at `last_point`. Errors are ignored: this is best
     /// effort.
     fn resync(&mut self, touching: bool) {
         let leave = PenSample {
@@ -356,9 +355,8 @@ impl PenSink for WindowsPenSink {
         };
         let e = Self::explain(e, point, gap);
         self.rejected_moves += 1;
-        // A rejected move leaves Windows' pen as the tracker has it: drop
-        // the sample. Transitions, and moves rejected again and again,
-        // resync.
+        // A rejected move leaves Windows' pen in the tracked state: drop
+        // the sample. Transitions, and repeatedly rejected moves, resync.
         if resync_after_rejection(moves_only, self.rejected_moves) {
             self.rejected_moves = 0;
             self.resync(done.touching);
