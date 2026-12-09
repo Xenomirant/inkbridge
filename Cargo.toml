@@ -54,6 +54,9 @@ plist = "1.10"
 # Software H.264 (Cisco, BSD-2-Clause), built from source: universal fallback encoder.
 openh264 = "0.9.10"
 windows-capture = "2.0.1"
+# The versions windows-capture uses: capture on a chosen GPU (ib-capture).
+windows-future = "0.3.2"
+parking_lot = "0.12.5"
 # Linux: uinput virtual pen (pure Rust).
 evdev = "0.13.2"
 # Linux: X11 screen capture (pure-Rust client: shared memory + damage).

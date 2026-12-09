@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use ib_capture::{Frame, FrameData};
 use ib_protocol::{FrameKind, VideoCodec};
-use windows::Win32::Foundation::LUID;
 use windows::Win32::Foundation::{RECT, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
@@ -32,9 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1,
-};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -115,62 +112,22 @@ impl EncoderBackend for MediaFoundation {
     }
 }
 
-/// An adapter's LUID as an [`EncodeDevice::id`]: fixed until a reboot or
-/// a driver change.
-fn luid_id(luid: LUID) -> String {
-    format!("{:08x}-{:08x}", luid.HighPart.cast_unsigned(), luid.LowPart)
-}
-
 /// The [`EncodeDevice::id`] of the adapter `device` was made on.
 pub(crate) fn device_id(device: &ID3D11Device) -> Option<String> {
-    // SAFETY: COM calls on a live device; the results are checked.
-    unsafe {
-        let desc = device
-            .cast::<IDXGIDevice>()
-            .ok()?
-            .GetAdapter()
-            .ok()?
-            .GetDesc()
-            .ok()?;
-        Some(luid_id(desc.AdapterLuid))
-    }
+    ib_capture::adapter_id_of(device)
 }
 
-/// The machine's hardware graphics adapters, in DXGI's order (the one
-/// Windows prefers first); software rasterisers are left out.
+/// The machine's hardware graphics adapters ([`ib_capture::gpu_adapters`]).
 fn adapters() -> Vec<EncodeDevice> {
-    let mut out = Vec::new();
-    // SAFETY: DXGI factory and adapter calls with valid arguments; each
-    // result is checked, and enumeration ends at the first error
-    // (DXGI_ERROR_NOT_FOUND past the last adapter).
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return out;
-        };
-        for i in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(i) else {
-                break;
-            };
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
-            };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned() != 0 {
-                continue;
-            }
-            let len = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            out.push(EncodeDevice {
-                id: luid_id(desc.AdapterLuid),
-                name: String::from_utf16_lossy(&desc.Description[..len]),
-                vendor: Some(desc.VendorId),
-                hardware: true,
-            });
-        }
-    }
-    out
+    ib_capture::gpu_adapters()
+        .into_iter()
+        .map(|a| EncodeDevice {
+            id: a.id,
+            name: a.name,
+            vendor: Some(a.vendor),
+            hardware: true,
+        })
+        .collect()
 }
 
 pub struct MfEncoder {

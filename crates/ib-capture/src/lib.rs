@@ -26,6 +26,8 @@ mod vdd_settings;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_adapters;
+#[cfg(windows)]
 pub use vdd_settings::{
     COMMON_MODES, MONITORS as VDD_MONITORS, settings_modes as vdd_settings_modes,
     settings_xml as vdd_settings_xml,
@@ -43,6 +45,8 @@ pub use shared::{SharedCapture, SharedSource};
 mod x11;
 #[cfg(windows)]
 pub use windows::{WindowsScreenSource, windows_displays};
+#[cfg(windows)]
+pub use windows_adapters::{GpuAdapter, adapter_id_of, gpu_adapters};
 #[cfg(target_os = "linux")]
 pub use x11::X11ScreenSource;
 

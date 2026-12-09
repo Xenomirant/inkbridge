@@ -20,13 +20,15 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
-use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::capture::{
+    CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler,
+};
 use windows_capture::frame::Frame as WgcFrame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings,
 };
 
 use crate::{CaptureError, Display, Frame, FrameData, GpuFrame, ScreenSource};
@@ -235,6 +237,9 @@ pub struct WindowsScreenSource {
     control: Option<CaptureControl<Handler, String>>,
     gpu: bool,
     display: Option<u64>,
+    /// The adapter to capture on ([`crate::gpu_adapters`]); `None`: the
+    /// one Windows prefers for this program.
+    adapter: Option<String>,
 }
 
 impl std::fmt::Debug for WindowsScreenSource {
@@ -253,6 +258,7 @@ impl WindowsScreenSource {
             control: None,
             gpu: false,
             display: None,
+            adapter: None,
         }
     }
 
@@ -263,6 +269,7 @@ impl WindowsScreenSource {
             control: None,
             gpu: true,
             display: None,
+            adapter: None,
         }
     }
 
@@ -271,6 +278,15 @@ impl WindowsScreenSource {
     #[must_use]
     pub fn on_display(mut self, id: u64) -> Self {
         self.display = Some(id);
+        self
+    }
+
+    /// Captures on the graphics adapter `id` ([`crate::gpu_adapters`]),
+    /// so a hardware encoder there gets the frames without a copy between
+    /// GPUs; Windows copies the picture to it if the display is on another.
+    #[must_use]
+    pub fn on_adapter(mut self, id: Option<String>) -> Self {
+        self.adapter = id;
         self
     }
 
@@ -308,21 +324,12 @@ impl ScreenSource for WindowsScreenSource {
         let x0 = u32::try_from(region.x.max(0)).unwrap_or(0);
         let y0 = u32::try_from(region.y.max(0)).unwrap_or(0);
         let crop = (x0, y0, x0 + region.width, y0 + region.height);
-        let settings = Settings::new(
-            monitor,
-            CursorCaptureSettings::WithCursor,
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            Flags {
-                mailbox: self.mailbox.clone(),
-                crop,
-                gpu: self.gpu,
-            },
-        );
-        let control = Handler::start_free_threaded(settings)
+        let flags = Flags {
+            mailbox: self.mailbox.clone(),
+            crop,
+            gpu: self.gpu,
+        };
+        let control = start_on(monitor, flags, self.adapter.clone())
             .map_err(|e| CaptureError::Unavailable(format!("{e:?}")))?;
         self.control = Some(control);
         Ok(())
@@ -340,6 +347,133 @@ impl ScreenSource for WindowsScreenSource {
             .wait_timeout_while(slot, timeout, |s| s.is_none())
             .map_err(|_| CaptureError::Failed("capture mailbox poisoned".into()))?;
         Ok(slot.take())
+    }
+}
+
+type CaptureResult = Result<(), GraphicsCaptureApiError<String>>;
+
+/// `windows-capture`'s `start_free_threaded`, with the D3D11 device made on
+/// the chosen adapter ([`crate::windows_adapters::device_on`]) instead of
+/// the default one: a capture thread with a dispatcher queue and a message
+/// loop, stopped by [`CaptureControl::stop`] (`WM_QUIT`).
+fn start_on(
+    monitor: Monitor,
+    flags: Flags,
+    adapter: Option<String>,
+) -> Result<CaptureControl<Handler, String>, GraphicsCaptureApiError<String>> {
+    use std::sync::mpsc;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::WinRT::{
+        CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+        DispatcherQueueOptions, RO_INIT_MULTITHREADED, RoInitialize,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+    type Callback = Arc<parking_lot::Mutex<Handler>>;
+    type Started = (Arc<std::sync::atomic::AtomicBool>, Callback);
+
+    let (started_tx, started_rx) = mpsc::channel::<Started>();
+    let thread = std::thread::spawn(move || -> CaptureResult {
+        // SAFETY: initialises WinRT for this thread (multithreaded, as
+        // windows-capture does); S_FALSE means it already was.
+        if let Err(e) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+            && e.code() != windows::Win32::Foundation::S_FALSE
+        {
+            return Err(GraphicsCaptureApiError::FailedToInitWinRT);
+        }
+        let options = DispatcherQueueOptions {
+            dwSize: u32::try_from(std::mem::size_of::<DispatcherQueueOptions>())
+                .unwrap_or(u32::MAX),
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        // SAFETY: valid options for a queue on this thread.
+        let controller = unsafe { CreateDispatcherQueueController(options) }
+            .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?;
+        // SAFETY: no preconditions.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let (device, context) = crate::windows_adapters::device_on(adapter.as_deref())
+            .map_err(|e| GraphicsCaptureApiError::NewHandlerError(format!("D3D11 device: {e}")))?;
+        let result = Arc::new(parking_lot::Mutex::new(None));
+        let callback: Callback = Arc::new(parking_lot::Mutex::new(
+            Handler::new(Context {
+                flags,
+                device: device.clone(),
+                device_context: context.clone(),
+            })
+            .map_err(GraphicsCaptureApiError::NewHandlerError)?,
+        ));
+        let mut capture = GraphicsCaptureApi::new(
+            device,
+            context,
+            monitor
+                .try_into()
+                .map_err(|_| GraphicsCaptureApiError::ItemConvertFailed)?,
+            callback.clone(),
+            CursorCaptureSettings::WithCursor,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            thread_id,
+            result.clone(),
+        )
+        .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
+        capture
+            .start_capture()
+            .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
+        started_tx
+            .send((capture.halt_handle(), callback))
+            .map_err(|_| GraphicsCaptureApiError::FailedToStartCaptureThread)?;
+
+        message_loop()?;
+        // Shut the queue down, then pump until it says it is done.
+        let shutdown = controller
+            .ShutdownQueueAsync()
+            .map_err(|_| GraphicsCaptureApiError::FailedToShutdownDispatcherQueue)?;
+        shutdown
+            .SetCompleted(&windows_future::AsyncActionCompletedHandler::new(
+                move |_, _| {
+                    // SAFETY: posts WM_QUIT to this (the calling) thread.
+                    unsafe { PostQuitMessage(0) };
+                    Ok(())
+                },
+            ))
+            .map_err(|_| GraphicsCaptureApiError::FailedToSetDispatcherQueueCompletedHandler)?;
+        message_loop()?;
+        capture.stop_capture();
+        match result.lock().take() {
+            Some(e) => Err(GraphicsCaptureApiError::FrameHandlerError(e)),
+            None => Ok(()),
+        }
+    });
+    match started_rx.recv() {
+        Ok((halt, callback)) => Ok(CaptureControl::new(thread, halt, callback)),
+        Err(_) => match thread.join() {
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(())) => Err(GraphicsCaptureApiError::FailedToStartCaptureThread),
+            Err(_) => Err(GraphicsCaptureApiError::FailedToJoinThread),
+        },
+    }
+}
+
+/// Runs this thread's messages until `WM_QUIT`.
+fn message_loop() -> CaptureResult {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    };
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: a valid MSG out-pointer; messages of this thread.
+        match unsafe { GetMessageW(&mut message, None, 0, 0).0 } {
+            -1 => return Err(GraphicsCaptureApiError::FailedToRunMessageLoop),
+            0 => return Ok(()),
+            // SAFETY: dispatching the message just received.
+            _ => unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            },
+        }
     }
 }
 
