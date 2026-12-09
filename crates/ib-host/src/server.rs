@@ -3451,8 +3451,11 @@ mod tests {
         let capped = 1_000_000 / u64::from(crate::idle::IDLE_FPS) * 9 / 10;
 
         // Alone, its pen rests for longer than the idle time: every frame.
+        // Two frames closer than the cap prove it; the windows are long
+        // enough for a busy CI machine, which streams slower than the cap
+        // at times (macOS: 8 frames, 30 ms apart at least, in 0.4 s).
         let start = crate::clock::now_us();
-        tokio::time::sleep(ms(1_500)).await;
+        tokio::time::sleep(ms(2_200)).await;
         let (gap, frames) = shortest_gap(&times, start + 1_100_000, crate::clock::now_us());
         assert!(
             gap < capped,
@@ -3492,7 +3495,7 @@ mod tests {
                 .unwrap();
             tokio::time::sleep(ms(20)).await;
         }
-        tokio::time::sleep(ms(560)).await;
+        tokio::time::sleep(ms(1_100)).await;
         let (gap, frames) = shortest_gap(&times, from, crate::clock::now_us());
         assert!(
             gap < capped,
