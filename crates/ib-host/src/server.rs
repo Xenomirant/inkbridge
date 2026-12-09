@@ -316,7 +316,7 @@ struct SessionState {
     encoders: tokio::sync::mpsc::UnboundedSender<ib_encode::EncoderInfo>,
     encoder_news: tokio::sync::mpsc::UnboundedReceiver<ib_encode::EncoderInfo>,
     /// The encoder the tablet was last told of: a new picture on the same
-    /// encoder (another display) says nothing.
+    /// encoder (another display) is not reported again.
     told_encoder: Option<ib_encode::EncoderInfo>,
 }
 
@@ -4500,8 +4500,8 @@ mod tests {
 
     /// A tablet with a picture is told which encoder it comes from once
     /// the encoder runs. The fake screen gives frames in memory, which
-    /// only the software encoder takes: with nothing chosen and no fall
-    /// back, it is the encoder the host meant to use.
+    /// only the software encoder takes: with nothing chosen and no
+    /// fallback, it is the host's intended encoder.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tablet_is_told_the_encoder() {
         let (host, identity, addr, _sink) = several_host(1);
@@ -4535,9 +4535,9 @@ mod tests {
         assert_eq!(told, 0, "the same encoder again");
     }
 
-    /// An app before 0.8 can't read `Encoder`: it is never sent one. The
-    /// session is short, as a software encoder held long would make
-    /// another test's picture a second one, at a lower rate.
+    /// An app before 0.8 can't read `Encoder`, so it is never sent one.
+    /// The session is short: a software encoder held long would make
+    /// another test's software encoder run shared, at a lower rate.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_older_app_is_not_told_the_encoder() {
         let (host, identity, addr, _sink) = several_host(1);

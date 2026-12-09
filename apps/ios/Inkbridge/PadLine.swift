@@ -5,8 +5,8 @@ import Foundation
 enum PadLine {
     /// The toolbar's status with video: the computer, the link and the
     /// end-to-end latency. `detailed` (a tap) adds the stages, and the
-    /// core's encoder note when the picture doesn't come from the
-    /// computer's usual encoder; the short form never names the encoder.
+    /// core's note on a fallback encoder; the short form never names the
+    /// encoder.
     static func status(host: String, usb: Bool, latency: LatencyReport, detailed: Bool) -> String {
         let link = usb ? "USB" : "Wi-Fi"
         guard detailed else {
@@ -21,7 +21,7 @@ enum PadLine {
 
     /// A status line with the core's note on the computer's video encoder
     /// (`LatencyReport.encoder`), when it names one: the software encoder
-    /// or another hardware encoder than the usual one.
+    /// or another hardware encoder it fell back to.
     static func status(_ line: String, encoder: String?) -> String {
         guard let encoder, !encoder.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
         return "\(line) · \(encoder)"

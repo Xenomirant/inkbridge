@@ -200,10 +200,10 @@ struct Made {
     info: EncoderInfo,
 }
 
-/// Whether the encoder on device `device` of backend `backend` is the one
-/// the host meant to use: the device the user `chosen` (`--encoder`,
-/// Advanced), whatever it is, or without a choice `first`, the first
-/// candidate (backend, device) before any backend was given up.
+/// Whether the encoder on device `device` of backend `backend` is the
+/// host's intended encoder: the device the user chose (`chosen`;
+/// `--encoder`, Advanced), whatever it is, or without a choice `first`,
+/// the first candidate (backend, device) before any backend was given up.
 fn meant_to_use(
     chosen: Option<&str>,
     first: Option<(&str, &str)>,
@@ -423,7 +423,7 @@ impl VideoPipeline {
 
     /// Sends `to` the encoder the picture comes from, as soon as it runs
     /// (at once if one does), and again whenever another one takes over:
-    /// the fall back to software, or a rebuild on a different encoder.
+    /// the fallback to software, or a rebuild on a different encoder.
     pub fn report_encoders(&self, to: tokio::sync::mpsc::UnboundedSender<EncoderInfo>) {
         let _ = self.commands.send(VideoCommand::ReportEncoders(to));
     }
@@ -567,7 +567,7 @@ fn make_encoder(
                     "video encoder"
                 );
                 // Another encoder on the device failed to set up first
-                // (Media Foundation), or this isn't the one meant.
+                // (Media Foundation), or this isn't the intended one.
                 let first_choice = opened.skipped.is_empty()
                     && meant_to_use(
                         chosen.as_deref(),
@@ -710,7 +710,7 @@ struct Told {
     /// The encoder reported last.
     last: Option<EncoderInfo>,
     /// The pipeline fell back to CPU capture and the software encoder:
-    /// encoders from then on aren't the one meant.
+    /// encoders from then on are fallbacks.
     fell_back: bool,
 }
 
@@ -760,7 +760,7 @@ struct Pipeline {
     was_idle: bool,
     /// The time in µs: [`ib_clock::now_us`], fake in tests.
     clock: Box<dyn Fn() -> u64 + Send>,
-    /// What the tablet hears of its encoder.
+    /// Encoder reports for the tablet.
     told: Told,
 }
 
@@ -948,8 +948,8 @@ impl Pipeline {
         }
         match made {
             Ok(mut made) => {
-                // After the fall back to CPU capture, the software encoder
-                // leads the list, but it is still a fall back.
+                // After the fallback to CPU capture, the software encoder
+                // leads the list, but it is still a fallback.
                 made.info.first_choice &= !self.told.fell_back;
                 note_hardware_given_up(&self.problems, self.given_up.why().as_deref());
                 self.encoder_max = made.encoder.config().bitrate_kbps;
@@ -967,7 +967,7 @@ impl Pipeline {
     }
 
     /// Reports the encoder in use if it differs from the one reported
-    /// last (a rebuild of the same encoder says nothing).
+    /// last (a rebuild of the same encoder is not reported).
     fn report_encoder(&mut self) {
         let (Some(to), Some(made)) = (&self.told.to, &self.encoder) else {
             return;
@@ -1313,7 +1313,7 @@ mod tests {
         }
     }
 
-    /// What the factory of [`start_faked`] says about its fake encoders:
+    /// The [`EncoderInfo`] of the fake encoders of [`start_faked`]:
     /// each is the first of its list (the software one leads the list for
     /// frames in memory), so only the pipeline knows it fell back.
     fn fake_info(tag: u8) -> EncoderInfo {
@@ -1659,10 +1659,9 @@ mod tests {
         seen
     }
 
-    /// The tablet hears which encoder its picture comes from when the
-    /// first one starts, and again when the pipeline falls back to
-    /// software; the rebuilds of the hardware encoder in between are the
-    /// same encoder and say nothing.
+    /// The pipeline reports its encoder when the first one starts, and
+    /// again when it falls back to software; the rebuilds of the hardware
+    /// encoder in between are the same encoder and are not reported.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_encoder_is_reported_at_start_and_on_fallback() {
         let problems = Problems::default();
@@ -1711,9 +1710,9 @@ mod tests {
         assert_eq!(reported(&mut info_rx).await, [("hard".into(), false, true)]);
     }
 
-    /// The encoder the user chose is the one meant, even the CPU or one
+    /// The encoder the user chose is the intended one, even the CPU or one
     /// that isn't first; without a choice it is the list's first. Any
-    /// other is a fall back, as is the first once given up.
+    /// other is a fallback, as is the first once given up.
     #[test]
     fn the_chosen_or_first_encoder_is_the_one_meant() {
         let first = Some(("media-foundation", "igpu"));

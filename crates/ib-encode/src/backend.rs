@@ -45,17 +45,16 @@ pub struct EncodeDevice {
 }
 
 /// Which encoder a session's picture comes from, as the tablet is told
-/// (protocol `Encoder`): it says so when this isn't the encoder the host
-/// meant to use.
+/// (protocol `Encoder`), including whether it is a fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderInfo {
     /// The device's name, as `--list-encoders` and Advanced show it.
     pub name: String,
     /// It encodes on the CPU.
     pub software: bool,
-    /// It is the encoder the host meant to use: the one the user chose
+    /// It is the host's intended encoder: the one the user chose
     /// (`--encoder`, Advanced) or, without a choice, the first of
-    /// [`candidates`]; not one it fell back to.
+    /// [`candidates`]; not a fallback.
     pub first_choice: bool,
 }
 
@@ -356,7 +355,7 @@ mod tests {
         assert_eq!(ids(&got), ["openh264/cpu"]);
     }
 
-    /// The tablet hears the device's name, and that the CPU is software.
+    /// It carries the device's name, and marks the CPU as software.
     #[test]
     fn encoder_info_names_the_device() {
         assert_eq!(

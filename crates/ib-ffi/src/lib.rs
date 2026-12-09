@@ -158,10 +158,9 @@ pub struct LatencyReport {
     pub rtt_ms: f32,
     /// Bitrate the tablet currently asks for (adaptive), Mbit/s.
     pub bitrate_mbps: f32,
-    /// The computer's video encoder, for the stats line, when it isn't
-    /// the computer's first choice: "software encoder" or "encoder:
-    /// <name>". `None` for the usual encoder (and with computers before
-    /// protocol 0.8), so the line shows nothing more.
+    /// The computer's video encoder, for the stats line, when it is a
+    /// fallback: "software encoder" or "encoder: <name>". `None` for the
+    /// intended encoder and with computers before protocol 0.8.
     pub encoder: Option<String>,
 }
 
@@ -235,10 +234,10 @@ impl Telemetry {
     }
 }
 
-/// What the stats line says about the computer's video encoder (protocol
-/// 0.8 `Encoder`): nothing for the encoder the computer meant to use,
-/// even the CPU its user chose; otherwise which one it fell back to, as
-/// that explains a smaller picture or a lower frame rate.
+/// The stats line's note on the computer's video encoder (protocol 0.8
+/// `Encoder`): `None` for the intended encoder, including a CPU encoder
+/// the user chose; otherwise the fallback, which explains a smaller
+/// picture or a lower frame rate.
 fn encoder_note(name: &str, software: bool, first_choice: bool) -> Option<String> {
     let name = name.trim();
     if first_choice {
@@ -1264,7 +1263,8 @@ struct HostState {
 }
 
 impl HostState {
-    /// Nothing heard from the computer yet: the region from its hello.
+    /// The state before any message from the computer, with the region
+    /// from its hello.
     fn new(initial_region: ib_protocol::Region, closed: Arc<AtomicBool>) -> Self {
         Self {
             region: Arc::new(Mutex::new(initial_region)),
@@ -1521,9 +1521,8 @@ mod tests {
         assert_eq!(tablet_or_another("Pad"), "Pad");
     }
 
-    /// The stats line names the encoder only when it isn't the computer's
-    /// first choice (its user's choice, or else its own): the software
-    /// encoder, or another hardware encoder, it fell back to.
+    /// The stats line names the encoder only for a fallback, software or
+    /// hardware; the user's choice, even the CPU, is not one.
     #[test]
     fn the_encoder_is_named_only_when_it_is_not_the_first_choice() {
         assert_eq!(encoder_note("Enc A", false, true), None);

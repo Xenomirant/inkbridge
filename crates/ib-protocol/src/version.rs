@@ -53,8 +53,7 @@ pub const PEN_ELSEWHERE_MINOR: u16 = 7;
 /// First minor version whose hosts understand `Addresses` (ADR-0017).
 pub const ADDRESSES_MINOR: u16 = 8;
 
-/// First minor version whose clients understand `Encoder`: the same 0.8
-/// that brought `Addresses`.
+/// First minor version whose clients understand `Encoder`.
 pub const ENCODER_MINOR: u16 = 8;
 
 #[cfg(test)]
