@@ -61,8 +61,37 @@ use crate::{
     VideoEncoder,
 };
 
-/// How long `encode` waits for the hardware to return the frame it was fed.
-const OUTPUT_WAIT: Duration = Duration::from_millis(50);
+/// How long `encode` waits for the hardware (to ask for input, then to
+/// return the frame it was fed) before the encoder counts as stuck and is
+/// rebuilt. A frame takes a few milliseconds; while another process keeps
+/// the GPU busy, the encoder's output can take over 50 ms, which the old
+/// limit (50 ms) took for a stuck encoder: reopening it cost more (about
+/// 100 ms without a picture and a keyframe) than waiting, and happened
+/// again at once (measured 2026-12-09, RTX 5060 at 100% from another
+/// process: 8 reopens in 7 s).
+const STUCK_AFTER: Duration = Duration::from_millis(500);
+
+/// A frame slower than this is logged (debug): the GPU is busy.
+const SLOW_FRAME: Duration = Duration::from_millis(50);
+
+/// Calls `poll` every 200 µs until it has a value, for at most `patience`
+/// from `since`; then fails with `stuck`.
+fn wait_for<T>(
+    since: Instant,
+    patience: Duration,
+    stuck: &str,
+    mut poll: impl FnMut() -> Result<Option<T>, EncodeError>,
+) -> Result<T, EncodeError> {
+    loop {
+        if let Some(v) = poll()? {
+            return Ok(v);
+        }
+        if since.elapsed() > patience {
+            return Err(EncodeError::Failed(stuck.into()));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
 
 fn err(context: &str) -> impl Fn(windows::core::Error) -> EncodeError + '_ {
     move |e| EncodeError::Unavailable(format!("{context}: {e}"))
@@ -436,17 +465,17 @@ impl VideoEncoder for MfEncoder {
         self.convert(&gpu.texture)?;
 
         // Wait for the encoder to ask for input (it normally already has).
-        let deadline = Instant::now() + OUTPUT_WAIT;
-        let mut early = self.pump()?;
-        while self.need_input == 0 {
-            if Instant::now() > deadline {
-                return Err(EncodeError::Failed(
-                    "hardware encoder stopped asking for input".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-            early = self.pump()?.or(early);
-        }
+        let started = Instant::now();
+        let mut early = None;
+        wait_for(
+            started,
+            STUCK_AFTER,
+            "hardware encoder stopped asking for input",
+            || {
+                early = self.pump()?.or(early.take());
+                Ok((self.need_input > 0).then_some(()))
+            },
+        )?;
 
         if force_keyframe && let Some(api) = &self.codec_api {
             // SAFETY: valid ICodecAPI, VARIANT built for VT_UI4.
@@ -475,19 +504,22 @@ impl VideoEncoder for MfEncoder {
         self.frame_index += 1;
 
         // Wait for this frame's output: low-latency mode emits one per input.
-        let mut output = early;
-        while output.is_none() {
-            if Instant::now() > deadline {
-                return Err(EncodeError::Failed(
-                    "hardware encoder produced no output in time".into(),
-                ));
-            }
-            output = self.pump()?;
-            if output.is_none() {
-                std::thread::sleep(Duration::from_micros(200));
-            }
+        let (mut data, key) = match early {
+            Some(output) => output,
+            None => wait_for(
+                started,
+                STUCK_AFTER,
+                "hardware encoder produced no output in time",
+                || self.pump(),
+            )?,
+        };
+        let took = started.elapsed();
+        if took > SLOW_FRAME {
+            tracing::debug!(
+                ms = took.as_millis(),
+                "slow hardware encode: the GPU is busy"
+            );
         }
-        let (mut data, key) = output.expect("checked above");
         // Some encoders keep SPS/PPS only in the media type: prepend them
         // to keyframes so the decoder can always start there.
         if key && !has_nal(&data, 7) && !self.sequence_header.is_empty() {
@@ -982,6 +1014,23 @@ fn tracing_like_debug(key: &GUID, e: &windows::core::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_encoder_is_waited_for_and_a_stuck_one_given_up() {
+        let started = Instant::now();
+        // Answers after 80 ms: slower than the old 50 ms limit, still waited for.
+        let late = wait_for(started, STUCK_AFTER, "stuck", || {
+            Ok((started.elapsed() > Duration::from_millis(80)).then_some(7))
+        });
+        assert_eq!(late.unwrap(), 7);
+
+        let started = Instant::now();
+        let never = wait_for(started, Duration::from_millis(30), "stuck", || {
+            Ok(None::<u8>)
+        });
+        assert!(matches!(never, Err(EncodeError::Failed(why)) if why == "stuck"));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
 
     #[test]
     fn finds_nal_types_with_both_start_codes() {
