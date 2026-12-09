@@ -126,17 +126,21 @@ app are in; a v0.1.1 release is drafted on GitHub. The order from here:
    the app and on PATH; `docs/agents.md`. Then: check the LaunchAgent on the Mac and the systemd
    unit on a Linux desktop; pasting a pairing code in the Android app (agents can relay text, not
    only a QR code).
-4. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
+4. **The computer dials the tablet on Wi-Fi too (ADR-0017, decided 2026-12-09).** No firewall
+   exception or admin rights on the default path: the tablet advertises with DNS-SD (an anonymous,
+   keyed tag), the computer browses through the OS and dials out; QR pairing unchanged. Found when
+   the installed app was blocked by the firewall on the campus network.
+5. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
    long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide (done
    2026-12-09), and the latency table (`docs/latency.md`: Windows over Wi-Fi).
-5. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
+6. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
    refactors: real touch through uinput and the portal, two sessions, the extra screen; the iPad over
    `usbmuxd`; then NVENC on Linux (ADR-0015 step 3).
-6. **Desktop app.** The tablet's display choice and keyboard state in the window, a first-run guide,
+7. **Desktop app.** The tablet's display choice and keyboard state in the window, a first-run guide,
    the encoder/GPU view; macOS and Linux runs.
-7. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–6 have no blockers:
+8. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–7 have no blockers:
    per-user installers, the macOS permission guide, troubleshooting notes, a security review.
-8. **Handwriting (M5)**, then the rest of M6.
+9. **Handwriting (M5)**, then the rest of M6.
 
 Later, not scheduled: HEVC/AV1 (when a tablet and encoder pair benefits), V4L2 encoders for ARM
 Linux boards, `cargo-fuzz` and criterion benchmarks (from the engineering practices).
