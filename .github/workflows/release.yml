@@ -76,16 +76,17 @@ jobs:
             libpipewire-0.3-dev libspa-0.2-dev libva-dev libclang-dev patchelf
       - name: Tauri CLI
         run: cargo install tauri-cli --version 2.13.0 --locked
+      # The command-line host goes into the bundle too (ADR-0016).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build and bundle
-        working-directory: apps/desktop
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         shell: bash
         run: |
           if [ -n "$VERSION" ]; then
-            cargo tauri build --bundles ${{ matrix.bundles }} --ci --config "{\"version\":\"$VERSION\"}"
+            tools/build-desktop.sh --bundles ${{ matrix.bundles }} --ci --config "{\"version\":\"$VERSION\"}"
           else
-            cargo tauri build --bundles ${{ matrix.bundles }} --ci
+            tools/build-desktop.sh --bundles ${{ matrix.bundles }} --ci
           fi
       - name: Collect the installers
         shell: bash
@@ -102,16 +103,14 @@ jobs:
             Linux) cp appimage/*.AppImage deb/*.deb "$out/" ;;
           esac
           ls -la "$out"
-      # The command-line host: diagnostics, and one-time setups the app
-      # has no button for yet (Linux pen pressure: --setup-uinput).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The command-line host on its own too, for computers without the
+      # app (headless, agents: docs/agents.md); built by the step above.
       - name: Command-line host
         shell: bash
         run: |
-          cargo build --release -p ib-host --bin inkbridge-host
           os=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
           if [ "$RUNNER_OS" = Windows ]; then
-            7z a "$GITHUB_WORKSPACE/dist/inkbridge-host_${os}.zip" ./target/release/inkbridge-host.exe
+            7z a "$GITHUB_WORKSPACE/dist/inkbridge-host_${os}.zip" ./target/release/inkbridge-host.exe ./target/release/inkbridge-hostw.exe
           else
             tar -czf "$GITHUB_WORKSPACE/dist/inkbridge-host_${os}.tar.gz" -C target/release inkbridge-host
           fi

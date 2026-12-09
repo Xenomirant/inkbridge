@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/inkbridge-host", "binaries/inkbridge-hostw"],
+    "windows": {
+      "nsis": {
+        "installerHooks": "installer-hooks.nsh"
+      }
+    }
+  }
+}

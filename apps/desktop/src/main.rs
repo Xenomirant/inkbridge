@@ -11,9 +11,8 @@
 // Tauri hands commands their arguments (the app handle) by value.
 #![allow(clippy::needless_pass_by_value)]
 
-mod settings;
-
-use std::path::Path;
+use ib_host::control::{self, Endpoint, Reply, Request};
+use ib_host::settings;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -387,14 +386,7 @@ fn options() -> ServiceOptions {
 
 /// What the host starts with, given the app's settings.
 fn options_from(settings: &settings::Settings) -> ServiceOptions {
-    ServiceOptions {
-        adb: settings.adb,
-        several_tablets: settings.several_tablets,
-        max_tablets: settings.max_tablets,
-        encoder: settings.encoder.clone(),
-        runner: Runner::App,
-        ..ServiceOptions::default()
-    }
+    settings::options(settings, Runner::App)
 }
 
 /// Stops the host and starts it again with the current settings.
@@ -674,45 +666,61 @@ fn news(before: &HostStatus, now: &HostStatus) -> Vec<String> {
         .collect()
 }
 
-/// Past this size the log moves to `inkbridge.log.1` when Inkbridge
-/// starts (one old log is kept); below it, each run appends.
-const LOG_LIMIT: u64 = 4 * 1024 * 1024;
-
-/// Opens the log in `dir` for appending: starting Inkbridge again (which
-/// then shows the running one and exits) must not wipe the running one's
-/// log.
-fn open_log(dir: &Path, limit: u64) -> std::io::Result<std::fs::File> {
-    let path = dir.join("inkbridge.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > limit) {
-        // Windows refuses while the running app has it open: append then.
-        let _ = std::fs::rename(&path, dir.join("inkbridge.log.1"));
+/// Serves the control endpoint (ADR-0016), so `inkbridge-host --status`,
+/// `--pair`, `--set` and agents reach the app's host. A host already
+/// running (in the background, or a terminal) is asked to stop first: the
+/// app, started by the user, takes over.
+async fn claim_endpoint() -> anyhow::Result<Option<control::Server>> {
+    let at = Endpoint::for_user();
+    match control::serve(&at).await {
+        Ok(server) => return Ok(Some(server)),
+        Err(control::ServeError::AlreadyRunning) => {}
+        Err(e) => {
+            tracing::warn!("{e}: the command line can't reach this host");
+            return Ok(None);
+        }
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    tracing::info!("another Inkbridge host is running; asking it to stop");
+    if let Err(e) = control::send(&at, Request::Stop).await {
+        tracing::warn!("asking it to stop: {e}");
+    }
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        match control::serve(&at).await {
+            Ok(server) => return Ok(Some(server)),
+            Err(control::ServeError::AlreadyRunning) => {}
+            Err(e) => {
+                tracing::warn!("{e}: the command line can't reach this host");
+                return Ok(None);
+            }
+        }
+    }
+    anyhow::bail!("another Inkbridge host is running and didn't stop")
 }
 
-/// Logs go to a file next to the host's identity: the app has no console.
-fn init_logging() {
-    let dir = ib_host::storage::config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    match open_log(&dir, LOG_LIMIT) {
-        Ok(file) => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(Mutex::new(file))
-            .init(),
-        Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
+/// Answers the command line until the app quits.
+async fn answer_requests(app: AppHandle, mut server: control::Server) {
+    while let Some(incoming) = server.next().await {
+        match incoming.request {
+            Request::Stop => {
+                incoming.answer(Reply::done());
+                stop(&app);
+            }
+            Request::Reload => {
+                let reply = restart_service(&app).map_or_else(Reply::failed, |()| Reply::done());
+                incoming.answer(reply);
+            }
+            ref request => {
+                let reply = match app.state::<AppState>().with(Service::handle) {
+                    Ok(service) => control::answer(&service, Runner::App, request)
+                        .await
+                        .unwrap_or_else(|| Reply::failed("not handled")),
+                    Err(e) => Reply::failed(e),
+                };
+                incoming.answer(reply);
+            }
+        }
     }
-    // A panic's message goes to stderr, which the app doesn't have.
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("Inkbridge panicked: {info}");
-        default(info);
-    }));
 }
 
 /// The one-time admin setups relaunch this program with admin rights and
@@ -746,7 +754,7 @@ fn main() {
     if let Some(code) = run_admin_flag() {
         std::process::exit(code);
     }
-    init_logging();
+    ib_host::logfile::init();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Started again: show the running one instead.
@@ -785,8 +793,13 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let server = tauri::async_runtime::block_on(claim_endpoint())
+                .inspect_err(|e| tracing::error!("Inkbridge couldn't start: {e:#}"))?;
             let service = start_service()
                 .inspect_err(|e| tracing::error!("Inkbridge couldn't start: {e:#}"))?;
+            if let Some(server) = server {
+                tauri::async_runtime::spawn(answer_requests(app.handle().clone(), server));
+            }
             let first_run = tauri::async_runtime::block_on(service.host().paired_count()) == 0;
             *app.state::<AppState>()
                 .service
@@ -954,33 +967,5 @@ mod tests {
         assert!(!capture.restart);
         assert!(open_settings("screen-capture".into()).is_err());
         assert!(open_settings("https://example.com".into()).is_err());
-    }
-
-    /// Starting Inkbridge again appends to the log; a long log moves aside.
-    #[test]
-    fn the_log_is_appended_to_and_moves_aside_when_long() {
-        let dir = std::env::temp_dir().join(format!("inkbridge-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("inkbridge.log");
-        std::fs::write(&log, "first run\n").unwrap();
-        let mut file = open_log(&dir, 100).unwrap();
-        std::io::Write::write_all(&mut file, b"second run\n").unwrap();
-        drop(file);
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "first run\nsecond run\n"
-        );
-        assert!(!dir.join("inkbridge.log.1").exists());
-
-        let big = "x".repeat(101);
-        std::fs::write(&log, &big).unwrap();
-        drop(open_log(&dir, 100).unwrap());
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("inkbridge.log.1")).unwrap(),
-            big
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
