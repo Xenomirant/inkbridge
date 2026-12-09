@@ -227,6 +227,55 @@ struct Source {
     last_touch_us: u64,
     /// Told whether the pen is on another tablet, if the session asked.
     watch: Option<Watching>,
+    /// How evenly the current gesture's frames arrive (for the debug log).
+    touch_stats: Option<TouchStats>,
+}
+
+/// Arrival of one gesture's touch frames, logged when it ends: the network
+/// can hold frames back and deliver them in a burst, which the computer
+/// shows as a stutter.
+#[derive(Debug, Clone, Copy)]
+struct TouchStats {
+    start_us: u64,
+    last_us: u64,
+    frames: u32,
+    max_gap_us: u64,
+    /// Gaps over 30 ms (two frames of a 60 Hz screen).
+    long_gaps: u32,
+}
+
+impl TouchStats {
+    const LONG_GAP_US: u64 = 30_000;
+
+    fn new(now_us: u64) -> Self {
+        Self {
+            start_us: now_us,
+            last_us: now_us,
+            frames: 1,
+            max_gap_us: 0,
+            long_gaps: 0,
+        }
+    }
+
+    fn frame(&mut self, now_us: u64) {
+        let gap = now_us.saturating_sub(self.last_us);
+        self.max_gap_us = self.max_gap_us.max(gap);
+        if gap > Self::LONG_GAP_US {
+            self.long_gaps += 1;
+        }
+        self.frames += 1;
+        self.last_us = now_us;
+    }
+
+    fn log(&self) {
+        tracing::debug!(
+            frames = self.frames,
+            ms = self.last_us.saturating_sub(self.start_us) / 1000,
+            max_gap_ms = self.max_gap_us / 1000,
+            long_gaps = self.long_gaps,
+            "touch gesture"
+        );
+    }
 }
 
 /// A session's [`PenWatch`] and what it was last told (a session starts
@@ -253,6 +302,7 @@ impl Source {
             fling_due_us: 0,
             last_touch_us: 0,
             watch: None,
+            touch_stats: None,
         }
     }
 
@@ -314,6 +364,15 @@ impl Source {
         let frame = self.touch.map(&contacts, self.region, pointer);
         inject_touch(sink, &frame);
         self.last_touch_us = now_us;
+        match &mut self.touch_stats {
+            Some(stats) => stats.frame(now_us),
+            None => self.touch_stats = Some(TouchStats::new(now_us)),
+        }
+        if self.touch.keep_alive().is_none()
+            && let Some(stats) = self.touch_stats.take()
+        {
+            stats.log();
+        }
     }
 
     #[expect(
@@ -688,6 +747,18 @@ fn source_in<'a>(
 }
 
 fn inject_touch(sink: &mut dyn PenSink, frame: &[TouchPoint]) {
+    // For measuring gestures: RUST_LOG=ib_host::touch_frames=trace
+    if tracing::enabled!(target: "ib_host::touch_frames", tracing::Level::TRACE) {
+        for p in frame {
+            tracing::trace!(
+                target: "ib_host::touch_frames",
+                id = p.id,
+                x = p.at.x,
+                y = p.at.y,
+                phase = ?p.phase,
+            );
+        }
+    }
     if let Err(e) = sink.pointer().map_or_else(
         || Err(InjectError::unsupported("touch")),
         |p| p.touch(frame),
