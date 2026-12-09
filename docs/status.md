@@ -698,15 +698,23 @@ it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus
 
 ## One-finger touch when no pen is around (2026-12-07)
 Decisions and their reasons: ADR-0018 (`docs/adr/0018-one-finger-touch.md`). Where the computer takes real
-touch (`TouchGestures { native: true }`), a touch that starts more than 1 s after the last pen event
-(hover, contact or leaving range) goes to it as on its own touchscreen: every finger is a contact at
+touch (`TouchGestures { native: true }`), a touch that starts while the pen is out of range, more than
+1 s after its last event (hover, contact or leaving range), goes to it as on its own touchscreen. A
+pen hovering or touching counts as around however long it rests still. Every finger is a contact at
 once, a tap is a click, a drag scrolls or moves, a long press is whatever the OS does with touch. Up to
 five fingers, each with a stable id while it is down. The kind of touch is chosen when its first
 finger lands and kept until every finger is up; the pen coming near (even hovering), the OS
-cancelling the fingers or the switch turning off cancel it without a click. Sooner after the pen,
-fingers keep the two-finger rules above (palm rejection while writing).
+cancelling the fingers or the switch turning off cancel it without a click. While the pen is in
+range, and sooner after it left, fingers keep the two-finger rules above (palm rejection while
+writing).
 - A "Touch" switch on the pad, next to Ink, turns it off; on by default, kept by the core's `Client`
   in `settings.json` (`finger_touch`).
+- Both apps report every pen lift as hover and ask the core for "away" at once. A pen that hovers
+  sends its hover within the 60 ms grace (`PEN_AWAY_MS`) and stays around. One that never hovers
+  (iPads without Pencil hover, some Android pens) says nothing more, so it counts as out of range
+  after the grace and fingers touch a second later. Not checked on devices yet: whether every
+  hovering pen sends hover within 60 ms of its lift (one that doesn't shows out of range on the
+  computer for a moment, and comes back with its next hover).
 - **Limitation:** macOS, Linux without touch injection and pen-only sessions have no one-finger
   touch, and the switch is hidden there: the host can't inject real touch, or the tablet shows no
   picture to touch. Fingers keep scroll and pinch.

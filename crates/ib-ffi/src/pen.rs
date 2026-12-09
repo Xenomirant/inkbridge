@@ -163,9 +163,10 @@ pub const PEN_AWAY_MS: u64 = 60;
 const PAN_ESCAPE_MM: f32 = 12.0;
 const PAN_ESCAPE_DEG: f32 = 20.0;
 
-/// How long after the last pen event (hover, contact or leaving range)
-/// fingers touch the computer directly. Sooner, a hand near the pen is
-/// probably resting while writing.
+/// How long after the last pen event (leaving range, or any while it
+/// hovers or touches) fingers touch the computer directly. While the pen
+/// is in range, and sooner, a hand near it is probably resting while
+/// writing.
 const FINGER_TOUCH_AFTER_PEN_US: u64 = 1_000_000;
 
 /// How the fingers of one touch, from the first finger down until every
@@ -383,9 +384,10 @@ impl Pad {
     /// finger is simply no longer in the list.
     pub(crate) fn fingers(&mut self, touching: &[RawFinger], t_us: u64, out: &dyn Output) {
         if self.fingers == Fingers::Idle && !touching.is_empty() {
-            let pen_near = self
-                .last
-                .is_some_and(|s| t_us.saturating_sub(s.t_us) < FINGER_TOUCH_AFTER_PEN_US);
+            let pen_near = self.last.is_some_and(|s| {
+                s.contact != PenContact::OutOfRange
+                    || t_us.saturating_sub(s.t_us) < FINGER_TOUCH_AFTER_PEN_US
+            });
             self.fingers = if self.finger_touch && self.native_touch && !pen_near {
                 Fingers::Direct
             } else {
@@ -1011,11 +1013,13 @@ mod tests {
             .collect()
     }
 
-    /// A pad on a computer with real touch, the pen last seen at 1 µs.
+    /// A pad on a computer with real touch, the pen gone out of range at
+    /// 2 µs.
     fn touch_pad(out: &Recorder) -> Pad {
         let mut p = pad();
         p.set_native_touch(true);
         p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], out);
+        p.away(out);
         p
     }
 
@@ -1065,6 +1069,20 @@ mod tests {
         assert!(frames(&out).is_empty(), "the pen was near");
     }
 
+    /// The pen counts as around while it hovers or touches, however long
+    /// it stays still: a hand resting beside it is not a touch.
+    #[test]
+    fn a_pen_in_range_keeps_one_finger_off_however_long_it_rests() {
+        for contact in [PenContact::Hover, PenContact::Contact] {
+            let (mut p, out) = (pad(), Recorder::default());
+            p.set_native_touch(true);
+            p.pen(&[pen_at(10.0, 300.0, contact)], &out);
+            p.fingers(&at(&[(3, 500.0, 500.0)]), 60_000_000, &out);
+            p.fingers(&[], 60_000_010, &out);
+            assert!(frames(&out).is_empty(), "the pen is {contact:?}");
+        }
+    }
+
     /// A pen lifted off the screen: hover, as the apps report it.
     fn lift(p: &mut Pad, t_us: u64, out: &Recorder) {
         p.pen(
@@ -1083,6 +1101,25 @@ mod tests {
         );
     }
 
+    /// The apps ask for "away" at every lift: a pen that hovers sends its
+    /// hover within the grace, and it stays around.
+    #[test]
+    fn a_lift_followed_by_hover_within_the_grace_keeps_the_pen_around() {
+        let (mut p, out) = (pad(), Recorder::default());
+        p.set_native_touch(true);
+        lift(&mut p, 1_000_000, &out);
+        let asked = p.away_asked();
+        let hover = RawPen {
+            t_us: 1_020_000,
+            ..pen_at(12.0, 300.0, PenContact::Hover)
+        };
+        p.pen(&[hover], &out);
+        p.away_unless_back(asked, &out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), 9_000_000, &out);
+        p.fingers(&[], 9_000_010, &out);
+        assert!(frames(&out).is_empty(), "the pen still hovers");
+    }
+
     /// A pen that never hovers says nothing after its lift: once the grace
     /// passed it is out of range, and a second later fingers touch.
     #[test]
@@ -1097,6 +1134,28 @@ mod tests {
         assert!(frames(&out).is_empty(), "the pen just left");
         p.fingers(&at(&[(3, 500.0, 500.0)]), 2_100_000, &out);
         p.fingers(&[], 2_100_010, &out);
+        assert_eq!(
+            frames(&out),
+            [[(0, FingerPhase::Down)], [(0, FingerPhase::Up)]]
+        );
+    }
+
+    /// Out of range, the pen counts as around for a second more.
+    #[test]
+    fn the_second_counts_from_the_pen_leaving_range() {
+        let (mut p, out) = (pad(), Recorder::default());
+        p.set_native_touch(true);
+        p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
+        let left = RawPen {
+            t_us: 5_000_000,
+            ..pen_at(10.0, 300.0, PenContact::OutOfRange)
+        };
+        p.pen(&[left], &out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), 5_900_000, &out);
+        p.fingers(&[], 5_900_010, &out);
+        assert!(frames(&out).is_empty(), "the pen just left");
+        p.fingers(&at(&[(3, 500.0, 500.0)]), 6_100_000, &out);
+        p.fingers(&[], 6_100_010, &out);
         assert_eq!(
             frames(&out),
             [[(0, FingerPhase::Down)], [(0, FingerPhase::Up)]]

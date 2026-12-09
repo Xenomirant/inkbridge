@@ -1,6 +1,7 @@
 # ADR-0018: One finger touches the computer when no pen is around
 
-- Status: Accepted
+- Status: Accepted. Amended 2026-12-08: a pen in range counts as around however long it rests
+  (decision 1), and every pen lift asks whether the pen left (decision 7).
 - Date: 2026-12-07
 
 ## Context
@@ -41,10 +42,15 @@ Rejected by ADR-0010: the rules would exist twice and drift.
 
 ## Decision
 1. **When:** one finger touches the computer where it takes real touch, the user's switch is on, and
-   no pen is around: no pen event (hover, contact or leaving range) in the last **1 s**. Otherwise
-   fingers keep the two-finger rules. 1 s is the user's choice, not a measurement: long enough that
-   a hand landing as the pen lifts between words is still taken as resting, short enough that
-   putting the pen down and touching works almost at once. It is not a setting.
+   no pen is around: the pen is out of range (its last state is neither hover nor contact, however
+   long ago) and sent no event (hover, contact or leaving range) in the last **1 s**. Otherwise
+   fingers keep the two-finger rules.
+   - A pen in range counts as around however long it rests still. Until 2026-12-08 the 1 s window
+     alone decided, so a hand beside a pen held still above the screen touched the computer
+     (amended with the user).
+   - 1 s is the user's choice, not a measurement: long enough that a hand landing as the pen leaves
+     between words is still taken as resting, short enough that putting the pen down and touching
+     works almost at once. It is not a setting.
 2. **Once per touch:** the kind of touch is chosen when its first finger lands and kept until every
    finger is up. A hand that lands near the pen never turns into touch halfway, and a touch never
    turns into a gesture.
@@ -61,6 +67,11 @@ Rejected by ADR-0010: the rules would exist twice and drift.
    computer takes real touch.
 6. **No protocol change:** `Touch` frames already carry all of it. A frame still lists every finger
    down, and the host's keep-alive still repeats resting fingers.
+7. **A lift asks whether the pen left:** the apps report a lift as hover, and only a hover exit as
+   leaving range. A pen that never hovers (iPads without Pencil hover, some Android pens) sends
+   nothing after a lift, so by decision 1 it would stay around for good. Both apps therefore ask the
+   core for "away" at every lift; a pen that hovers sends its hover within the 60 ms grace
+   (`PEN_AWAY_MS`) and stays around.
 
 Not done: a finger as a mouse on hosts without real touch, a configurable delay, the app's own
 long-press or right-click (the computer's touch handling does that).
@@ -71,7 +82,9 @@ long-press or right-click (the computer's touch handling does that).
 - + Near the pen nothing changes, so a palm resting while writing stays out.
 - − macOS hosts, Linux hosts without touch injection and sessions without a picture have no
   one-finger touch. The switch is hidden there and fingers keep scroll and pinch.
-- − A hand that lands more than 1 s after the pen was last seen touches the computer. The switch
+- − A hand that lands more than 1 s after the pen left range touches the computer. The switch
   turns that off.
+- − A pen that never hovers leaves range on the computer 60 ms after each stroke. A hovering pen
+  whose hover comes later than that does too, for a moment, until its next hover.
 - Fingers now come and go within one touch, which two-finger gestures never did, so the touch
   injection on the host sees contacts start and end at any time.
