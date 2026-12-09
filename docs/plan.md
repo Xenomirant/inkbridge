@@ -117,11 +117,11 @@ app are in; a v0.1.1 release is drafted on GitHub. The order from here:
    three native backends and openh264 behind it without changes in behaviour (done 2026-12-09,
    checked on Windows; the Mac and a Linux desktop at their next run); `--list-encoders`,
    `--encoder` and the desktop app's Advanced choice, capture on the chosen adapter on Windows (done
-   2026-12-09, checked with the Intel iGPU). Next: Intel versus NVIDIA latency here. Hardware stays
-   the default.
+   2026-12-09, checked with the Intel iGPU; measured in `docs/latency.md`: the RTX 12–13 ms faster).
+   Hardware stays the default.
 3. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
    long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide,
-   and the latency table (`docs/latency.md`: Windows over Wi-Fi, the Intel iGPU).
+   and the latency table (`docs/latency.md`: Windows over Wi-Fi).
 4. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
    refactors: real touch through uinput and the portal, two sessions, the extra screen; the iPad over
    `usbmuxd`; then NVENC on Linux (ADR-0015 step 3).

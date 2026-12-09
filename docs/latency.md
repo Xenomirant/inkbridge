@@ -18,8 +18,17 @@ Median with p95 in brackets. Add a row whenever something changes the path.
 | 2026-11-20 | Linux, same | VA-API (`iHD`) | USB, `adb reverse` (TCP fallback) | 2560x1440 → 1920x1080 | 36 ms (42) | 15 ms | 4 ms | |
 | 2026-11-21 | Linux, same, extra screen (GNOME virtual monitor) | VA-API (`iHD`) | USB tethering (QUIC) | 1920x1088 (no scaling) | 34 ms (59) | 9 ms | 7 ms | 43 fps while drawing: the main monitor's ~31 fps cap is its read-back |
 | 2026-11-20 | Linux, same | VA-API (`iHD`) | Wi-Fi (campus, QUIC) | 2560x1440 → 1920x1080 | 36–37 ms (46–47) | 13–14 ms | 5 ms | |
+| 2026-12-09 | Windows 11, RTX 5060 (`auto`) | Media Foundation (NVENC) | USB tethering (QUIC) | 2560x1440 → 1920x1080 | 26 ms (42–55) | 5 ms | 2 ms | cursor moved by script, 36–55 fps |
+| 2026-12-09 | Windows 11, Intel iGPU (`--encoder pci-8086-7d67`) | Media Foundation (Quick Sync) | USB tethering (QUIC) | 2560x1440 → 1920x1080 | 38–39 ms (43–44) | 11 ms | 8 ms | display on the RTX 5060: Windows copies each frame to the iGPU |
 
-Still to measure: Windows over Wi-Fi (QUIC), the Intel iGPU on Windows.
+Still to measure: Windows over Wi-Fi (QUIC).
+
+**Choosing the GPU (2026-12-09, ADR-0015):** on this desktop the RTX 5060 (which drives the monitor)
+is 12–13 ms faster than the Intel iGPU: encoding takes 5 ms instead of 11, and "net" grows from 2 to
+8 ms on the iGPU path, unexplained so far (the link is the same; the clock offset is estimated
+again per session, so part of it may be that). `auto` keeps the GPU that drives the display, which
+is the right default here; the iGPU is the choice for saving power, e.g. on a laptop on battery. The
+contributor's laptop in PR #3 showed the same order (NVENC 4.7 ms, Quick Sync 10.5–12 ms).
 
 **Linux capture rate:** in the live-USB session GNOME negotiated 59.95 fps (the monitor's rate) and
 drew at 60 fps (`glxgears`), but the screen cast delivered about 31 fps, with Firefox and with a

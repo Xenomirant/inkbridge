@@ -661,8 +661,8 @@ apply it). On Windows capture makes its D3D11 device on the chosen GPU (`on_adap
 of the `windows-capture` thread). Checked with the TB331FC: `--encoder pci-8086-7d67` captured on the
 Intel iGPU (no monitor on it; Windows copies the picture over) and encoded with Quick Sync. The
 virtual display driver showed up as a second "RTX 5060" adapter in DXGI; it is now taken as the GPU
-it renders on. Still to do: measure Intel versus NVIDIA latency on this PC (the contributor measured
-4.7 ms NVENC versus 10.5–12 ms Quick Sync), and the desktop app's new menu on screen.
+it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus 38–39 ms on the iGPU, encode
+5 versus 11 ms. Still to see: the desktop app's new menu on screen.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
