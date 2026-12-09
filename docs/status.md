@@ -652,7 +652,17 @@ match, and the VA-API-only "given up for the process" state became the backend-n
 devices are the DXGI hardware adapters by LUID. Checked on Windows with the TB331FC over Wi-Fi and
 USB: the same encoder as before (NVIDIA H.264 Encoder MFT on the RTX 5060). Still to check: the Mac
 (VideoToolbox) and a Linux desktop (VA-API, then openh264), whose code changed only in where it is
-called from. Next: `--list-encoders` and the `gpu` setting.
+called from.
+
+Step 2, the same day: `inkbridge-host --list-encoders` lists the GPUs and the CPU (here
+`pci-10de-2d05` RTX 5060, `pci-8086-7d67` Intel Graphics, `cpu`), `--encoder ID|auto` chooses one,
+and the desktop app has "Video encoder" in Advanced (kept in `settings.json`, the host restarts to
+apply it). On Windows capture makes its D3D11 device on the chosen GPU (`on_adapter`, our own start
+of the `windows-capture` thread). Checked with the TB331FC: `--encoder pci-8086-7d67` captured on the
+Intel iGPU (no monitor on it; Windows copies the picture over) and encoded with Quick Sync. The
+virtual display driver showed up as a second "RTX 5060" adapter in DXGI; it is now taken as the GPU
+it renders on. Still to do: measure Intel versus NVIDIA latency on this PC (the contributor measured
+4.7 ms NVENC versus 10.5–12 ms Quick Sync), and the desktop app's new menu on screen.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

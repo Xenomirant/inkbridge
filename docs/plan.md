@@ -115,8 +115,10 @@ app are in; a v0.1.1 release is drafted on GitHub. The order from here:
    two real tablets at once; the iPad over USB on Windows (Apple Devices app, Advanced).
 2. **Encoder backends (ADR-0015).** The `EncoderBackend` list and the choice rule with fakes, the
    three native backends and openh264 behind it without changes in behaviour (done 2026-12-09,
-   checked on Windows; the Mac and a Linux desktop at their next run); then `--list-encoders` and the Advanced GPU choice (desktop app too), capture on the chosen
-   adapter on Windows. Hardware stays the default.
+   checked on Windows; the Mac and a Linux desktop at their next run); `--list-encoders`,
+   `--encoder` and the desktop app's Advanced choice, capture on the chosen adapter on Windows (done
+   2026-12-09, checked with the Intel iGPU). Next: Intel versus NVIDIA latency here. Hardware stays
+   the default.
 3. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
    long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide,
    and the latency table (`docs/latency.md`: Windows over Wi-Fi, the Intel iGPU).

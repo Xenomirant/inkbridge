@@ -1,6 +1,6 @@
 # ADR-0015: Video encoder backends by capability, and choosing the GPU
 
-- Status: Accepted; step 1 implemented (2026-12-09), steps 2–3 to do
+- Status: Accepted; steps 1–2 implemented (2026-12-09), step 3 to do
 - Date: 2026-12-09
 
 ## Context
@@ -45,10 +45,17 @@ user choose the GPU. HEVC and AV1 are wanted later, not now.
    the next one takes the same frames (as VA-API did before); a GPU backend that keeps failing
    still moves capture to the CPU and the software encoder.
 3. **Choosing the GPU (Advanced):** the host lists the encode devices (`inkbridge-host
-   --list-encoders`; the desktop app's Advanced section) and keeps a choice (`auto` by default) in
-   its settings. Where the choice needs capture on the same adapter for a zero-copy path (Windows),
-   capture follows it: `ScreenSource` gains an optional adapter to capture on. `auto` keeps today's
+   --list-encoders`; the desktop app's Advanced section, kept in its `settings.json`) and takes a
+   choice (`--encoder ID`, `auto` by default). Where the choice needs capture on the same adapter
+   for a zero-copy path (Windows), capture follows it: `WindowsScreenSource::on_adapter` makes the
+   D3D11 device on that adapter (our own start of the `windows-capture` thread, which otherwise
+   always uses the default adapter), and Windows copies the picture there if the display is on
+   another GPU. A chosen CPU encoder gets CPU frames from the start. `auto` keeps today's
    behaviour: hardware, the capture adapter's GPU first.
+   Device ids are stable across reboots: `pci-<vendor>-<device>` for GPUs, `cpu`, and VA-API's
+   render node. DXGI lists an indirect display (the virtual display driver) as one more adapter
+   that looks exactly like its render GPU; it is taken as that GPU (so two identical cards would
+   show as one).
 4. **Codecs:** the tablet already lists the codecs it decodes (`Capabilities::video_codecs`); the
    host will pick the first codec both sides have, per the backend's list. Only H.264 is produced
    until HEVC/AV1 backends exist.
@@ -65,6 +72,7 @@ user choose the GPU. HEVC and AV1 are wanted later, not now.
 ## Order
 1. The trait, the list and the choice function with fakes; Media Foundation, VideoToolbox, VA-API
    and openh264 moved behind it with no change in behaviour (hardware checks on each OS).
-2. `--list-encoders` and the `gpu` setting; capture on the chosen adapter on Windows.
+2. `--list-encoders`, `--encoder` and the desktop app's choice; capture on the chosen adapter on
+   Windows (done 2026-12-09: Quick Sync on the Intel iGPU with the display on the RTX 5060).
 3. NVENC on Linux (loaded at run time, MIT headers), then HEVC/AV1 when a tablet and backend pair
    needs them; V4L2 for ARM boards if someone asks.
