@@ -10,7 +10,7 @@ Already in place: `~/projects/inkbridge` (git initialised, nothing committed) wi
 |---|---|---|
 | Licence | **GPL-3.0-or-later** + an **App Store additional permission** (GPLv3 §7) on our own code; DCO sign-off for contributors | Lets us reuse Sunshine's tested GPL code (Windows pen injection). The §7 exception keeps an iPad App Store build possible; GPL-only third-party code must stay out of the iPad target. |
 | First release | **Android tablet + Windows host**; then Linux → macOS → iPad | The user's setup; Windows pen API is the most complete, and Windows Ink gives free handwriting recognition. |
-| Video | **Native OS encoders**, zero-copy GPU path: Media Foundation (Win), VideoToolbox (mac), VA-API (Linux); **openh264** software fallback; H.264 by default (universal hardware decode), HEVC optional; optional direct **NVENC** backend only if measurements justify it | Lowest overhead, full control of low-latency settings, no 30–80 MB FFmpeg bundle or version churn. |
+| Video | **Native OS encoders**, zero-copy GPU path: Media Foundation (Win), VideoToolbox (mac), VA-API (Linux); **openh264** software fallback; H.264 by default (universal hardware decode). **Hardware encoding is the default**; an Advanced option chooses the GPU (2026-12-09). Encoders are backends by capability with devices, in one ordered list per OS (ADR-0015). Direct **NVENC** on Linux (VA-API can't use NVIDIA). **HEVC/AV1 later**, not a requirement now | Lowest overhead, full control of low-latency settings, no 30–80 MB FFmpeg bundle or version churn. |
 | Capture | Per-OS crates: `windows-capture` (WGC + DXGI fallback for older Windows), ScreenCaptureKit through the `objc2` bindings (mac 12.3+, one generated binding family for capture, VideoToolbox and CGEvent), `ashpd` + `pipewire` (Wayland, restore tokens), XShm (X11) | Only per-OS backends give GPU textures; cross-platform crates (xcap/scap) are CPU-copy or slowly maintained. |
 | Transport | `quinn` QUIC (datagrams for pen, streams for control/video) + `mdns-sd` discovery + **TCP/TLS fallback** for networks that block UDP. iroh 1.0 noted as a future option for cross-network use | Mature, LAN-first; the fallback covers campus/corporate UDP blocking. |
 | Pairing | QR = host addresses + cert fingerprint + 128-bit one-time secret → mutual pinned TLS (no PAKE needed when the secret travels in the QR) | Simple, auditable, secure. |
@@ -102,6 +102,35 @@ install must be renewed every 7 days).
 display choice and extra screen the other hosts have) → GitHub alpha builds from CI for testing on
 other hardware (installers that need no admin rights, macOS permission guide, troubleshooting notes,
 a security review) → iPad (M4) → handwriting (M5) → the rest of M6.
+
+## Current plan (2026-12-09)
+Where things stand is in `docs/status.md`. M0–M2 are done; M3 (USB, Linux) and M4 (macOS, iPad) are
+implemented and mostly checked on hardware; several tablets at once (ADR-0013/0014) and the desktop
+app are in; a v0.1.1 release is drafted on GitHub. The order from here:
+
+1. **Device checks of what is built (Windows PC, TB331FC, iPad; now).** Android on the Windows host
+   after the shared core (done 2026-12-09: take-over, touch gestures, ink trail, Krita, moving onto
+   the cable); a tap after leaving the pad goes straight over the cable (fixed 2026-12-09, to
+   confirm); the iPad app rebuilt on the Mac with the current core (gestures, trail, take-over);
+   two real tablets at once; the iPad over USB on Windows (Apple Devices app, Advanced).
+2. **Encoder backends (ADR-0015).** The `EncoderBackend` list and the choice rule with fakes, the
+   three native backends and openh264 behind it without changes in behaviour, re-checked on each OS;
+   then `--list-encoders` and the Advanced GPU choice (desktop app too), capture on the chosen
+   adapter on Windows. Hardware stays the default.
+3. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
+   long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide,
+   and the latency table (`docs/latency.md`: Windows over Wi-Fi, the Intel iGPU).
+4. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
+   refactors: real touch through uinput and the portal, two sessions, the extra screen; the iPad over
+   `usbmuxd`; then NVENC on Linux (ADR-0015 step 3).
+5. **Desktop app.** The tablet's display choice and keyboard state in the window, a first-run guide,
+   the encoder/GPU view; macOS and Linux runs.
+6. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–5 have no blockers:
+   per-user installers, the macOS permission guide, troubleshooting notes, a security review.
+7. **Handwriting (M5)**, then the rest of M6.
+
+Later, not scheduled: HEVC/AV1 (when a tablet and encoder pair benefits), V4L2 encoders for ARM
+Linux boards, `cargo-fuzz` and criterion benchmarks (from the engineering practices).
 
 **M6 — Release**
 - Windows per-user installer (no UAC, MSIX/NSIS per-user) + portable zip; macOS notarised dmg (signing costs to decide); Linux AppImage + Flatpak; Android APK on GitHub/Gitee Releases + F-Droid; Google developer verification registration (required for sideloading on certified devices from 2027 — one-time fee); auto-update check (no telemetry). Docs site, user guide, troubleshooting (firewall prompt, campus Wi-Fi isolation, tethering).
