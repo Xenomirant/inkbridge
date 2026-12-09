@@ -88,12 +88,28 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
   the QR code's one-time secret. Someone who types a stranger's code reaches a tablet that refuses
   their certificate.
 - Remembered addresses come from a paired tablet, already trusted to inject input; the computer
-  keeps at most four, unicast and not loopback or link-local.
-- The tablet listens only while connecting, accepts only the pinned computer, and the computer no
-  longer needs a port reachable from the network.
-- `K` is as secret as the stored pairing (the app's private storage; the host's config folder,
-  owner-only).
-- A security review of the implementation precedes turning it on by default.
+  keeps at most four, from the first report of a session only. Remembered addresses and typed codes
+  pass one rule (`ib_protocol::tablet_code::dialable`): IPv4 (also written IPv4-mapped), not this
+  machine, a broadcast, multicast, link-local or documentation address, and a port from 1024. So
+  neither a paired tablet nor a crafted code makes the computer dial its own services, a group, or
+  a well-known port. Public addresses stay allowed: campus networks give them on the local network.
+- The tablet listens only while connecting, on the local network's addresses (not mobile data or a
+  VPN), and accepts only the pinned computer. Anyone on the network can start a handshake: up to 4
+  run side by side and a failed one is skipped, so a stranger can't end the wait (or the code's
+  180 s); at most 16 more wait, in 256 KB. Once the computer is in, the listener takes nothing more.
+  The computer no longer needs a port reachable from the network.
+- Known limit: while the tablet listens, anyone who connects to it sees its certificate (TLS 1.3
+  sends the server's before it checks the client's), so the tablet can be recognised across
+  networks during those seconds. It grants nothing, and it can't be avoided while the computer
+  recognises the tablet by that certificate. Advertisements (step 3) don't carry it.
+- `K` is as secret as the stored pairing: the app's private storage; on the host, the pairing and
+  address files are owner-only (0600, the folder 0700 when the host makes it) on macOS and Linux,
+  and in the user's own profile on Windows.
+- A security review of the implementation (2026-12-09) found the points above that weren't so yet:
+  a stranger's handshake ended the tablet's wait, the tablet listened on every interface and kept
+  listening through the session, IPv4-mapped addresses passed the address check, codes weren't
+  checked at all, a tablet could rewrite its addresses without limit, and the files took the
+  default permissions. All fixed with tests; step 3 gets its own review.
 
 ## Measured (2026-12-09, campus network, Windows 11, inbound rules blocking)
 - Tablet (Wi-Fi, 10.200.64.0/18) to PC (Ethernet, 10.204.80.0/21): TCP to the host's port times
