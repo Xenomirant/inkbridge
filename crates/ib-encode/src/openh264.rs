@@ -12,11 +12,54 @@ use openh264::encoder::{
 };
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 
-use crate::{EncodeError, EncodedFrame, EncoderConfig, VideoEncoder};
+use crate::{
+    EncodeDevice, EncodeError, EncodedFrame, EncoderBackend, EncoderConfig, InputFormat, Opened,
+    VideoEncoder,
+};
 
 /// Periodic safety keyframe (~5 min at 60 fps); otherwise keyframes are
 /// only produced on demand. `0` would mean "automatic" in openh264.
 const KEYFRAME_INTERVAL: u32 = 18_000;
+
+/// The software encoder: every machine has it, on the CPU.
+#[derive(Debug)]
+pub struct OpenH264;
+
+impl EncoderBackend for OpenH264 {
+    fn name(&self) -> &'static str {
+        "openh264"
+    }
+
+    fn codecs(&self) -> &'static [VideoCodec] {
+        &[VideoCodec::H264]
+    }
+
+    fn input(&self) -> InputFormat {
+        InputFormat::CpuBgra
+    }
+
+    fn devices(&self) -> Vec<EncodeDevice> {
+        vec![EncodeDevice {
+            id: "cpu".into(),
+            name: "CPU (openh264)".into(),
+            vendor: None,
+            hardware: false,
+        }]
+    }
+
+    fn open(
+        &self,
+        _device: &EncodeDevice,
+        config: EncoderConfig,
+        _frame: &Frame,
+    ) -> Result<Opened, EncodeError> {
+        Ok(Opened {
+            encoder: Box::new(OpenH264Encoder::new(config)?),
+            detail: None,
+            skipped: Vec::new(),
+        })
+    }
+}
 
 pub struct OpenH264Encoder {
     encoder: Encoder,

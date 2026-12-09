@@ -20,7 +20,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use ib_capture::{Frame, FrameData};
-use ib_protocol::FrameKind;
+use ib_protocol::{FrameKind, VideoCodec};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime,
@@ -43,7 +43,10 @@ use objc2_video_toolbox::{
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 
-use crate::{EncodeError, EncodedFrame, EncoderConfig, VideoEncoder};
+use crate::{
+    EncodeDevice, EncodeError, EncodedFrame, EncoderBackend, EncoderConfig, InputFormat, Opened,
+    VideoEncoder,
+};
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 const NAL_IDR: u8 = 5;
@@ -190,6 +193,48 @@ fn dictionary(keys: &[&CFString], values: &[&CFType]) -> CFRetained<CFDictionary
     let typed = CFDictionary::<CFString, CFType>::from_slices(keys, values);
     // SAFETY: a typed dictionary is the same object as an untyped one.
     unsafe { CFRetained::cast_unchecked(typed) }
+}
+
+/// The VideoToolbox backend: the Mac's media engine, fed ScreenCaptureKit's
+/// pixel buffers as they are.
+#[derive(Debug)]
+pub struct VideoToolbox;
+
+impl EncoderBackend for VideoToolbox {
+    fn name(&self) -> &'static str {
+        "videotoolbox"
+    }
+
+    fn codecs(&self) -> &'static [VideoCodec] {
+        &[VideoCodec::H264]
+    }
+
+    fn input(&self) -> InputFormat {
+        InputFormat::Gpu
+    }
+
+    /// One device: VideoToolbox chooses the encoder itself.
+    fn devices(&self) -> Vec<EncodeDevice> {
+        vec![EncodeDevice {
+            id: "videotoolbox".into(),
+            name: "VideoToolbox".into(),
+            vendor: None,
+            hardware: true,
+        }]
+    }
+
+    fn open(
+        &self,
+        _device: &EncodeDevice,
+        config: EncoderConfig,
+        _frame: &Frame,
+    ) -> Result<Opened, EncodeError> {
+        Ok(Opened {
+            encoder: Box::new(VtEncoder::new(config)?),
+            detail: None,
+            skipped: Vec::new(),
+        })
+    }
 }
 
 pub struct VtEncoder {

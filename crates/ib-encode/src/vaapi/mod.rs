@@ -20,13 +20,17 @@ use std::ffi::{CStr, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ib_capture::{Frame, FrameData};
 use ib_protocol::{FrameKind, VideoCodec};
 
 use crate::h264::{self, Profile, SeqParams};
 use crate::nv12::{Nv12Planes, bgra_to_nv12};
-use crate::{EncodeError, EncodedFrame, EncoderConfig, VideoEncoder};
+use crate::{
+    EncodeDevice, EncodeError, EncodedFrame, EncoderBackend, EncoderConfig, InputFormat, Opened,
+    VideoEncoder,
+};
 
 fn unavailable(what: &str, status: ffi::VAStatus) -> EncodeError {
     EncodeError::Unavailable(format!("{what}: {}", status_str(status)))
@@ -205,6 +209,66 @@ fn pick_profile(d: &Display) -> Option<(Profile, ffi::VAProfile, ffi::VAEntrypoi
 struct RefPic {
     surface: ffi::VASurfaceID,
     frame_num: u16,
+}
+
+/// The VA-API backend: the first render node whose driver encodes H.264.
+#[derive(Debug)]
+pub struct Vaapi;
+
+/// Set once VA-API failed to open: it isn't tried again in this process,
+/// and why is logged once.
+static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+fn give_up(e: &impl std::fmt::Display) {
+    if !UNAVAILABLE.swap(true, Ordering::Relaxed) {
+        tracing::info!("no VA-API encoder, using software: {e}");
+    }
+}
+
+impl EncoderBackend for Vaapi {
+    fn name(&self) -> &'static str {
+        "vaapi"
+    }
+
+    fn codecs(&self) -> &'static [VideoCodec] {
+        &[VideoCodec::H264]
+    }
+
+    fn input(&self) -> InputFormat {
+        InputFormat::CpuBgra
+    }
+
+    fn devices(&self) -> Vec<EncodeDevice> {
+        if UNAVAILABLE.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        match Display::shared() {
+            Ok(d) => vec![EncodeDevice {
+                id: d.node.clone(),
+                name: d.vendor.clone(),
+                vendor: None,
+                hardware: true,
+            }],
+            Err(e) => {
+                give_up(&e);
+                Vec::new()
+            }
+        }
+    }
+
+    fn open(
+        &self,
+        _device: &EncodeDevice,
+        config: EncoderConfig,
+        _frame: &Frame,
+    ) -> Result<Opened, EncodeError> {
+        let enc = VaapiEncoder::new(config).inspect_err(give_up)?;
+        Ok(Opened {
+            detail: Some(enc.device()),
+            encoder: Box::new(enc),
+            skipped: Vec::new(),
+        })
+    }
 }
 
 pub struct VaapiEncoder {

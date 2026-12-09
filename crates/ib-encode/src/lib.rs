@@ -1,13 +1,15 @@
 //! Video encoding.
 //!
-//! Backends (per milestone, `cfg`-gated): Media Foundation H.264 with D3D11
-//! zero-copy (M2), VideoToolbox (M4), VA-API (M3), openh264 software
-//! fallback (M2), optional direct NVENC if measurements justify it.
+//! Backends ([`EncoderBackend`], listed per OS by [`backends`]): Media
+//! Foundation H.264 with D3D11 zero-copy, VideoToolbox, VA-API, and the
+//! openh264 software fallback. The host takes them in the order
+//! [`candidates`] gives (ADR-0015).
 //!
 //! Every backend must be configured for **latency over quality**: no
 //! B-frames, zero lookahead, no frame queue (one frame in flight),
 //! intra-refresh instead of periodic large keyframes. See ADR-0005.
 
+mod backend;
 pub mod h264;
 #[cfg(windows)]
 mod mf;
@@ -26,6 +28,10 @@ pub use crate::openh264::OpenH264Encoder;
 pub use crate::vaapi::VaapiEncoder;
 #[cfg(target_os = "macos")]
 pub use crate::videotoolbox::VtEncoder;
+pub use backend::{
+    Candidate, EncodeDevice, EncoderBackend, InputFormat, Opened, Want, backends, candidates,
+    frame_device,
+};
 pub use scale::{fit_within, scale_bgra};
 
 use ib_capture::Frame;

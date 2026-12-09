@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use ib_capture::{Frame, FrameData};
 use ib_protocol::{FrameKind, VideoCodec};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Foundation::{RECT, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
@@ -31,7 +32,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -56,13 +59,118 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMe
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows::core::{GUID, Interface};
 
-use crate::{EncodeError, EncodedFrame, EncoderConfig, VideoEncoder};
+use crate::{
+    EncodeDevice, EncodeError, EncodedFrame, EncoderBackend, EncoderConfig, InputFormat,
+    VideoEncoder,
+};
 
 /// How long `encode` waits for the hardware to return the frame it was fed.
 const OUTPUT_WAIT: Duration = Duration::from_millis(50);
 
 fn err(context: &str) -> impl Fn(windows::core::Error) -> EncodeError + '_ {
     move |e| EncodeError::Unavailable(format!("{context}: {e}"))
+}
+
+/// The Media Foundation backend: a GPU's hardware H.264 encoders (NVENC,
+/// Quick Sync, AMF), fed the capture texture on the adapter it lives on.
+#[derive(Debug)]
+pub struct MediaFoundation;
+
+impl EncoderBackend for MediaFoundation {
+    fn name(&self) -> &'static str {
+        "media-foundation"
+    }
+
+    fn codecs(&self) -> &'static [VideoCodec] {
+        &[VideoCodec::H264]
+    }
+
+    fn input(&self) -> InputFormat {
+        InputFormat::Gpu
+    }
+
+    /// The hardware adapters. Whether one has an H.264 encoder that works
+    /// for its textures shows only when it is opened.
+    fn devices(&self) -> Vec<EncodeDevice> {
+        adapters()
+    }
+
+    fn open(
+        &self,
+        _device: &EncodeDevice,
+        config: EncoderConfig,
+        frame: &Frame,
+    ) -> Result<crate::Opened, EncodeError> {
+        let FrameData::Gpu(gpu) = &frame.data else {
+            return Err(EncodeError::UnsupportedFrame(
+                "Media Foundation takes D3D11 textures".into(),
+            ));
+        };
+        let enc = MfEncoder::new(&gpu.device, (frame.width, frame.height), config)?;
+        Ok(crate::Opened {
+            detail: Some(enc.encoder_name().to_owned()),
+            skipped: enc.skipped_encoders().to_vec(),
+            encoder: Box::new(enc),
+        })
+    }
+}
+
+/// An adapter's LUID as an [`EncodeDevice::id`]: fixed until a reboot or
+/// a driver change.
+fn luid_id(luid: LUID) -> String {
+    format!("{:08x}-{:08x}", luid.HighPart.cast_unsigned(), luid.LowPart)
+}
+
+/// The [`EncodeDevice::id`] of the adapter `device` was made on.
+pub(crate) fn device_id(device: &ID3D11Device) -> Option<String> {
+    // SAFETY: COM calls on a live device; the results are checked.
+    unsafe {
+        let desc = device
+            .cast::<IDXGIDevice>()
+            .ok()?
+            .GetAdapter()
+            .ok()?
+            .GetDesc()
+            .ok()?;
+        Some(luid_id(desc.AdapterLuid))
+    }
+}
+
+/// The machine's hardware graphics adapters, in DXGI's order (the one
+/// Windows prefers first); software rasterisers are left out.
+fn adapters() -> Vec<EncodeDevice> {
+    let mut out = Vec::new();
+    // SAFETY: DXGI factory and adapter calls with valid arguments; each
+    // result is checked, and enumeration ends at the first error
+    // (DXGI_ERROR_NOT_FOUND past the last adapter).
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned() != 0 {
+                continue;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            out.push(EncodeDevice {
+                id: luid_id(desc.AdapterLuid),
+                name: String::from_utf16_lossy(&desc.Description[..len]),
+                vendor: Some(desc.VendorId),
+                hardware: true,
+            });
+        }
+    }
+    out
 }
 
 pub struct MfEncoder {
