@@ -314,7 +314,7 @@ struct Settings {
     /// ([`crate::InkTrail`]).
     ink_preview: bool,
     /// One-finger touch: where the computer takes real touch, a finger
-    /// touches it as its own screen while no pen is near
+    /// touches it directly while no pen is near
     /// ([`crate::PenInput::set_finger_touch`]).
     finger_touch: bool,
 }
@@ -388,9 +388,9 @@ impl Client {
         self.change_settings(|s| s.ink_preview = on)
     }
 
-    /// Whether a finger touches the computer as its own screen while no
-    /// pen is near, where the computer takes real touch (on unless turned
-    /// off). Hand it to [`crate::PenInput::set_finger_touch`].
+    /// Whether a finger touches the computer directly while no pen is
+    /// near, where the computer takes real touch (on unless turned off).
+    /// Passed to [`crate::PenInput::set_finger_touch`].
     pub fn finger_touch(&self) -> bool {
         self.settings
             .lock()

@@ -19,7 +19,7 @@ struct PadView: UIViewControllerRepresentable {
 ///   and Pro), with pressure, tilt from altitude/azimuth, and barrel roll on
 ///   Pencil Pro. Hover (iPads that support it) moves the pointer.
 /// - Where the computer takes real touch and no pen was near for a second,
-///   fingers touch it as its own screen ("Touch" button, on by default).
+///   fingers touch it directly ("Touch" button, on by default).
 ///   Otherwise two fingers scroll; pinching sends the fingers, which the
 ///   computer turns into its own zoom where it can.
 /// - The picture keeps the computer's aspect; pen positions are relative to
@@ -141,8 +141,9 @@ final class PadViewController: UIViewController {
         handle(touches, event, ended: true)
     }
 
-    /// Only the touches given are cancelled (a rejected palm, say): those
-    /// fingers are cancelled in the core, without a click; the others go on.
+    /// Only the given touches are cancelled (a rejected palm, for example):
+    /// those fingers are cancelled in the core, without a click; the others
+    /// go on.
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         handle(touches, event, ended: true, cancelled: true)
     }
@@ -180,7 +181,7 @@ final class PadViewController: UIViewController {
                                  rotation: last.rotation, contact: .hover, eraser: false, barrelButton: false))
         }
         input.pen(events: events)
-        // Lifted: a Pencil that hovers hovers again within the core's grace; else it is away.
+        // Lifted: a Pencil with hover reports it within the core's grace; otherwise it is away.
         if ended { input.penAway() }
         drawInk(all, event, touch: touch, ended: ended)
         inContact = !ended
@@ -372,7 +373,7 @@ extension PadViewController {
         inkButton.tintColor = enabled ? view.tintColor : .secondaryLabel
     }
 
-    /// Turns one-finger touch over if `toggle`; the Touch button is tinted while it is on.
+    /// Toggles one-finger touch if `toggle`; the Touch button is tinted while it is on.
     private func showTouchChoice(toggle: Bool = false) {
         guard let client = model?.client else { return }
         if toggle {

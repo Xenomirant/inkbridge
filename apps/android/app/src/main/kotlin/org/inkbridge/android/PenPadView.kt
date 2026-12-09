@@ -58,7 +58,7 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /**
      * One-finger touch (the "Touch" chip): where the computer takes real
-     * touch, a finger touches it as its own screen while no pen is near.
+     * touch, a finger touches it directly while no pen is near.
      */
     var fingerTouch = true
         set(v) {
@@ -251,8 +251,8 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         }
         // The core cancels any finger gesture when the pen touches.
         input.pen(StylusMapper.samples(ev, i, contact))
-        // Lifted: a pen that hovers sends its hover within the core's grace,
-        // one that never hovers says nothing more and is away after it.
+        // Lifted: a pen with hover reports it within the core's grace; one
+        // without hover reports nothing more and is away after the grace.
         val lifted = action == MotionEvent.ACTION_UP ||
             (action == MotionEvent.ACTION_POINTER_UP && ev.actionIndex == i)
         if (lifted) input.penAway()
@@ -265,7 +265,7 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /**
      * Fingers, handed to the core: where the computer has real touch and no
-     * pen was near for a second, every finger touches it as its own screen;
+     * pen was near for a second, every finger touches it directly;
      * otherwise two fingers reach it as real touch where it has it (it pans,
      * zooms and rotates), or as a scroll or a pinch. Then a single finger or
      * a resting palm does nothing.
@@ -278,7 +278,7 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             input.fingersCancelled(t)
             return true
         }
-        // A direct touch drags the computer's screen: no 60 Hz batching either.
+        // A direct touch drags on the computer's screen: no 60 Hz batching.
         if (action == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(ev)
         val leaving = if (action == MotionEvent.ACTION_POINTER_UP ||
             action == MotionEvent.ACTION_UP
@@ -299,7 +299,7 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         return true
     }
 
-    /** The OS cancelled the pointer going up (Android 13 and later say so). */
+    /** The OS cancelled the pointer going up (reported on Android 13 and later). */
     private fun cancelled(ev: MotionEvent): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         (ev.flags and MotionEvent.FLAG_CANCELED) != 0
 

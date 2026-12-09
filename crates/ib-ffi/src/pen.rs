@@ -4,7 +4,7 @@
 //! the device's tilt convention into the protocol's, tracks the pen's
 //! state (touching, hovering, away) and sends transitions reliably, and
 //! turns fingers into touch for the computer: where it takes real touch and
-//! no pen was near for a moment, every finger touches it as its own screen;
+//! no pen was near for a moment, every finger touches it directly;
 //! otherwise two fingers become a gesture (or, where the computer has no
 //! real touch, a scroll or a pinch). The clients keep only what is theirs:
 //! reading events, the video surface and the UI.
@@ -175,7 +175,7 @@ const FINGER_TOUCH_AFTER_PEN_US: u64 = 1_000_000;
 enum Fingers {
     /// No finger on the screen.
     Idle,
-    /// Each finger touches the computer as on its own screen, at once.
+    /// Each finger touches the computer directly from the moment it lands.
     Direct,
     /// One finger does nothing; two make a gesture after the slop.
     Gestures,
@@ -337,9 +337,9 @@ impl Pad {
         }
     }
 
-    /// The app saw the pen leave hover range, or lift without hover
-    /// following yet: give [`Self::away_unless_back`] what this returns
-    /// once [`PEN_AWAY_MS`] have passed.
+    /// Taken when the pen leaves hover range, or lifts without hover
+    /// following yet; passed to [`Self::away_unless_back`] once
+    /// [`PEN_AWAY_MS`] have passed.
     pub(crate) fn away_asked(&self) -> u64 {
         self.pen_events
     }
@@ -691,10 +691,10 @@ impl PenInput {
         self.with(|p| p.pen(&events, &*session));
     }
 
-    /// The pen left hover range, or lifted off the screen (a pen that
-    /// hovers sends its hover soon after; one that doesn't says nothing
-    /// more), or the OS stopped reporting it: unless it comes back within
-    /// [`PEN_AWAY_MS`], the computer and the finger rules hear it left.
+    /// The pen left hover range, lifted off the screen (a pen with hover
+    /// reports it soon after; one without reports nothing more), or the OS
+    /// stopped reporting it: unless it comes back within [`PEN_AWAY_MS`],
+    /// the computer and the finger rules hear it left.
     pub fn pen_away(&self) {
         let asked = self.with(|p| p.away_asked());
         let Some(session) = self.session.upgrade() else {
@@ -729,7 +729,8 @@ impl PenInput {
 
     /// The OS cancelled one finger's touch (a rejected palm: Android's
     /// `FLAG_CANCELED` on a pointer going up, a cancelled `UITouch`); the
-    /// other fingers go on. Then hand over the fingers still touching.
+    /// other fingers go on. Follow with [`Self::fingers`] for the fingers
+    /// still touching.
     pub fn finger_cancelled(&self, id: u32, t_us: u64) {
         let Some(session) = self.session.upgrade() else {
             return;
@@ -739,8 +740,8 @@ impl PenInput {
 
     /// The user's switch ([`crate::Client::finger_touch`]): where the
     /// computer takes real touch and no pen was near for a second, a finger
-    /// touches the computer as its own screen. On unless turned off; off
-    /// cancels a touch in progress.
+    /// touches the computer directly. On unless turned off; off cancels a
+    /// touch in progress.
     pub fn set_finger_touch(&self, on: bool) {
         let Some(session) = self.session.upgrade() else {
             return;
@@ -1069,8 +1070,8 @@ mod tests {
         assert!(frames(&out).is_empty(), "the pen was near");
     }
 
-    /// The pen counts as around while it hovers or touches, however long
-    /// it stays still: a hand resting beside it is not a touch.
+    /// The pen counts as near while it hovers or touches, however long it
+    /// stays still: a hand resting beside it is not a touch.
     #[test]
     fn a_pen_in_range_keeps_one_finger_off_however_long_it_rests() {
         for contact in [PenContact::Hover, PenContact::Contact] {
@@ -1101,8 +1102,8 @@ mod tests {
         );
     }
 
-    /// The apps ask for "away" at every lift: a pen that hovers sends its
-    /// hover within the grace, and it stays around.
+    /// The apps ask for "away" at every lift: a pen that hovers within the
+    /// grace stays in range.
     #[test]
     fn a_lift_followed_by_hover_within_the_grace_keeps_the_pen_around() {
         let (mut p, out) = (pad(), Recorder::default());
@@ -1120,8 +1121,8 @@ mod tests {
         assert!(frames(&out).is_empty(), "the pen still hovers");
     }
 
-    /// A pen that never hovers says nothing after its lift: once the grace
-    /// passed it is out of range, and a second later fingers touch.
+    /// A pen that never hovers reports nothing after its lift: once the
+    /// grace has passed it is out of range, and a second later fingers touch.
     #[test]
     fn a_lift_with_nothing_after_it_lets_one_finger_touch_a_second_later() {
         let (mut p, out) = (pad(), Recorder::default());
@@ -1140,7 +1141,7 @@ mod tests {
         );
     }
 
-    /// Out of range, the pen counts as around for a second more.
+    /// Out of range, the pen still counts as near for a second.
     #[test]
     fn the_second_counts_from_the_pen_leaving_range() {
         let (mut p, out) = (pad(), Recorder::default());
@@ -1246,8 +1247,8 @@ mod tests {
         );
     }
 
-    /// The cancelled finger's id is free again, and the finger itself is
-    /// not taken up again if the client still lists it once more.
+    /// The cancelled finger's id is free again, and the finger is not
+    /// taken up again if the client lists it once more.
     #[test]
     fn a_cancelled_fingers_id_is_free_and_the_finger_stays_out() {
         let out = Recorder::default();
@@ -1416,8 +1417,8 @@ mod tests {
 
     #[test]
     fn the_mode_is_chosen_when_the_first_finger_lands() {
-        // Direct at the first finger: native touch going away, or the
-        // switch staying on, change nothing until every finger is up.
+        // Direct at the first finger: native touch going away changes
+        // nothing until every finger is up.
         let out = Recorder::default();
         let mut p = touch_pad(&out);
         p.fingers(&at(&[(3, 500.0, 500.0)]), LATER, &out);

@@ -471,8 +471,8 @@ impl Session {
     }
 
     /// Whether the computer injects real touch and the tablet shows its
-    /// picture (protocol 0.5 `TouchGestures`): fingers can touch it as its
-    /// own screen, so the app shows the finger-touch switch. May change
+    /// picture (protocol 0.5 `TouchGestures`): fingers can touch it
+    /// directly, so the app shows the finger-touch switch. May change
     /// during the session.
     pub fn native_touch(&self) -> bool {
         self.native_touch.load(Ordering::Acquire)
