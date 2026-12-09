@@ -631,8 +631,8 @@ const BACKOFF_INTERVAL: Duration = Duration::from_millis(250);
 /// Consecutive hardware failures before falling back to software for good.
 const HARDWARE_RETRIES: u32 = 3;
 /// Stalls in a row ([`ib_encode::EncodeError::Late`]) that count as one
-/// failure. A stall skips its frame and asks for a keyframe; one now and
-/// then (a GPU busy for a moment) doesn't mean the encoder is broken.
+/// failure. A stall skips its frame and asks for a keyframe; an occasional
+/// stall (a briefly busy GPU) does not mean the encoder is broken.
 const STALL_LIMIT: u32 = 3;
 /// Bitrate ceiling for the hardware path (kbit/s).
 const HARDWARE_MAX_KBPS: u32 = 25_000;
@@ -1496,8 +1496,8 @@ mod tests {
     }
 
     /// A stall skips its frame and the next one is a keyframe, with the
-    /// same encoder: fewer than [`STALL_LIMIT`] stalls in a row, even again
-    /// and again with good frames between, rebuild nothing.
+    /// same encoder: fewer than [`STALL_LIMIT`] stalls in a row, even when
+    /// repeated with good frames between, rebuild nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn stalls_skip_a_frame_and_resume_on_a_keyframe() {
         let problems = Problems::default();

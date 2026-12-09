@@ -94,7 +94,7 @@ fn wait_for<T>(
 
 /// Outputs still owed for frames given up as stalled. The encoder emits one
 /// output per input in order, so the next ones to come belong to those
-/// frames: they are thrown away, never passed off as a later frame's.
+/// frames: they are thrown away, never taken for a later frame's.
 #[derive(Debug, Default)]
 struct LateOutputs {
     owed: u32,
@@ -106,8 +106,8 @@ impl LateOutputs {
         self.owed += 1;
     }
 
-    /// An output came: whether it is the current frame's (keep it) rather
-    /// than a late one's (throw it away).
+    /// Whether an output that came is the current frame's (kept) rather
+    /// than a late one's (thrown away).
     fn keep(&mut self) -> bool {
         if self.owed == 0 {
             return true;
