@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ib_capture::{Frame, FrameData, ScreenSource};
-use ib_encode::{EncoderConfig, OpenH264Encoder, VideoEncoder, fit_within, scale_bgra};
+use ib_encode::{EncoderConfig, InputFormat, VideoEncoder, Want, fit_within, scale_bgra};
 use ib_protocol::{Region, VideoChunk, VideoCodec};
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -97,17 +97,61 @@ impl Drop for SoftwareSlot {
 pub type SourceFactory = Box<dyn FnOnce() -> Box<dyn ScreenSource> + Send>;
 
 /// Makes the encoder for a frame of a region: [`make_encoder`], or fakes
-/// in tests. The last argument is asked only for a software encoder:
-/// whether it gets the reduced size and rate.
+/// in tests. It is given the backends given up in this process, to leave
+/// out, and asked (only for a software encoder) whether it gets the
+/// reduced size and rate.
 type EncoderFactory = Box<
     dyn FnMut(
             &Frame,
             Region,
             (u32, u32),
+            &[&'static str],
             &mut dyn FnMut() -> bool,
-        ) -> anyhow::Result<Box<dyn VideoEncoder>>
+        ) -> anyhow::Result<Made>
         + Send,
 >;
+
+/// An encoder [`make_encoder`] made.
+struct Made {
+    encoder: Box<dyn VideoEncoder>,
+    /// It is hardware encoding frames in memory, which the next backend
+    /// can take as they are: if it keeps failing, its backend is given up
+    /// for the process (see [`GivenUp`]) instead of capture changing.
+    gives_way: bool,
+}
+
+/// Backends given up for the rest of the process because they kept
+/// failing to encode (VA-API, so far), with why: later sessions leave them
+/// out and say so.
+#[derive(Debug, Default)]
+struct GivenUp(std::sync::Mutex<Vec<(&'static str, String)>>);
+
+/// Those of this process.
+static GIVEN_UP: GivenUp = GivenUp(std::sync::Mutex::new(Vec::new()));
+
+impl GivenUp {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(&'static str, String)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn give_up(&self, backend: &'static str, why: String) {
+        let mut list = self.list();
+        if list.iter().all(|(b, _)| *b != backend) {
+            list.push((backend, why));
+        }
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        self.list().iter().map(|(b, _)| *b).collect()
+    }
+
+    /// Why the first was given up, if one was.
+    fn why(&self) -> Option<String> {
+        self.list().first().map(|(_, why)| why.clone())
+    }
+}
 
 #[derive(Debug)]
 pub enum VideoCommand {
@@ -296,13 +340,9 @@ fn oriented_max(region: Region, client_max: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// Software encoder for the given capture region; `shared` while another
-/// software encoder runs (see [`SHARED_SOFTWARE_MAX_PIXELS`]).
-fn encoder_for(
-    region: Region,
-    client_max: (u32, u32),
-    shared: bool,
-) -> anyhow::Result<OpenH264Encoder> {
+/// Software encoder settings for the given capture region; `shared`
+/// while another software encoder runs (see [`SHARED_SOFTWARE_MAX_PIXELS`]).
+fn software_config(region: Region, client_max: (u32, u32), shared: bool) -> EncoderConfig {
     let client_max = oriented_max(region, client_max);
     let (max_pixels, fps) = if shared {
         (SHARED_SOFTWARE_MAX_PIXELS, SHARED_SOFTWARE_FPS)
@@ -324,28 +364,17 @@ fn encoder_for(
     // ~6 bits per pixel per second at 60 fps (≈12 Mbit/s at 1080p): generous,
     // because blurry text and strokes are worse than bandwidth on a LAN.
     let bitrate_kbps = (u64::from(width) * u64::from(height) * 6 / 1000) as u32;
-    let config = EncoderConfig {
+    EncoderConfig {
         codec: VideoCodec::H264,
         width,
         height,
         fps,
         bitrate_kbps,
-    };
-    tracing::info!(
-        ?region,
-        width,
-        height,
-        fps,
-        bitrate_kbps,
-        shared,
-        "video encoder"
-    );
-    Ok(OpenH264Encoder::new(config)?)
+    }
 }
 
 /// The size of the picture a tablet gets for a `width × height` area of
 /// the desktop, given the largest picture its decoder takes.
-#[cfg(any(windows, target_os = "macos"))]
 pub fn picture_size(width: u32, height: u32, client_max: (u32, u32)) -> (u32, u32) {
     let region = Region {
         x: 0,
@@ -360,7 +389,6 @@ pub fn picture_size(width: u32, height: u32, client_max: (u32, u32)) -> (u32, u3
 /// Picture size and bitrate for a hardware encoder: the tablet's full
 /// resolution and a generous bitrate for sharp text (≈10 bits/pixel/s,
 /// capped for Wi-Fi).
-#[cfg(any(windows, target_os = "macos"))]
 fn hardware_config(region: Region, client_max: (u32, u32)) -> EncoderConfig {
     let (width, height) = picture_size(region.width, region.height, client_max);
     let bitrate_kbps =
@@ -374,87 +402,76 @@ fn hardware_config(region: Region, client_max: (u32, u32)) -> EncoderConfig {
     }
 }
 
-/// Builds an encoder for `frame`: hardware (Media Foundation, VideoToolbox)
-/// for GPU frames, software (openh264) for CPU frames. `software_shared`
-/// is asked only for a software encoder: whether it gets the reduced size
-/// and rate (see [`SHARED_SOFTWARE_MAX_PIXELS`]).
+/// Builds an encoder for `frame` from this OS's backends, in the order
+/// [`ib_encode::candidates`] gives (ADR-0015): hardware at the tablet's
+/// full resolution, then software. Backends in `given_up` are left out.
+/// `software_shared` is asked only for a software encoder: whether it gets
+/// the reduced size and rate (see [`SHARED_SOFTWARE_MAX_PIXELS`]).
 fn make_encoder(
     frame: &Frame,
     region: Region,
     client_max: (u32, u32),
-    software_shared: impl FnOnce() -> bool,
-) -> anyhow::Result<Box<dyn VideoEncoder>> {
-    match &frame.data {
-        #[cfg(windows)]
-        FrameData::Gpu(gpu) => {
-            let config = hardware_config(region, client_max);
-            let (width, height, bitrate_kbps) = (config.width, config.height, config.bitrate_kbps);
-            let enc = ib_encode::MfEncoder::new(&gpu.device, (frame.width, frame.height), config)?;
-            for skipped in enc.skipped_encoders() {
-                tracing::warn!(%skipped, "hardware video encoder skipped");
+    given_up: &[&'static str],
+    software_shared: &mut dyn FnMut() -> bool,
+) -> anyhow::Result<Made> {
+    let backends = ib_encode::backends();
+    let input = InputFormat::of(frame);
+    let frame_device = ib_encode::frame_device(frame);
+    let want = Want {
+        codec: VideoCodec::H264,
+        input,
+        frame_device: frame_device.as_deref(),
+        chosen: None,
+    };
+    let mut failures = Vec::new();
+    for c in ib_encode::candidates(&backends, want, |b| given_up.contains(&b)) {
+        let backend = c.backend.name();
+        let shared = !c.device.hardware && software_shared();
+        let config = if c.device.hardware {
+            hardware_config(region, client_max)
+        } else {
+            software_config(region, client_max, shared)
+        };
+        match c.backend.open(&c.device, config, frame) {
+            Ok(opened) => {
+                for skipped in &opened.skipped {
+                    tracing::warn!(%skipped, "hardware video encoder skipped");
+                }
+                tracing::info!(
+                    backend,
+                    device = %c.device.name,
+                    encoder = opened.detail.as_deref().unwrap_or(backend),
+                    ?region,
+                    width = config.width,
+                    height = config.height,
+                    fps = config.fps,
+                    bitrate_kbps = config.bitrate_kbps,
+                    shared,
+                    "video encoder"
+                );
+                return Ok(Made {
+                    encoder: opened.encoder,
+                    gives_way: c.device.hardware && input == InputFormat::CpuBgra,
+                });
             }
-            tracing::info!(
-                encoder = enc.encoder_name(),
-                ?region,
-                width,
-                height,
-                bitrate_kbps,
-                "hardware video encoder"
-            );
-            Ok(Box::new(enc))
-        }
-        #[cfg(target_os = "macos")]
-        FrameData::Gpu(_) => {
-            let config = hardware_config(region, client_max);
-            let enc = ib_encode::VtEncoder::new(config)?;
-            tracing::info!(
-                ?region,
-                width = config.width,
-                height = config.height,
-                bitrate_kbps = config.bitrate_kbps,
-                "hardware video encoder (VideoToolbox)"
-            );
-            Ok(Box::new(enc))
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        FrameData::Gpu(_) => anyhow::bail!("no hardware encoder on this platform"),
-        FrameData::Cpu(_) => {
-            #[cfg(all(target_os = "linux", feature = "vaapi"))]
-            if let Some(enc) = vaapi_encoder(region, client_max) {
-                return Ok(enc);
+            Err(e) => {
+                tracing::debug!(backend, device = %c.device.name, "video encoder unavailable: {e}");
+                failures.push(e);
             }
-            Ok(Box::new(encoder_for(
-                region,
-                client_max,
-                software_shared(),
-            )?))
         }
     }
-}
-
-/// Linux hardware encoder for CPU frames, at the tablet's full resolution.
-/// `None` (logged once) when the GPU or driver can't encode H.264.
-#[cfg(all(target_os = "linux", feature = "vaapi"))]
-static VAAPI_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Why VA-API was given up for the rest of this process after it kept
-/// failing to encode: later sessions encode on the CPU and say so.
-#[cfg(all(target_os = "linux", feature = "vaapi"))]
-static VAAPI_GIVEN_UP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-/// Why the hardware encoder was given up for the rest of this process, if
-/// it was (only VA-API is).
-#[cfg(all(target_os = "linux", feature = "vaapi"))]
-fn hardware_given_up() -> Option<String> {
-    VAAPI_GIVEN_UP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-#[cfg(not(all(target_os = "linux", feature = "vaapi")))]
-fn hardware_given_up() -> Option<String> {
-    None
+    match failures.len() {
+        0 => anyhow::bail!("no video encoder takes {input:?} frames on this computer"),
+        1 => Err(failures.remove(0).into()),
+        _ => anyhow::bail!(
+            "{}",
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    }
 }
 
 /// The CPU encodes because the hardware encoder was given up, for the
@@ -466,41 +483,6 @@ fn note_hardware_given_up(problems: &Problems, why: Option<&str>) {
             problems.runner(),
             why,
         ));
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "vaapi"))]
-fn vaapi_encoder(region: Region, client_max: (u32, u32)) -> Option<Box<dyn VideoEncoder>> {
-    if VAAPI_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    let client_max = oriented_max(region, client_max);
-    let (width, height) = fit_within(region.width, region.height, client_max.0, client_max.1);
-    let bitrate_kbps =
-        ((u64::from(width) * u64::from(height) * 10 / 1000) as u32).min(HARDWARE_MAX_KBPS);
-    let config = EncoderConfig {
-        codec: VideoCodec::H264,
-        width,
-        height,
-        fps: FPS,
-        bitrate_kbps,
-    };
-    match ib_encode::VaapiEncoder::new(config) {
-        Ok(enc) => {
-            tracing::info!(
-                ?region,
-                width,
-                height,
-                bitrate_kbps,
-                "hardware video encoder (VA-API)"
-            );
-            Some(Box::new(enc))
-        }
-        Err(e) => {
-            VAAPI_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!("no VA-API encoder, using software: {e}");
-            None
-        }
     }
 }
 
@@ -565,11 +547,6 @@ const BACKOFF_INTERVAL: Duration = Duration::from_millis(250);
 /// Consecutive hardware failures before falling back to software for good.
 const HARDWARE_RETRIES: u32 = 3;
 /// Bitrate ceiling for the hardware path (kbit/s).
-#[cfg(any(
-    windows,
-    target_os = "macos",
-    all(target_os = "linux", feature = "vaapi")
-))]
 const HARDWARE_MAX_KBPS: u32 = 25_000;
 
 /// How often a frame is encoded again once the screen stops changing, one
@@ -607,7 +584,9 @@ struct Pipeline {
     client_max: (u32, u32),
     /// Makes the encoders ([`make_encoder`] outside tests).
     encoders: EncoderFactory,
-    encoder: Option<Box<dyn VideoEncoder>>,
+    encoder: Option<Made>,
+    /// The backends given up in this process ([`GIVEN_UP`] outside tests).
+    given_up: &'static GivenUp,
     /// The bitrate the current encoder started with (its maximum).
     encoder_max: u32,
     rate: Rate,
@@ -659,10 +638,9 @@ impl Pipeline {
             fallback,
             region,
             client_max,
-            encoders: Box::new(|frame, region, client_max, shared| {
-                make_encoder(frame, region, client_max, shared)
-            }),
+            encoders: Box::new(make_encoder),
             encoder: None,
+            given_up: &GIVEN_UP,
             encoder_max: 0,
             rate: Rate::new(),
             failures: 0,
@@ -708,7 +686,7 @@ impl Pipeline {
     /// afresh for every frame, so the first frame after the tablet's pen
     /// is used again goes out at once.
     fn too_soon(&mut self) -> Duration {
-        let Some(enc) = &self.encoder else {
+        let Some(Made { encoder: enc, .. }) = &self.encoder else {
             return Duration::ZERO;
         };
         let encoder_fps = enc.config().fps;
@@ -741,7 +719,10 @@ impl Pipeline {
             return;
         }
         self.share_checked = std::time::Instant::now();
-        let reduced = self.encoder.as_ref().is_some_and(|e| e.config().fps < FPS);
+        let reduced = self
+            .encoder
+            .as_ref()
+            .is_some_and(|m| m.encoder.config().fps < FPS);
         if reduced && self.software_slot.as_ref().is_some_and(|s| !s.shared()) {
             tracing::info!("the software encoder runs alone now: full size and frame rate");
             self.encoder = None; // rebuilt on the next frame
@@ -810,7 +791,8 @@ impl Pipeline {
         let software = self.software;
         let slot = &mut self.software_slot;
         let mut in_software = false;
-        let made = (self.encoders)(frame, self.region, self.client_max, &mut || {
+        let given_up = self.given_up.names();
+        let made = (self.encoders)(frame, self.region, self.client_max, &given_up, &mut || {
             in_software = true;
             slot.get_or_insert_with(|| software.join()).shared()
         });
@@ -819,11 +801,11 @@ impl Pipeline {
             self.software_slot = None;
         }
         match made {
-            Ok(e) => {
-                note_hardware_given_up(&self.problems, hardware_given_up().as_deref());
-                self.encoder_max = e.config().bitrate_kbps;
+            Ok(made) => {
+                note_hardware_given_up(&self.problems, self.given_up.why().as_deref());
+                self.encoder_max = made.encoder.config().bitrate_kbps;
                 self.rate.applied = self.encoder_max;
-                self.encoder = Some(e);
+                self.encoder = Some(made);
                 self.force_key = true;
                 Ok(true)
             }
@@ -879,9 +861,11 @@ impl Pipeline {
             self.resend = true;
             return Ok(Flow::Continue);
         }
-        let enc = self.encoder.as_mut().expect("ensure_encoder ran");
-        #[cfg(all(target_os = "linux", feature = "vaapi"))]
-        let was_vaapi = enc.name() == "vaapi";
+        let Made {
+            encoder: enc,
+            gives_way,
+        } = self.encoder.as_mut().expect("ensure_encoder ran");
+        let (backend, gives_way) = (enc.name(), *gives_way);
         self.rate.tick();
         let target = self.rate.target(self.encoder_max);
         if target != self.rate.applied {
@@ -910,16 +894,15 @@ impl Pipeline {
                 self.encoder = None;
                 self.force_key = true;
                 if self.failures >= HARDWARE_RETRIES {
-                    #[cfg(all(target_os = "linux", feature = "vaapi"))]
-                    if was_vaapi {
-                        // Same CPU frames, software encoder from now on.
-                        VAAPI_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
-                        tracing::warn!("VA-API encoding keeps failing; using the software encoder");
+                    if gives_way {
+                        // Same frames, the next backend from now on.
+                        tracing::warn!(
+                            backend,
+                            "the hardware encoder keeps failing; using the next"
+                        );
                         let why = e.to_string();
                         note_hardware_given_up(&self.problems, Some(&why));
-                        *VAAPI_GIVEN_UP
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
+                        self.given_up.give_up(backend, why);
                         self.failures = 0;
                         return Ok(Flow::Continue);
                     }
@@ -1193,10 +1176,31 @@ mod tests {
     /// for before, and the region); afterwards from a software fake. With
     /// `fallback` off it has no software path (as on Linux).
     fn start_faked(
+        hardware: impl FnMut(usize, Region) -> anyhow::Result<Box<dyn VideoEncoder>> + Send + 'static,
+        fallback: bool,
+        out: tokio::sync::mpsc::Sender<VideoChunk>,
+        problems: &Problems,
+    ) -> Faked {
+        start_faked_gives_way(
+            hardware,
+            fallback,
+            false,
+            Box::leak(Box::default()),
+            out,
+            problems,
+        )
+    }
+
+    /// Like [`start_faked`], with a hardware encoder that gives way to the
+    /// software one if it keeps failing (VA-API on CPU frames), and the
+    /// backends given up kept in `given_up`.
+    fn start_faked_gives_way(
         mut hardware: impl FnMut(usize, Region) -> anyhow::Result<Box<dyn VideoEncoder>>
         + Send
         + 'static,
         fallback: bool,
+        gives_way: bool,
+        given_up: &'static GivenUp,
         out: tokio::sync::mpsc::Sender<VideoChunk>,
         problems: &Problems,
     ) -> Faked {
@@ -1211,11 +1215,15 @@ mod tests {
                 Box::new(FakeScreenSource::default()) as Box<dyn ScreenSource>
             }) as SourceFactory
         });
-        let encoders: EncoderFactory = Box::new(move |_frame, region, _max, _shared| {
-            if software.load(Ordering::SeqCst) {
-                Ok(Flaky::boxed(SOFTWARE, region, None))
+        let encoders: EncoderFactory = Box::new(move |_frame, region, _max, given_up, _shared| {
+            if software.load(Ordering::SeqCst) || given_up.contains(&"flaky") {
+                Ok(Made {
+                    encoder: Flaky::boxed(SOFTWARE, region, None),
+                    gives_way: false,
+                })
             } else {
                 hardware(made.fetch_add(1, Ordering::SeqCst), region)
+                    .map(|encoder| Made { encoder, gives_way })
             }
         });
         let reporter = problems.clone();
@@ -1229,6 +1237,7 @@ mod tests {
                     reporter,
                 )?;
                 p.encoders = encoders;
+                p.given_up = given_up;
                 Ok(p)
             },
             out,
@@ -1386,6 +1395,58 @@ mod tests {
         assert_eq!(faked.hardware_made(), HARDWARE_RETRIES as usize);
         drop(faked.pipeline);
         the_problem(&problems, ProblemKind::ScreenCapture, "device lost");
+    }
+
+    /// A hardware encoder on frames in memory (VA-API) that keeps failing
+    /// is given up for the process: the software encoder takes the same
+    /// frames, without changing capture, and so do later sessions, which
+    /// say why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hardware_encoder_on_memory_frames_that_keeps_failing_gives_way() {
+        let problems = Problems::default();
+        let given_up: &'static GivenUp = Box::leak(Box::default());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked_gives_way(
+            |n, region| {
+                Ok(Flaky::boxed(
+                    HARDWARE,
+                    region,
+                    Some(if n == 0 { 2 } else { 0 }),
+                ))
+            },
+            false,
+            true,
+            given_up,
+            tx,
+            &problems,
+        );
+        let chunks = next_chunks(&mut rx, 5).await;
+        assert!(!faked.fell_back(), "capture is unchanged");
+        assert_eq!(faked.hardware_made(), HARDWARE_RETRIES as usize);
+        drop(faked.pipeline);
+        let by: Vec<u8> = chunks.iter().map(made_by).collect();
+        assert_eq!(by, [HARDWARE, HARDWARE, SOFTWARE, SOFTWARE, SOFTWARE]);
+        assert_eq!(frame_nos(&chunks), [1, 2, 3, 4, 5]);
+        assert_eq!(chunks[2].kind, FrameKind::Key);
+        assert_eq!(given_up.names(), ["flaky"]);
+        the_problem(&problems, ProblemKind::SoftwareEncoder, "device lost");
+
+        // A later session starts in software and says why.
+        let later = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked_gives_way(
+            |_, region| Ok(Flaky::boxed(HARDWARE, region, None)),
+            false,
+            true,
+            given_up,
+            tx,
+            &later,
+        );
+        let chunks = next_chunks(&mut rx, 2).await;
+        assert_eq!(faked.hardware_made(), 0);
+        drop(faked.pipeline);
+        assert!(chunks.iter().all(|c| made_by(c) == SOFTWARE));
+        the_problem(&later, ProblemKind::SoftwareEncoder, "device lost");
     }
 
     /// A hardware encoder given up for the process (VA-API) is reported in
@@ -1563,7 +1624,7 @@ mod tests {
 
     #[test]
     fn portrait_strip_keeps_full_resolution_landscape_is_capped() {
-        let strip = encoder_for(
+        let strip = software_config(
             Region {
                 x: 830,
                 y: 0,
@@ -1572,10 +1633,9 @@ mod tests {
             },
             (1920, 1920),
             false,
-        )
-        .unwrap();
-        assert_eq!((strip.config().width, strip.config().height), (900, 1440));
-        let full = encoder_for(
+        );
+        assert_eq!((strip.width, strip.height), (900, 1440));
+        let c = software_config(
             Region {
                 x: 0,
                 y: 0,
@@ -1584,9 +1644,7 @@ mod tests {
             },
             (1920, 1920),
             false,
-        )
-        .unwrap();
-        let c = full.config();
+        );
         assert!(u64::from(c.width) * u64::from(c.height) <= SOFTWARE_MAX_PIXELS);
         assert!(
             c.width >= 1900,
@@ -1607,8 +1665,8 @@ mod tests {
             width: 2560,
             height: 1440,
         };
-        let full = encoder_for(screen, (1920, 1920), false).unwrap().config();
-        let second = encoder_for(screen, (1920, 1920), true).unwrap().config();
+        let full = software_config(screen, (1920, 1920), false);
+        let second = software_config(screen, (1920, 1920), true);
         assert_eq!(full.fps, FPS);
         assert_eq!(second.fps, SHARED_SOFTWARE_FPS);
         assert!(u64::from(second.width) * u64::from(second.height) <= SHARED_SOFTWARE_MAX_PIXELS);
@@ -1796,8 +1854,12 @@ mod tests {
                 Problems::default(),
             )
             .unwrap();
-            pipeline.encoders =
-                Box::new(|_frame, region, _max, _shared| Ok(Flaky::boxed(HARDWARE, region, None)));
+            pipeline.encoders = Box::new(|_frame, region, _max, _given_up, _shared| {
+                Ok(Made {
+                    encoder: Flaky::boxed(HARDWARE, region, None),
+                    gives_way: false,
+                })
+            });
             let clock = std::sync::Arc::clone(&now);
             pipeline.clock = Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst));
             let (commands, commands_rx) = channel();
