@@ -76,6 +76,10 @@ tablet on the local network as well; the firewall exception becomes an Advanced 
    (it can read the firewall rules without admin rights) and reports it as a problem whose fix says
    that discovery is used instead and that "Allow incoming connections" (asks for admin once) only
    helps on networks that block discovery. The install guide drops the firewall step.
+   (Changed 2026-12-09, when implemented: not a problem, which would show on every Windows PC
+   that declined the firewall prompt although the computer dials the tablet. The pairing screens,
+   `--pair` and its JSON (`incoming_blocked`) say instead that the tablet shows a code to type if
+   it can't connect. `ib_host::firewall`, Windows only so far.)
 
 ## Security
 - An attacker on the network learns that some device runs the Inkbridge app while it is connecting;

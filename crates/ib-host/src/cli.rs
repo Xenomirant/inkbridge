@@ -565,10 +565,11 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
             first = false;
             if args.force_pairing || service.host().paired_count().await == 0 {
                 let offer = service.open_pairing().await?;
+                let blocked = crate::firewall::incoming_blocked_now().await;
                 if args.json {
-                    print_pairing_json(&offer, service.config_dir(), service.name());
+                    print_pairing_json(&offer, service.config_dir(), service.name(), blocked);
                 } else {
-                    show_offer(&offer, service.config_dir(), service.name());
+                    show_offer(&offer, service.config_dir(), service.name(), blocked);
                 }
             } else {
                 println!("Tablets already paired; run with --pair to pair another one.");
@@ -588,7 +589,12 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
 
 /// `--pair --json`: the code, how long it works, and a page with the QR
 /// code to show the person (written, not opened: the agent decides).
-fn print_pairing_json(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
+fn print_pairing_json(
+    offer: &PairingOffer,
+    dir: &std::path::Path,
+    host_name: &str,
+    incoming_blocked: Option<bool>,
+) {
     let page = crate::pairing_page::write(dir, offer, host_name)
         .inspect_err(|e| tracing::warn!("could not write the pairing page: {e:#}"))
         .ok();
@@ -597,6 +603,7 @@ fn print_pairing_json(offer: &PairingOffer, dir: &std::path::Path, host_name: &s
         &json!({
             "code": offer.to_uri(),
             "expires_in_s": crate::server::PAIRING_VALID.as_secs(),
+            "incoming_blocked": incoming_blocked,
             "qr_page": page,
         }),
         String::new,
@@ -650,7 +657,12 @@ async fn serve(service: &Service, runner: Runner, server: &mut Option<control::S
     }
 }
 
-fn show_offer(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
+fn show_offer(
+    offer: &PairingOffer,
+    dir: &std::path::Path,
+    host_name: &str,
+    incoming_blocked: Option<bool>,
+) {
     let uri = offer.to_uri();
     match qrcode::QrCode::new(uri.as_bytes()) {
         Ok(code) => {
@@ -666,6 +678,12 @@ fn show_offer(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
         "Pairing code: {uri}\nIt works once, for the next {} minutes; run with --pair for a new one.\n",
         crate::server::PAIRING_VALID.as_secs() / 60
     );
+    if incoming_blocked == Some(true) {
+        println!(
+            "{} Type it with: inkbridge-host --tablet-code CODE\n",
+            crate::firewall::BLOCKED_HINT
+        );
+    }
     // A real image scans far more reliably than terminal characters.
     match crate::pairing_page::write(dir, offer, host_name) {
         Ok(page) => {
@@ -693,12 +711,14 @@ async fn pair_with_running(json: bool, wait: bool) -> anyhow::Result<u8> {
             &offer,
             std::path::Path::new(&host.config_dir),
             &host.computer,
+            view.incoming_blocked,
         );
     } else {
         show_offer(
             &offer,
             std::path::Path::new(&host.config_dir),
             &host.computer,
+            view.incoming_blocked,
         );
         if wait {
             println!("Waiting for a tablet to pair (Ctrl+C stops waiting)…");

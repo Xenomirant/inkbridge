@@ -164,6 +164,11 @@ pub struct PairView {
     pub code: String,
     /// How long it works, once.
     pub expires_in_s: u64,
+    /// Whether the firewall blocks tablets from connecting to this host
+    /// (unknown where it can't be read): a tablet that can't connect then
+    /// shows a code to type here (ADR-0017).
+    #[serde(default)]
+    pub incoming_blocked: Option<bool>,
 }
 
 /// A paired tablet, for [`Request::Paired`].
@@ -287,6 +292,7 @@ pub async fn answer(service: &ServiceHandle, runner: Runner, request: &Request) 
             Ok(offer) => Reply::with(PairView {
                 code: offer.to_uri(),
                 expires_in_s: crate::server::PAIRING_VALID.as_secs(),
+                incoming_blocked: crate::firewall::incoming_blocked_now().await,
             }),
             Err(e) => Reply::failed(format!("{e:#}")),
         },

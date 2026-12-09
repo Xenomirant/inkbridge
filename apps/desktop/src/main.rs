@@ -102,6 +102,8 @@ struct PairingView {
     svg: String,
     uri: String,
     minutes: u64,
+    /// What to say when the firewall keeps tablets from connecting here.
+    firewall: Option<&'static str>,
 }
 
 fn tablet_view(t: &TabletStatus, rtt: Option<Duration>) -> TabletView {
@@ -166,10 +168,12 @@ async fn open_pairing(state: tauri::State<'_, AppState>) -> Result<PairingView, 
         .min_dimensions(260, 260)
         .quiet_zone(true)
         .build();
+    let blocked = ib_host::firewall::incoming_blocked_now().await;
     Ok(PairingView {
         svg,
         uri,
         minutes: ib_host::server::PAIRING_VALID.as_secs() / 60,
+        firewall: (blocked == Some(true)).then_some(ib_host::firewall::BLOCKED_HINT),
     })
 }
 
