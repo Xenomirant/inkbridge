@@ -1309,18 +1309,30 @@ mod tests {
         /// permission, and a start the system failed fails again.
         #[test]
         fn only_an_unavailable_screen_is_tried_again() {
-            let errors: [fn() -> CaptureError; 2] = [
-                || CaptureError::PermissionDenied("not granted".into()),
-                || CaptureError::Failed("the system said no".into()),
+            // On macOS a denied permission is the Screen Recording problem.
+            let denied = if cfg!(target_os = "macos") {
+                ProblemKind::ScreenRecording
+            } else {
+                ProblemKind::ScreenCapture
+            };
+            let errors: [(fn() -> CaptureError, ProblemKind); 2] = [
+                (
+                    || CaptureError::PermissionDenied("not granted".into()),
+                    denied,
+                ),
+                (
+                    || CaptureError::Failed("the system said no".into()),
+                    ProblemKind::ScreenCapture,
+                ),
             ];
-            for refuse in errors {
+            for (refuse, kind) in errors {
                 let problems = Problems::default();
                 let (tx, _rx) = tokio::sync::mpsc::channel(8);
                 let (p, starts, _) =
                     start(FakeScreenSource::default(), Some(refuse), tx, &problems);
                 wait(|| !p.running());
                 assert_eq!(starts.load(SeqCst), 1);
-                assert!(problems.has(ProblemKind::ScreenCapture));
+                assert!(problems.has(kind));
             }
         }
 
