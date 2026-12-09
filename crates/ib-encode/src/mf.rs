@@ -62,9 +62,9 @@ use crate::{
 };
 
 /// How long `encode` waits for the hardware (to ask for input, then to
-/// return the frame it was fed) before the encoder counts as stuck and is
-/// rebuilt. A frame takes a few milliseconds; while another process keeps
-/// the GPU busy, the encoder's output can take over 50 ms, which the old
+/// return the frame it was fed) before the frame counts as stalled
+/// ([`EncodeError::Late`]). A frame takes a few milliseconds; while another
+/// process keeps the GPU busy, the encoder's output can take over 50 ms, which the old
 /// limit (50 ms) took for a stuck encoder: reopening it cost more (about
 /// 100 ms without a picture and a keyframe) than waiting, and happened
 /// again at once (measured 2026-12-09, RTX 5060 at 100% from another
@@ -75,21 +75,45 @@ const STUCK_AFTER: Duration = Duration::from_millis(500);
 const SLOW_FRAME: Duration = Duration::from_millis(50);
 
 /// Calls `poll` every 200 µs until it has a value, for at most `patience`
-/// from `since`; then fails with `stuck`.
+/// from `since`; then gives up with `None`.
 fn wait_for<T>(
     since: Instant,
     patience: Duration,
-    stuck: &str,
     mut poll: impl FnMut() -> Result<Option<T>, EncodeError>,
-) -> Result<T, EncodeError> {
+) -> Result<Option<T>, EncodeError> {
     loop {
         if let Some(v) = poll()? {
-            return Ok(v);
+            return Ok(Some(v));
         }
         if since.elapsed() > patience {
-            return Err(EncodeError::Failed(stuck.into()));
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Outputs still owed for frames given up as stalled. The encoder emits one
+/// output per input in order, so the next ones to come belong to those
+/// frames: they are thrown away, never passed off as a later frame's.
+#[derive(Debug, Default)]
+struct LateOutputs {
+    owed: u32,
+}
+
+impl LateOutputs {
+    /// A frame's output did not come in time.
+    fn gave_up(&mut self) {
+        self.owed += 1;
+    }
+
+    /// An output came: whether it is the current frame's (keep it) rather
+    /// than a late one's (throw it away).
+    fn keep(&mut self) -> bool {
+        if self.owed == 0 {
+            return true;
+        }
+        self.owed -= 1;
+        false
     }
 }
 
@@ -185,6 +209,7 @@ pub struct MfEncoder {
     provides_samples: bool,
     sequence_header: Vec<u8>,
     frame_index: i64,
+    late: LateOutputs,
 }
 
 impl std::fmt::Debug for MfEncoder {
@@ -305,6 +330,7 @@ impl MfEncoder {
                 provides_samples,
                 sequence_header,
                 frame_index: 0,
+                late: LateOutputs::default(),
             })
         }
     }
@@ -384,8 +410,11 @@ impl MfEncoder {
             let kind = unsafe { event.GetType() }.unwrap_or(0);
             if kind == METransformNeedInput.0 as u32 {
                 self.need_input += 1;
-            } else if kind == METransformHaveOutput.0 as u32 {
-                out = self.take_output()?.or(out);
+            } else if kind == METransformHaveOutput.0 as u32
+                && let Some(output) = self.take_output()?
+                && self.late.keep()
+            {
+                out = Some(output);
             }
         }
     }
@@ -464,18 +493,19 @@ impl VideoEncoder for MfEncoder {
         }
         self.convert(&gpu.texture)?;
 
-        // Wait for the encoder to ask for input (it normally already has).
+        // One stall limit for the whole call: waiting for the encoder to ask
+        // for input (it normally already has) and for the output.
         let started = Instant::now();
         let mut early = None;
-        wait_for(
-            started,
-            STUCK_AFTER,
-            "hardware encoder stopped asking for input",
-            || {
-                early = self.pump()?.or(early.take());
-                Ok((self.need_input > 0).then_some(()))
-            },
-        )?;
+        let asked = wait_for(started, STUCK_AFTER, || {
+            early = self.pump()?.or(early.take());
+            Ok((self.need_input > 0).then_some(()))
+        })?;
+        if asked.is_none() {
+            // Stalled too (e.g. still busy with a stalled frame), but
+            // nothing was fed, so no output is owed.
+            return Err(EncodeError::Late);
+        }
 
         if force_keyframe && let Some(api) = &self.codec_api {
             // SAFETY: valid ICodecAPI, VARIANT built for VT_UI4.
@@ -504,14 +534,14 @@ impl VideoEncoder for MfEncoder {
         self.frame_index += 1;
 
         // Wait for this frame's output: low-latency mode emits one per input.
-        let (mut data, key) = match early {
-            Some(output) => output,
-            None => wait_for(
-                started,
-                STUCK_AFTER,
-                "hardware encoder produced no output in time",
-                || self.pump(),
-            )?,
+        let output = match early {
+            Some(output) => Some(output),
+            None => wait_for(started, STUCK_AFTER, || self.pump())?,
+        };
+        let Some((mut data, key)) = output else {
+            // Stalled: its output is thrown away if it comes.
+            self.late.gave_up();
+            return Err(EncodeError::Late);
         };
         let took = started.elapsed();
         if took > SLOW_FRAME {
@@ -1019,17 +1049,27 @@ mod tests {
     fn a_slow_encoder_is_waited_for_and_a_stuck_one_given_up() {
         let started = Instant::now();
         // Answers after 80 ms: slower than the old 50 ms limit, still waited for.
-        let late = wait_for(started, STUCK_AFTER, "stuck", || {
+        let late = wait_for(started, STUCK_AFTER, || {
             Ok((started.elapsed() > Duration::from_millis(80)).then_some(7))
         });
-        assert_eq!(late.unwrap(), 7);
+        assert_eq!(late.unwrap(), Some(7));
 
         let started = Instant::now();
-        let never = wait_for(started, Duration::from_millis(30), "stuck", || {
-            Ok(None::<u8>)
-        });
-        assert!(matches!(never, Err(EncodeError::Failed(why)) if why == "stuck"));
+        let never = wait_for(started, Duration::from_millis(30), || Ok(None::<u8>));
+        assert_eq!(never.unwrap(), None);
         assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn late_frames_outputs_are_thrown_away_in_order() {
+        let mut late = LateOutputs::default();
+        assert!(late.keep(), "nothing owed: the output is this frame's");
+        late.gave_up();
+        late.gave_up();
+        assert!(!late.keep(), "the first late frame's");
+        assert!(!late.keep(), "the second late frame's");
+        assert!(late.keep(), "then the current frame's again");
+        assert!(late.keep());
     }
 
     #[test]
