@@ -642,6 +642,18 @@ tethering address retries while the port is being freed, as on `usbmux`. Tests:
 `the_pad_objects_do_not_keep_the_session` and `an_ended_session_lets_its_link_go_while_still_held`
 (ib-ffi). Two timing-dependent core tests were made robust. Confirmed on the TB331FC: both taps, before and after leaving the pad, connect over USB at once.
 
+## Encoder backends (ADR-0015 step 1, 2026-12-09)
+`ib-encode` now has `EncoderBackend` (codecs, the frames it takes, its devices, `open`), one list per
+OS (`backends()`: Media Foundation, VideoToolbox, VA-API, openh264) and the choice rule
+(`candidates()`: the chosen device, then hardware, then software; a GPU frame only on its own
+adapter), tested with fake backends. The host's `make_encoder` walks that list instead of a `cfg`
+match, and the VA-API-only "given up for the process" state became the backend-neutral `GivenUp`
+(test: `a_hardware_encoder_on_memory_frames_that_keeps_failing_gives_way`). Media Foundation's
+devices are the DXGI hardware adapters by LUID. Checked on Windows with the TB331FC over Wi-Fi and
+USB: the same encoder as before (NVIDIA H.264 Encoder MFT on the RTX 5060). Still to check: the Mac
+(VideoToolbox) and a Linux desktop (VA-API, then openh264), whose code changed only in where it is
+called from. Next: `--list-encoders` and the `gpu` setting.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name

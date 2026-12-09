@@ -1,6 +1,6 @@
 # ADR-0015: Video encoder backends by capability, and choosing the GPU
 
-- Status: Accepted (design); implementation in progress
+- Status: Accepted; step 1 implemented (2026-12-09), steps 2–3 to do
 - Date: 2026-12-09
 
 ## Context
@@ -27,8 +27,9 @@ user choose the GPU. HEVC and AV1 are wanted later, not now.
 1. **`EncoderBackend` in `ib-encode`**, one per API (Media Foundation, VideoToolbox, VA-API, later
    NVENC and V4L2, and openh264), each saying:
    - its name, and the codecs it can produce (H.264 now);
-   - which frames it takes (`FrameKind`: a D3D11 texture, an IOSurface, CPU BGRA or NV12; a DMA-BUF
-     later), so the host knows whether a GPU frame can go in without a copy;
+   - which frames it takes as they are (`InputFormat`: the OS's GPU frame — a D3D11 texture, an
+     IOSurface — or CPU BGRA; a DMA-BUF later), so the host knows whether a frame can go in without
+     a copy;
    - the **devices** it can encode on (`EncodeDevice`: a stable id, a name, the vendor, hardware or
      software), probed cheaply and cached;
    - `open(device, config, first frame) -> Box<dyn VideoEncoder>`.
@@ -38,7 +39,11 @@ user choose the GPU. HEVC and AV1 are wanted later, not now.
    present), then the hardware devices of the backends that take this frame without a copy (the
    capture adapter's first), then those that need a copy, then software. A failure moves to the
    next candidate and is noted as it is now (skipped encoders, `HostProblem` for software). The
-   rule is a pure function over the candidates, tested with fake backends.
+   rule is a pure function over the candidates (`ib_encode::candidates`), tested with fake
+   backends. Until frames can be copied between GPUs, a GPU frame goes only to its own device.
+   A hardware backend on CPU frames that keeps failing mid-stream is given up for the process and
+   the next one takes the same frames (as VA-API did before); a GPU backend that keeps failing
+   still moves capture to the CPU and the software encoder.
 3. **Choosing the GPU (Advanced):** the host lists the encode devices (`inkbridge-host
    --list-encoders`; the desktop app's Advanced section) and keeps a choice (`auto` by default) in
    its settings. Where the choice needs capture on the same adapter for a zero-copy path (Windows),

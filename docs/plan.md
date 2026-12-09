@@ -110,12 +110,12 @@ app are in; a v0.1.1 release is drafted on GitHub. The order from here:
 
 1. **Device checks of what is built (Windows PC, TB331FC, iPad; now).** Android on the Windows host
    after the shared core (done 2026-12-09: take-over, touch gestures, ink trail, Krita, moving onto
-   the cable); a tap after leaving the pad goes straight over the cable (fixed 2026-12-09, to
-   confirm); the iPad app rebuilt on the Mac with the current core (gestures, trail, take-over);
+   the cable); a tap after leaving the pad goes straight over the cable (fixed and confirmed
+   2026-12-09); the iPad app rebuilt on the Mac with the current core (gestures, trail, take-over);
    two real tablets at once; the iPad over USB on Windows (Apple Devices app, Advanced).
 2. **Encoder backends (ADR-0015).** The `EncoderBackend` list and the choice rule with fakes, the
-   three native backends and openh264 behind it without changes in behaviour, re-checked on each OS;
-   then `--list-encoders` and the Advanced GPU choice (desktop app too), capture on the chosen
+   three native backends and openh264 behind it without changes in behaviour (done 2026-12-09,
+   checked on Windows; the Mac and a Linux desktop at their next run); then `--list-encoders` and the Advanced GPU choice (desktop app too), capture on the chosen
    adapter on Windows. Hardware stays the default.
 3. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
    long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide,
