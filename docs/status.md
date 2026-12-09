@@ -688,7 +688,16 @@ it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
   ("Ethernet 3") is taken for the local network.
 - Windows: root cause of occasional rejected pen events (a resync workaround exists, commit 715fd92).
-- Possible brief flicker on the tablet after switching the View (zoom) mode.
+  Not reproduced on 2026-12-09: none in 25,232 traced pen samples (about 150 strokes, three hours,
+  `RUST_LOG=ib_host::pen_samples=trace`). Trace again when they come back.
+- Possible brief flicker on the tablet after a View (zoom) gesture. Likely cause (from the code,
+  not yet seen on the tablet): the host sends `SetRegion` at once, while frames of the old region
+  are still in the pipeline; the tablet drops its preview stretch on `SetRegion`, so those frames
+  show at the new scale for a moment. Fix when confirmed: each `VideoChunk` names the region it
+  shows (a protocol minor version), and the tablet switches the layout with the first such frame.
+- Windows, Media Foundation: "hardware encoder produced no output in time" about once in three
+  hours on the RTX 5060 (three times in a few minutes on the Intel iGPU with the iPad); the host
+  reopens the encoder within 120 ms and the picture carries on.
 - Wi-Fi stalls: on the campus network the link pauses for 100-230 ms every 5-10 s and loses 14-40
   packets in a burst (host log, `RUST_LOG=info,ib_host::server=debug`, "video link" lines). The
   picture freezes for that long. QUIC used to buffer up to 10 MB of video unseen during a pause and
