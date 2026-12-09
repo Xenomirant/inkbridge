@@ -44,6 +44,32 @@ pub struct EncodeDevice {
     pub hardware: bool,
 }
 
+/// Which encoder a session's picture comes from, as the tablet is told
+/// (protocol `Encoder`): it says so when this isn't the encoder the host
+/// meant to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderInfo {
+    /// The device's name, as `--list-encoders` and Advanced show it.
+    pub name: String,
+    /// It encodes on the CPU.
+    pub software: bool,
+    /// It is the encoder the host meant to use: the one the user chose
+    /// (`--encoder`, Advanced) or, without a choice, the first of
+    /// [`candidates`]; not one it fell back to.
+    pub first_choice: bool,
+}
+
+impl EncoderInfo {
+    /// The encoder on `device`, the host's first choice or not.
+    pub fn new(device: &EncodeDevice, first_choice: bool) -> Self {
+        Self {
+            name: device.name.clone(),
+            software: !device.hardware,
+            first_choice,
+        }
+    }
+}
+
 /// An encoder a backend opened, with what the host logs about it.
 pub struct Opened {
     pub encoder: Box<dyn VideoEncoder>,
@@ -328,6 +354,21 @@ mod tests {
         let list: [&dyn EncoderBackend; 3] = [&va, &hevc, &sw];
         let got = candidates(&list, want(InputFormat::CpuBgra), |b| b == "vaapi");
         assert_eq!(ids(&got), ["openh264/cpu"]);
+    }
+
+    /// The tablet hears the device's name, and that the CPU is software.
+    #[test]
+    fn encoder_info_names_the_device() {
+        assert_eq!(
+            EncoderInfo::new(&device("cpu", false), true),
+            EncoderInfo {
+                name: "cpu".into(),
+                software: true,
+                first_choice: true,
+            }
+        );
+        let gpu = EncoderInfo::new(&device("igpu", true), false);
+        assert!(!gpu.software && !gpu.first_choice);
     }
 
     /// Each OS lists its software encoder last and names are unique.

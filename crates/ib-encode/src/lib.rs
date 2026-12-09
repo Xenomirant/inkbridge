@@ -29,8 +29,8 @@ pub use crate::vaapi::VaapiEncoder;
 #[cfg(target_os = "macos")]
 pub use crate::videotoolbox::VtEncoder;
 pub use backend::{
-    Candidate, EncodeDevice, EncoderBackend, InputFormat, Opened, Want, backends, candidates,
-    frame_device,
+    Candidate, EncodeDevice, EncoderBackend, EncoderInfo, InputFormat, Opened, Want, backends,
+    candidates, frame_device,
 };
 pub use scale::{fit_within, scale_bgra};
 
