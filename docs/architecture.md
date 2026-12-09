@@ -151,7 +151,7 @@ inkbridge/
 - Kotlin + Jetpack Compose UI; **SurfaceView** with `MediaCodec` low-latency decode (`KEY_LOW_LATENCY`), presented as soon as decoded.
 - Pen capture from `MotionEvent` (`TOOL_TYPE_STYLUS/ERASER`, `AXIS_PRESSURE`, `AXIS_TILT`, `AXIS_ORIENTATION`, hover events, `getHistorical*` for full sample rate); `requestUnbufferedDispatch` to avoid 60 Hz batching.
 - **Local ink prediction:** draw the stroke immediately on a transparent overlay (Android `androidx.input` motion prediction + front-buffered rendering), and fade it once the real desktop frame containing that ink arrives. This hides network + encode latency.
-- Palm rejection: only stylus pointers are forwarded in pen mode; finger gestures map to scroll/zoom of the view (configurable).
+- Fingers go to the shared core ([ADR-0018](adr/0018-one-finger-touch.md)). With no pen around and a computer that takes real touch, every finger touches it at once as on its own touchscreen (up to five contacts; the pen coming near cancels them, so nothing clicks). Near the pen one finger does nothing (palm rejection) and two fingers scroll or zoom, or move the tablet's own view in View mode.
 - Minimum Android 11 (API 30), so low-latency decode and front-buffered rendering are always available.
 - No root, no adb, distributed as a normal APK (store + direct download, as Google Play isn't available on China-market tablets).
 

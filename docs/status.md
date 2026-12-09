@@ -696,6 +696,26 @@ virtual display driver showed up as a second "RTX 5060" adapter in DXGI; it is n
 it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus 38–39 ms on the iGPU, encode
 5 versus 11 ms. Still to see: the desktop app's new menu on screen.
 
+## One-finger touch when no pen is around (2026-12-07)
+Decisions and their reasons: ADR-0018 (`docs/adr/0018-one-finger-touch.md`). Where the computer takes real
+touch (`TouchGestures { native: true }`), a touch that starts more than 1 s after the last pen event
+(hover, contact or leaving range) goes to it as on its own touchscreen: every finger is a contact at
+once, a tap is a click, a drag scrolls or moves, a long press is whatever the OS does with touch. Up to
+five fingers, each with a stable id while it is down. The kind of touch is chosen when its first
+finger lands and kept until every finger is up; the pen coming near (even hovering), the OS
+cancelling the fingers or the switch turning off cancel it without a click. Sooner after the pen,
+fingers keep the two-finger rules above (palm rejection while writing).
+- A "Touch" switch on the pad, next to Ink, turns it off; on by default, kept by the core's `Client`
+  in `settings.json` (`finger_touch`).
+- **Limitation:** macOS, Linux without touch injection and pen-only sessions have no one-finger
+  touch, and the switch is hidden there: the host can't inject real touch, or the tablet shows no
+  picture to touch. Fingers keep scroll and pinch.
+- With several tablets only this tablet's own pen counts. While the computer's pen is on another
+  tablet (`PenElsewhere`), fingers here may still touch: the host drops them while that tablet's
+  stroke runs, and otherwise they take the pen, as any finger does (ADR-0014).
+To check on devices: the Android app (builds, linters clean) and the iPad app (needs a build on the
+Mac) with the Windows host: tap, drag, long press, five fingers, the pen arriving mid-touch.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
