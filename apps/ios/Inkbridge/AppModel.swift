@@ -64,6 +64,7 @@ final class AppModel: ObservableObject {
         let screen = Self.screen()
         let attempt = Attempt()
         connecting = attempt
+        showTabletCode(of: attempt, under: status)
         Task.detached {
             // Wi-Fi and the USB cable at once; the first to answer is used.
             let result = Result { try client.connect(code: code, pair: pair, screen: screen, attempt: attempt) }
@@ -81,6 +82,21 @@ final class AppModel: ObservableObject {
                     self.status = Self.describe(error)
                     self.watchUsb()
                 }
+            }
+        }
+    }
+
+    /// While `attempt` is the home screen's connection: once the core has a
+    /// tablet code (the computer doesn't answer), shows it under `line` for
+    /// the user to type on the computer.
+    private func showTabletCode(of attempt: Attempt, under line: String) {
+        Task { @MainActor in
+            while self.connecting === attempt {
+                if let code = attempt.tabletCode() {
+                    self.status = line + "\n\n" + HomeLine.tabletCode(code)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }

@@ -14,6 +14,15 @@ enum HomeLine {
         pairing ? "Pairing with \(label)…" : "Connecting to \(label)…"
     }
 
+    /// Under `connecting(to:pairing:)` when the computer hasn't answered for
+    /// a few seconds (ADR-0017): its firewall may keep this tablet out, but
+    /// the computer can reach the tablet once its user types `code` there.
+    static func tabletCode(_ code: String) -> String {
+        "No answer from the computer yet: its firewall may block this tablet.\n"
+            + "On the computer, enter this code in Inkbridge's pairing window:\n\n\(code)\n\n"
+            + "(or run: inkbridge-host --tablet-code \(code))"
+    }
+
     /// The line after the list of paired computers is read again. It
     /// changes only while `idle` (no attempt, no pad): the pairing hint
     /// while none is paired, gone once one is. Other lines stay until the

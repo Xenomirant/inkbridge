@@ -2,6 +2,7 @@ package org.inkbridge.android
 
 import org.inkbridge.core.InkbridgeException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -35,6 +36,13 @@ class HomeStatusTest {
         val unreachable = "Couldn't reach the computer at 192.168.1.5. Connect the tablet to the same network."
         assertEquals(unreachable, HomeStatus.failure(InkbridgeException.Unreachable(unreachable)))
         assertEquals("Connection failed.", HomeStatus.failure(InkbridgeException.Transport("")))
+    }
+
+    @Test
+    fun theTabletCodeSaysWhereToTypeIt() {
+        val text = HomeStatus.tabletCode("K7Q4-MZP2")
+        assertTrue(text, text.contains("\n\nK7Q4-MZP2\n\n"))
+        assertTrue(text, text.contains("inkbridge-host --tablet-code K7Q4-MZP2"))
     }
 
     @Test

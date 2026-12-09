@@ -17,6 +17,12 @@ final class HomeLineTests: XCTestCase {
         XCTAssertEqual(HomeLine.refreshed(HomeLine.pairHint, paired: true, idle: true), "")
     }
 
+    func testTheTabletCodeSaysWhereToTypeIt() {
+        let line = HomeLine.tabletCode("K7Q4-MZP2")
+        XCTAssertTrue(line.contains("\n\nK7Q4-MZP2\n\n"), line)
+        XCTAssertTrue(line.contains("inkbridge-host --tablet-code K7Q4-MZP2"), line)
+    }
+
     func testOtherLinesStayUntilTheNextTry() {
         XCTAssertEqual(HomeLine.refreshed("In use by Pad.", paired: true, idle: true), "In use by Pad.")
         XCTAssertEqual(HomeLine.refreshed(HomeLine.cablePaused, paired: true, idle: true), HomeLine.cablePaused)

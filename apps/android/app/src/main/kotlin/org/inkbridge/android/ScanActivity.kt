@@ -25,7 +25,8 @@ import java.util.concurrent.Executors
 
 /**
  * Scans the computer's pairing QR code with CameraX + ZXing (both open
- * source; no Google Play Services needed).
+ * source; no Google Play Services needed), under a frame to aim it into
+ * ([Viewfinder]).
  */
 class ScanActivity : ComponentActivity() {
 
@@ -57,7 +58,12 @@ class ScanActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         preview = PreviewView(this)
-        setContentView(preview)
+        setContentView(
+            android.widget.FrameLayout(this).apply {
+                addView(preview)
+                addView(Viewfinder(this@ScanActivity))
+            }
+        )
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
         } else {

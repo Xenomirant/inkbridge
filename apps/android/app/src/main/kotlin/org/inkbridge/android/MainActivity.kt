@@ -304,6 +304,7 @@ class MainActivity : ComponentActivity() {
         val mine = Attempt()
         attempt = mine
         attemptTapped = tapped
+        showTabletCode(mine, HomeStatus.connecting(label, pair))
         thread(name = "inkbridge-connect") {
             // The network and the USB cable at once; the first to answer is used.
             val result = runCatching {
@@ -324,6 +325,20 @@ class MainActivity : ComponentActivity() {
                 }
                 refresh()
             }
+        }
+    }
+
+    /**
+     * While [running] is this screen's connection: once the core has a tablet code (the computer
+     * doesn't answer), shows it under [connecting] for the user to type on the computer.
+     */
+    private fun showTabletCode(running: Attempt, connecting: String) {
+        if (attempt !== running) return
+        val code = running.tabletCode()
+        if (code != null) {
+            status.text = connecting + "\n\n" + HomeStatus.tabletCode(code)
+        } else {
+            status.postDelayed({ showTabletCode(running, connecting) }, CODE_POLL_MS)
         }
     }
 
@@ -364,6 +379,9 @@ class MainActivity : ComponentActivity() {
     private companion object {
         /** How often the USB watcher looks again while a connection started here runs. */
         const val BUSY_POLL_MS = 500L
+
+        /** How often the connecting screen looks for a tablet code ([showTabletCode]). */
+        const val CODE_POLL_MS = 500L
 
         /** How long one wait for a computer on the cable lasts. */
         const val USB_WAIT_MS = 2000u

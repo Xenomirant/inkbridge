@@ -57,9 +57,12 @@ struct HomeView: View {
             .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $scanning) {
-            ScannerView { code in
-                scanning = false
-                model.pair(code: code)
+            ZStack {
+                ScannerView { code in
+                    scanning = false
+                    model.pair(code: code)
+                }
+                Viewfinder()
             }
             .ignoresSafeArea()
         }
