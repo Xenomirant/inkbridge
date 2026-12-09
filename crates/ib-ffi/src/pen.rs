@@ -7,7 +7,7 @@
 //! touch, tells a two-finger scroll from a pinch). The clients keep only what is
 //! theirs: reading events, the video surface and the UI.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::{Finger, FingerPhase, PenContact, Session, StylusSample};
@@ -434,9 +434,14 @@ impl Pad {
 
 /// The pen and fingers of one pad, sent to `session`. Call from the UI
 /// thread; nothing here blocks.
+///
+/// Holds the session weakly: the app's own handle decides when it goes
+/// (with its socket, which a cable listener must free for the next one),
+/// not this object, which an app may free only when it is collected.
+/// Input after the session went is dropped.
 #[derive(uniffi::Object)]
 pub struct PenInput {
-    session: Arc<Session>,
+    session: Weak<Session>,
     pad: Arc<Mutex<Pad>>,
     /// Counts pen events, so a delayed "away" is dropped if the pen came back.
     generation: Arc<std::sync::atomic::AtomicU64>,
@@ -453,7 +458,7 @@ impl PenInput {
     #[uniffi::constructor]
     pub fn new(session: Arc<Session>) -> Arc<Self> {
         Arc::new(Self {
-            session,
+            session: Arc::downgrade(&session),
             pad: Arc::new(Mutex::new(Pad::new())),
             generation: Arc::default(),
         })
@@ -474,7 +479,9 @@ impl PenInput {
     pub fn pen(&self, events: Vec<RawPen>) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let session = self.session.clone();
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
         self.with(|p| p.pen(&events, &*session));
     }
 
@@ -482,14 +489,18 @@ impl PenInput {
     /// it comes back within [`PEN_AWAY_MS`], the computer hears it left.
     pub fn pen_away(&self) {
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        let (counter, pad, session) = (
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        let (counter, pad, weak) = (
             self.generation.clone(),
             self.pad.clone(),
             self.session.clone(),
         );
-        self.session.spawn(async move {
+        session.spawn(async move {
             tokio::time::sleep(Duration::from_millis(PEN_AWAY_MS)).await;
             if counter.load(std::sync::atomic::Ordering::Acquire) == generation
+                && let Some(session) = weak.upgrade()
                 && let Ok(mut p) = pad.lock()
             {
                 p.away(&*session);
@@ -499,26 +510,32 @@ impl PenInput {
 
     /// The fingers touching now (lifted ones left out), at `t_us`.
     pub fn fingers(&self, touching: Vec<RawFinger>, t_us: u64) {
-        let session = self.session.clone();
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
         self.with(|p| p.fingers(&touching, t_us, &*session));
     }
 
     /// The OS cancelled the fingers' touches.
     pub fn fingers_cancelled(&self, t_us: u64) {
-        let session = self.session.clone();
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
         self.with(|p| p.cancel_fingers(t_us, &*session));
     }
 }
 
 impl PenInput {
     fn with<T>(&self, f: impl FnOnce(&mut Pad) -> T) -> T {
-        let host = self.session.host();
         let mut pad = self
             .pad
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pad.set_region(host.region_width, host.region_height);
-        pad.set_native_touch(self.session.native_touch());
+        if let Some(session) = self.session.upgrade() {
+            let host = session.host();
+            pad.set_region(host.region_width, host.region_height);
+            pad.set_native_touch(session.native_touch());
+        }
         f(&mut pad)
     }
 }

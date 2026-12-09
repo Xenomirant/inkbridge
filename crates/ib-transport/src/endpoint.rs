@@ -658,6 +658,44 @@ mod tests {
         }
     }
 
+    /// A tablet's USB listener frees its port once the listener and every
+    /// handle of its connection are dropped: the next listener binds there.
+    /// While a handle is held the port stays bound (quinn's connections
+    /// share the socket), so the app must not keep an ended session alive
+    /// (`ib-ffi`'s pad objects hold it weakly).
+    #[tokio::test]
+    async fn a_usb_listener_frees_its_port_with_its_last_connection() {
+        let (tablet, computer) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let listener = UsbListener::bind(
+            &tablet,
+            "127.0.0.1:0".parse().unwrap(),
+            computer.fingerprint(),
+        )
+        .unwrap();
+        let at = listener.local_addr().unwrap();
+        let host = HostEndpoint::bind(&computer, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let (dialled, accepted) = tokio::join!(
+            within(host.dial(at, vec![tablet.fingerprint()])),
+            within(listener.accept())
+        );
+        let (_dialled, held) = (dialled.unwrap(), accepted.unwrap().unwrap());
+        held.close("done");
+        within(held.closed()).await;
+        drop(listener);
+        let while_held = UsbListener::bind(&tablet, at, computer.fingerprint());
+        assert!(while_held.is_err(), "a held connection keeps the socket");
+        drop(held);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let again = loop {
+            match UsbListener::bind(&tablet, at, computer.fingerprint()) {
+                Ok(l) => break Ok(l),
+                Err(e) if tokio::time::Instant::now() >= deadline => break Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        assert!(again.is_ok(), "the port stayed bound: {:?}", again.err());
+    }
+
     /// On port 0, a port whose TCP side is taken is given up for another:
     /// the TCP fallback always listens beside QUIC.
     #[test]

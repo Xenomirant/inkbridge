@@ -1280,6 +1280,11 @@ mod tests {
             matches!(&restored, Err(InkbridgeError::Busy(by)) if by == "Pad"),
             "{restored:?}"
         );
+        // The host notes the answer after replying to it.
+        let deadline = std::time::Instant::now() + MS(2000);
+        while answers.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(MS(10));
+        }
         assert_eq!(*answers.lock().unwrap(), [true, false]);
 
         let cancelled = Attempt::new();
@@ -1845,6 +1850,68 @@ mod tests {
         assert_eq!(*started.lock().unwrap(), ["cable"]);
     }
 
+    /// Seen on the TB331FC: after a session over the cable ended, the pad's
+    /// input objects still held the session (until collected), and with it
+    /// its listener on the cable's port, which accepted nothing: the
+    /// computer's dials there timed out and the next tap went over Wi-Fi.
+    /// An ended session lets its endpoint go, however many hold it.
+    #[test]
+    fn an_ended_session_lets_its_link_go_while_still_held() {
+        let (code, cable, _host, _started) = two_link_host();
+        let client = cable_client(
+            "let-go",
+            UsbLink::Tethering,
+            FakeCable {
+                to: cable,
+                after: None,
+            },
+        );
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
+        let still_held = session.clone();
+        assert!(still_held.holds_link());
+        session.disconnect();
+        drop(session);
+        let deadline = std::time::Instant::now() + MS(2000);
+        while still_held.holds_link() && std::time::Instant::now() < deadline {
+            std::thread::sleep(MS(10));
+        }
+        assert!(
+            !still_held.holds_link(),
+            "the endpoint outlived the session"
+        );
+    }
+
+    /// The pad's input and ink objects don't keep an ended session alive
+    /// (with its socket): the app's own handle decides. Input after that
+    /// is dropped.
+    #[test]
+    fn the_pad_objects_do_not_keep_the_session() {
+        let (code, cable, _host, _started) = two_link_host();
+        let client = cable_client(
+            "pad-objects",
+            UsbLink::Tethering,
+            FakeCable {
+                to: cable,
+                after: None,
+            },
+        );
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
+        let input = crate::PenInput::new(session.clone());
+        let ink = crate::InkTrail::new(session.clone(), true);
+        let weak = Arc::downgrade(&session);
+        session.disconnect();
+        drop(session);
+        assert!(weak.upgrade().is_none(), "the pad objects kept the session");
+        input.fingers(Vec::new(), 0);
+        input.pen_away();
+        assert!(!ink.hidden());
+        assert_eq!(ink.visible(), []);
+    }
+
     /// Without a cable link Wi-Fi isn't held up at all; nor on an iPad
     /// (which can't tell a cable is plugged in) before the computer has
     /// dialled it there.
@@ -1939,7 +2006,9 @@ mod tests {
     #[test]
     fn an_ipad_connects_over_the_cable_once_the_computer_dialled_it_there() {
         let (code, cable, _host, started) = two_link_host();
-        let after = Some(MS(300));
+        // Long enough that the network surely connects first, also on a
+        // loaded test runner; within the head start and the wait below.
+        let after = Some(MS(1000));
         let client = cable_client(
             "ipad-cable",
             UsbLink::Usbmux,

@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::Session;
@@ -121,9 +121,10 @@ pub(crate) fn hold_for(screen_ms: f32, network_ms: f32) -> Duration {
 }
 
 /// The local ink of one pad. Call from the UI thread; nothing here blocks.
+/// Holds the session weakly, as [`crate::pen::PenInput`] does.
 #[derive(uniffi::Object)]
 pub struct InkTrail {
-    session: Arc<Session>,
+    session: Weak<Session>,
     trail: Mutex<Trail>,
     enabled: AtomicBool,
 }
@@ -141,7 +142,7 @@ impl InkTrail {
     #[uniffi::constructor]
     pub fn new(session: Arc<Session>, enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            session,
+            session: Arc::downgrade(&session),
             trail: Mutex::new(Trail::default()),
             enabled: AtomicBool::new(enabled),
         })
@@ -175,8 +176,10 @@ impl InkTrail {
     /// The ink to draw now (none while [`Self::hidden`]). Call every frame
     /// while it isn't empty.
     pub fn visible(&self) -> Vec<InkSegment> {
-        let latency = self.session.latency();
-        let hold = hold_for(latency.total_ms, latency.network_ms);
+        let hold = self.session.upgrade().map_or(HOLD_UNMEASURED, |s| {
+            let latency = s.latency();
+            hold_for(latency.total_ms, latency.network_ms)
+        });
         let hidden = self.hidden();
         self.with(|t| shown(t.visible(Instant::now(), hold), hidden))
     }
@@ -184,7 +187,7 @@ impl InkTrail {
     /// Whether no ink is drawn now because the computer's pen is on
     /// another tablet. The client hides its own prediction too.
     pub fn hidden(&self) -> bool {
-        self.session.pen_elsewhere()
+        self.session.upgrade().is_some_and(|s| s.pen_elsewhere())
     }
 
     /// Whether nothing is left to draw (the client can stop its frame timer).

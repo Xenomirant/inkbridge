@@ -371,8 +371,14 @@ pub fn core_version() -> String {
 #[derive(uniffi::Object)]
 pub struct Session {
     runtime: tokio::runtime::Runtime,
-    /// Kept alive for as long as the session; dropping it would stop QUIC.
-    _keep: KeepAlive,
+    /// The endpoint, kept for as long as the connection is open (dropping it
+    /// would stop QUIC) and dropped once it closes: a cable listener frees
+    /// its port then, also while the app still holds this session (an
+    /// object of the pad not yet collected). Otherwise the port stays
+    /// bound, nothing accepts there, and the computer's next dial on the
+    /// cable gets no answer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "held, read only by tests"))]
+    keep: Arc<Mutex<Option<KeepAlive>>>,
     connection: Connection,
     pen: PenChannel,
     control_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -755,8 +761,9 @@ pub(crate) async fn listen_tether(
     wait: Duration,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::new(ip, ib_protocol::DEFAULT_PORT);
-    let listener = UsbListener::bind(identity, addr, host).map_err(InkbridgeError::connection)?;
-    match tokio::time::timeout(wait, listener.accept()).await {
+    let deadline = tokio::time::Instant::now() + wait;
+    let listener = bind_by(|| UsbListener::bind(identity, addr, host), deadline).await?;
+    match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
         Ok(Some(Err(e))) => Err(InkbridgeError::connection(e)),
         Ok(None) | Err(_) => Err(InkbridgeError::no_cable()),
@@ -772,7 +779,7 @@ pub(crate) async fn listen_usbmux(
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
     let deadline = tokio::time::Instant::now() + wait;
-    let listener = bind_usbmux_by(identity, addr, host, deadline).await?;
+    let listener = bind_by(|| UsbmuxListener::bind(identity, addr, host), deadline).await?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
         Ok(Err(e)) => Err(InkbridgeError::connection(e)),
@@ -780,18 +787,17 @@ pub(crate) async fn listen_usbmux(
     }
 }
 
-/// Binds the USB listener, retrying until `deadline` while the port is
+/// Binds a USB listener, retrying until `deadline` while the port is
 /// taken: a USB wait the app just cancelled (the home screen's, when a
-/// computer is tapped) still holds it until its own wait ends.
-async fn bind_usbmux_by(
-    identity: &Identity,
-    addr: std::net::SocketAddr,
-    host: ib_transport::Fingerprint,
+/// computer is tapped) still holds it until its own wait ends, and a
+/// session that just ended over the cable until its connection is closed.
+async fn bind_by<L>(
+    bind: impl Fn() -> Result<L, ib_transport::TransportError>,
     deadline: tokio::time::Instant,
-) -> Result<UsbmuxListener, InkbridgeError> {
+) -> Result<L, InkbridgeError> {
     const RETRY: Duration = Duration::from_millis(50);
     loop {
-        match UsbmuxListener::bind(identity, addr, host) {
+        match bind() {
             Ok(listener) => return Ok(listener),
             Err(e) if tokio::time::Instant::now() + RETRY >= deadline => {
                 return Err(InkbridgeError::connection(e));
@@ -834,6 +840,16 @@ pub(crate) fn new_runtime() -> Result<tokio::runtime::Runtime, InkbridgeError> {
 }
 
 impl Session {
+    /// Whether the session still holds its endpoint (and, on a cable, its
+    /// port).
+    #[cfg(test)]
+    pub(crate) fn holds_link(&self) -> bool {
+        self.keep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// The computer's certificate fingerprint.
     pub(crate) fn host_fingerprint(&self) -> ib_transport::Fingerprint {
         self.connection.peer_fingerprint()
@@ -902,6 +918,16 @@ impl Session {
         }))?;
 
         let tasks = spawn_session_tasks(&runtime, control, &connection, hello.region);
+        let keep = Arc::new(Mutex::new(Some(keep)));
+        let (slot, closing) = (keep.clone(), connection.clone());
+        runtime.spawn(async move {
+            closing.closed().await;
+            let link = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(link);
+        });
         let video = hello.codec.map(|_| {
             spawn_video_receiver(
                 &runtime,
@@ -930,7 +956,7 @@ impl Session {
         Ok(Arc::new(Self {
             pen: connection.pen(),
             runtime,
-            _keep: keep,
+            keep,
             connection,
             control_tx: tasks.control_tx,
             seq: AtomicU32::new(0),
@@ -1267,7 +1293,7 @@ mod tests {
             drop(first);
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let second = bind_usbmux_by(&identity, addr, host, deadline).await;
+        let second = bind_by(|| UsbmuxListener::bind(&identity, addr, host), deadline).await;
         assert!(second.is_ok(), "{second:?}");
         freed.await.unwrap();
     }
@@ -1280,8 +1306,11 @@ mod tests {
         let held = UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), host).unwrap();
         let addr = held.local_addr().unwrap();
         let started = tokio::time::Instant::now();
-        let result =
-            bind_usbmux_by(&identity, addr, host, started + Duration::from_millis(300)).await;
+        let result = bind_by(
+            || UsbmuxListener::bind(&identity, addr, host),
+            started + Duration::from_millis(300),
+        )
+        .await;
         assert!(result.is_err());
         let took = started.elapsed();
         assert!(
