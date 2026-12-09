@@ -111,6 +111,82 @@ type EncoderFactory = Box<
         + Send,
 >;
 
+/// The encode device the user chose (Advanced), `None` for automatic.
+static CHOSEN: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Encodes on the device `id` from now on ([`encoders`]), where it can;
+/// `None` or `"auto"` chooses automatically. Sessions that start later
+/// use it.
+pub fn choose_encoder(id: Option<String>) {
+    *CHOSEN
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = id.filter(|id| id != "auto");
+}
+
+/// The device chosen with [`choose_encoder`].
+pub fn chosen_encoder() -> Option<String> {
+    CHOSEN
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// An encoder this computer has: a backend on one of its devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderChoice {
+    pub backend: &'static str,
+    pub device: ib_encode::EncodeDevice,
+}
+
+/// Every encoder this computer has, hardware first, for `--list-encoders`
+/// and the desktop app's Advanced section.
+pub fn encoders() -> Vec<EncoderChoice> {
+    ib_encode::backends()
+        .into_iter()
+        .flat_map(|b| {
+            b.devices().into_iter().map(move |device| EncoderChoice {
+                backend: b.name(),
+                device,
+            })
+        })
+        .collect()
+}
+
+/// The `--list-encoders` text.
+pub fn describe_encoders() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for e in encoders() {
+        let _ = writeln!(
+            out,
+            "{:<20} {} ({}, {})",
+            e.device.id,
+            e.device.name,
+            e.backend,
+            if e.device.hardware {
+                "hardware"
+            } else {
+                "software"
+            }
+        );
+    }
+    out.push_str("auto                 hardware, the capture GPU's first (default)\n");
+    out
+}
+
+/// The chosen device takes frames in memory (the CPU), so capture should
+/// deliver those from the start rather than GPU textures.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn chosen_takes_memory() -> bool {
+    let Some(id) = chosen_encoder() else {
+        return false;
+    };
+    ib_encode::backends()
+        .iter()
+        .filter(|b| b.input() == InputFormat::CpuBgra)
+        .any(|b| b.devices().iter().any(|d| d.id == id))
+}
+
 /// An encoder [`make_encoder`] made.
 struct Made {
     encoder: Box<dyn VideoEncoder>,
@@ -185,13 +261,19 @@ impl VideoPipeline {
     ) -> anyhow::Result<Self> {
         // Windows: GPU capture for the hardware encoder, CPU capture as the
         // fallback if no hardware encoder can be used.
+        // A chosen CPU encoder gets CPU frames from the start.
         #[cfg(windows)]
         {
-            let fallback: SourceFactory =
-                Box::new(move || Box::new(crate::platform::windows_source(false, display)));
+            let gpu = !chosen_takes_memory();
+            let fallback = gpu.then(|| {
+                Box::new(move || {
+                    Box::new(crate::platform::windows_source(false, display))
+                        as Box<dyn ScreenSource>
+                }) as SourceFactory
+            });
             Self::start_with(
-                Box::new(crate::platform::windows_source(true, display)),
-                Some(fallback),
+                Box::new(crate::platform::windows_source(gpu, display)),
+                fallback,
                 region,
                 client_max,
                 out,
@@ -202,6 +284,7 @@ impl VideoPipeline {
         #[cfg(target_os = "macos")]
         {
             let reporter = problems.clone();
+            let gpu = !chosen_takes_memory();
             let fallback: SourceFactory =
                 Box::new(move || match crate::platform::mac_source(false, display) {
                     Ok(source) => Box::new(source),
@@ -213,8 +296,8 @@ impl VideoPipeline {
                     }
                 });
             Self::start_with(
-                Box::new(crate::platform::mac_source(true, display)?),
-                Some(fallback),
+                Box::new(crate::platform::mac_source(gpu, display)?),
+                gpu.then_some(fallback),
                 region,
                 client_max,
                 out,
@@ -417,11 +500,12 @@ fn make_encoder(
     let backends = ib_encode::backends();
     let input = InputFormat::of(frame);
     let frame_device = ib_encode::frame_device(frame);
+    let chosen = chosen_encoder();
     let want = Want {
         codec: VideoCodec::H264,
         input,
         frame_device: frame_device.as_deref(),
-        chosen: None,
+        chosen: chosen.as_deref(),
     };
     let mut failures = Vec::new();
     for c in ib_encode::candidates(&backends, want, |b| given_up.contains(&b)) {
@@ -1447,6 +1531,21 @@ mod tests {
         drop(faked.pipeline);
         assert!(chunks.iter().all(|c| made_by(c) == SOFTWARE));
         the_problem(&later, ProblemKind::SoftwareEncoder, "device lost");
+    }
+
+    /// Every machine lists the software encoder, and `--list-encoders`
+    /// says what `auto` does; "auto" chooses nothing.
+    #[test]
+    fn the_encoders_are_listed_and_auto_chooses_none() {
+        let all = encoders();
+        assert!(
+            all.iter()
+                .any(|e| e.backend == "openh264" && !e.device.hardware)
+        );
+        let text = describe_encoders();
+        assert!(text.contains("cpu ") && text.contains("auto "), "{text}");
+        choose_encoder(Some("auto".into()));
+        assert_eq!(chosen_encoder(), None);
     }
 
     /// A hardware encoder given up for the process (VA-API) is reported in

@@ -32,6 +32,8 @@ struct Args {
     adb: bool,
     /// Several tablets at once, up to this many.
     several_tablets: Option<usize>,
+    /// Advanced: the encode device (`--list-encoders`); `None`: automatic.
+    encoder: Option<String>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -48,6 +50,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Args> {
         display: None,
         adb: false,
         several_tablets: None,
+        encoder: None,
     };
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -88,10 +91,14 @@ fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Args> {
                 platform::set_extend_by_default(true);
             }
             "--sharp" => platform::set_sharp_by_default(true),
-            "--list-displays" => {
-                println!("{}", platform::describe_displays());
-                std::process::exit(0);
+            "--list-encoders" => print_and_exit(&ib_host::video::describe_encoders()),
+            "--encoder" => {
+                let id = it.next().ok_or_else(|| {
+                    anyhow::anyhow!("--encoder needs an id from --list-encoders, or auto")
+                })?;
+                args.encoder = Some(id).filter(|id| id != "auto");
             }
+            "--list-displays" => print_and_exit(&format!("{}\n", platform::describe_displays())),
             "--list-paired" => std::process::exit(run_list_paired()),
             "--forget" => {
                 let which = it.next().ok_or_else(|| {
@@ -135,6 +142,12 @@ fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Args> {
     Ok(args)
 }
 
+/// Prints `text` (a listing) and exits.
+fn print_and_exit(text: &str) -> ! {
+    print!("{text}");
+    std::process::exit(0)
+}
+
 fn print_help() {
     println!(
         "inkbridge-host [--port N] [--pair] [--display N] [--extend] [--several-tablets] [--fake-sink]\n\
@@ -143,6 +156,8 @@ fn print_help() {
          inkbridge-host --several-tablets    up to two tablets at once, each with its own picture, one pen drawing at a time\n\
          inkbridge-host --max-tablets N      up to N tablets at once (implies --several-tablets)\n\
          inkbridge-host --list-displays      number the connected displays for --display\n\
+         inkbridge-host --list-encoders      list the video encoders (GPUs and the CPU) for --encoder\n\
+         inkbridge-host --encoder ID|auto    Advanced: encode on this one (default auto: hardware, the capture GPU's first)\n\
          inkbridge-host --adb                USB without tethering (macOS, or tethering off): needs adb and USB debugging\n\
          inkbridge-host --list-paired        list the paired tablets (forgotten after 90 days unused)\n\
          inkbridge-host --forget N|all       unpair tablet N of --list-paired, or every tablet\n\
@@ -337,6 +352,7 @@ async fn main() -> anyhow::Result<()> {
         max_tablets: args
             .several_tablets
             .unwrap_or(ib_host::service::DEFAULT_MAX_TABLETS),
+        encoder: args.encoder,
     })?;
     if args.force_pairing || service.host().paired_count().await == 0 {
         show_offer(
@@ -397,6 +413,21 @@ mod tests {
         );
         assert!(parsed(&["--max-tablets", "0"]).is_err());
         assert!(parsed(&["--max-tablets"]).is_err());
+    }
+
+    #[test]
+    fn the_encoder_is_chosen_on_the_command_line() {
+        let parsed = |a: &[&str]| parse(a.iter().map(|s| (*s).to_owned()));
+        assert_eq!(parsed(&[]).unwrap().encoder, None);
+        assert_eq!(
+            parsed(&["--encoder", "pci-8086-a7a0"])
+                .unwrap()
+                .encoder
+                .as_deref(),
+            Some("pci-8086-a7a0")
+        );
+        assert_eq!(parsed(&["--encoder", "auto"]).unwrap().encoder, None);
+        assert!(parsed(&["--encoder"]).is_err());
     }
 
     /// Each problem is printed once, when it appears, with its fix.

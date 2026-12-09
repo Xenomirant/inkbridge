@@ -343,7 +343,11 @@ pub fn mac_source(
 #[cfg(windows)]
 pub fn windows_source(gpu: bool, display: Option<u64>) -> ib_capture::WindowsScreenSource {
     let source = if gpu {
-        ib_capture::WindowsScreenSource::new_gpu()
+        // On the chosen GPU, if one is (ADR-0015): its encoder then takes
+        // the frames without a copy between GPUs.
+        let chosen = crate::video::chosen_encoder()
+            .filter(|id| ib_capture::gpu_adapters().iter().any(|a| a.id == *id));
+        ib_capture::WindowsScreenSource::new_gpu().on_adapter(chosen)
     } else {
         ib_capture::WindowsScreenSource::new()
     };

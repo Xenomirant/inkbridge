@@ -221,7 +221,7 @@ static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 fn give_up(e: &impl std::fmt::Display) {
     if !UNAVAILABLE.swap(true, Ordering::Relaxed) {
-        tracing::info!("no VA-API encoder, using software: {e}");
+        tracing::info!("no VA-API encoder: {e}");
     }
 }
 

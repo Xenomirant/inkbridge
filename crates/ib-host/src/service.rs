@@ -44,6 +44,9 @@ pub struct ServiceOptions {
     pub several_tablets: bool,
     /// How many tablets at once while `several_tablets` is on.
     pub max_tablets: usize,
+    /// Advanced: the encode device to use ([`crate::video::encoders`]);
+    /// `None` chooses automatically (hardware, the capture GPU's first).
+    pub encoder: Option<String>,
 }
 
 /// Tablets at once while "Several tablets at once" is on, unless set.
@@ -72,6 +75,7 @@ impl Default for ServiceOptions {
             runner: Runner::default(),
             several_tablets: false,
             max_tablets: DEFAULT_MAX_TABLETS,
+            encoder: None,
         }
     }
 }
@@ -100,6 +104,7 @@ impl Service {
     /// Starts the host. Call from inside a Tokio runtime.
     pub fn start(options: &ServiceOptions) -> anyhow::Result<Self> {
         platform::init_process();
+        crate::video::choose_encoder(options.encoder.clone());
         // After a crash or restart the driver's monitor may be left on the
         // desktop; it belongs there only while a tablet is an extra screen.
         #[cfg(windows)]
