@@ -1,8 +1,13 @@
-//! `fake-tablet "<pairing code>" [--state-dir DIR]`
+//! `fake-tablet "<pairing code>" [--state-dir DIR] [--video SECONDS]`
 //!
 //! Pairs with a host (first run) or reconnects (later runs), measures clock
 //! offset/RTT, then draws a spiral with a pressure ramp and tilt at 240 Hz,
 //! the way a real stylus would report it.
+//!
+//! With `--video SECONDS` it draws nothing: it takes the picture for that
+//! long as a tablet would and reports the frames, the gaps between them
+//! and the keyframes after the first (each one a restarted encoder or a
+//! decoder's request), to test the host's video without a tablet.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use ib_clock::{ClockSync, Exchange};
 use ib_protocol::{
-    Capabilities, ClientHello, ControlMessage, PROTOCOL_VERSION, PenBatch, PenFeatures, PenSample,
-    PenState, Tool,
+    Capabilities, ClientHello, ControlMessage, FrameKind, PROTOCOL_VERSION, PenBatch, PenFeatures,
+    PenSample, PenState, Tool, VideoCodec,
 };
 use ib_session::client_handshake;
 use ib_transport::{ClientEndpoint, Connection, Control, Identity, PairingOffer};
@@ -118,11 +123,16 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let code = args
         .next()
-        .context("usage: fake-tablet \"<pairing code>\" [--state-dir DIR]")?;
-    let state_dir = match (args.next().as_deref(), args.next()) {
-        (Some("--state-dir"), Some(d)) => PathBuf::from(d),
-        _ => std::env::temp_dir().join("inkbridge-fake-tablet"),
-    };
+        .context("usage: fake-tablet \"<pairing code>\" [--state-dir DIR] [--video SECONDS]")?;
+    let mut state_dir = std::env::temp_dir().join("inkbridge-fake-tablet");
+    let mut video_secs = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--state-dir" => state_dir = PathBuf::from(args.next().context("--state-dir DIR")?),
+            "--video" => video_secs = Some(args.next().context("--video SECONDS")?.parse::<u64>()?),
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
     let offer = PairingOffer::parse(&code)?;
     let identity = load_identity(&state_dir)?;
     let paired_marker = state_dir.join(format!("paired-{}", offer.fingerprint.to_hex()));
@@ -135,10 +145,14 @@ async fn main() -> anyhow::Result<()> {
         version: PROTOCOL_VERSION,
         device_name: "fake-tablet".into(),
         caps: Capabilities {
-            video_codecs: vec![],
+            video_codecs: if video_secs.is_some() {
+                vec![VideoCodec::H264]
+            } else {
+                vec![]
+            },
             max_width: 2560,
             max_height: 1600,
-            max_fps: 0,
+            max_fps: if video_secs.is_some() { 60 } else { 0 },
             pen: PenFeatures {
                 pressure: true,
                 tilt: true,
@@ -169,6 +183,10 @@ async fn main() -> anyhow::Result<()> {
         conn.rtt()
     );
 
+    if let Some(secs) = video_secs {
+        return watch_video(&conn, ctl, Duration::from_secs(secs)).await;
+    }
+
     // Real-time playback: one batch every SAMPLES_PER_BATCH samples.
     let samples = stroke(start);
     let pen = conn.pen();
@@ -193,5 +211,83 @@ async fn main() -> anyhow::Result<()> {
     ctl.close_send().await;
     conn.close("done");
     println!("stroke sent ({} samples)", samples.len());
+    Ok(())
+}
+
+/// `--video`: takes the picture for `length` and reports on it.
+async fn watch_video(conn: &Connection, ctl: Control, length: Duration) -> anyhow::Result<()> {
+    let (mut tx, mut rx) = ctl.split();
+    tx.send(&ControlMessage::Viewport {
+        width: 1920,
+        height: 1200,
+    })
+    .await?;
+    // Control messages are read and dropped; a ping a second keeps the
+    // session alive, as the tablet app's clock sync does.
+    tokio::spawn(async move { while rx.recv().await.is_ok() {} });
+    let pinger = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if tx.send(&ControlMessage::Ping { t0_us: 0 }).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut video = conn.accept_video().await?;
+    let start = Instant::now();
+    let mut last: Option<Instant> = None;
+    let mut gaps: Vec<Duration> = Vec::new();
+    let (mut frames, mut keys, mut bytes) = (0u64, 0u64, 0usize);
+    while let Some(left) = length.checked_sub(start.elapsed()) {
+        let Ok(chunk) = tokio::time::timeout(left, video.recv()).await else {
+            break;
+        };
+        let chunk = chunk?;
+        let now = Instant::now();
+        if let Some(before) = last {
+            let gap = now - before;
+            if gap > Duration::from_millis(200) {
+                println!(
+                    "{:7.1} s: no frame for {} ms",
+                    start.elapsed().as_secs_f64(),
+                    gap.as_millis()
+                );
+            }
+            gaps.push(gap);
+        }
+        if chunk.kind == FrameKind::Key {
+            keys += 1;
+            if keys > 1 {
+                println!(
+                    "{:7.1} s: keyframe {} (frame {})",
+                    start.elapsed().as_secs_f64(),
+                    keys,
+                    chunk.frame_no
+                );
+            }
+        }
+        last = Some(now);
+        frames += 1;
+        bytes += chunk.payload.len();
+    }
+    pinger.abort();
+    conn.close("done");
+    gaps.sort();
+    let at = |q: f64| {
+        gaps.get(((gaps.len() as f64 - 1.0) * q).round() as usize)
+            .map_or(0, Duration::as_millis)
+    };
+    let secs = length.as_secs_f64();
+    println!(
+        "{frames} frames in {secs:.0} s ({:.1}/s, {:.0} kbit/s), keyframes {keys}, gap median {} ms, p99 {} ms, max {} ms, gaps over 100 ms: {}",
+        frames as f64 / secs,
+        bytes as f64 * 8.0 / secs / 1000.0,
+        at(0.5),
+        at(0.99),
+        gaps.last().map_or(0, Duration::as_millis),
+        gaps.iter()
+            .filter(|g| **g > Duration::from_millis(100))
+            .count()
+    );
     Ok(())
 }
