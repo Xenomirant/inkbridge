@@ -1341,6 +1341,104 @@ mod tests {
         assert!(!ink.visible().is_empty(), "ink again");
     }
 
+    /// A host that pairs with the code's secret, says it takes real touch,
+    /// and keeps every control message the tablet sends.
+    fn native_touch_host() -> (
+        String,
+        tokio::runtime::Runtime,
+        Arc<Mutex<Vec<ib_protocol::ControlMessage>>>,
+    ) {
+        use ib_protocol::ControlMessage;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let code = runtime.block_on(async {
+            let identity = Identity::generate().unwrap();
+            let endpoint = HostEndpoint::bind(&identity, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let secret = PairingSecret::random();
+            let offer = PairingOffer {
+                addrs: vec![endpoint.local_addr().unwrap()],
+                fingerprint: identity.fingerprint(),
+                secret,
+            };
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let store = tokio::sync::Mutex::new(PairingStore::in_memory());
+                while let Some(Ok(conn)) = endpoint.accept().await {
+                    let Ok(mut ctl) = conn.accept_control().await else {
+                        continue;
+                    };
+                    let peer = conn.peer_fingerprint();
+                    let settings = test_settings();
+                    let handshake =
+                        ib_session::host_handshake(&mut ctl, peer, &settings, &store, Some(secret));
+                    if handshake.await.is_err() {
+                        continue;
+                    }
+                    let heard = heard.clone();
+                    tokio::spawn(async move {
+                        let _keep = conn;
+                        let native = ControlMessage::TouchGestures { native: true };
+                        let _ = ctl.send(&native).await;
+                        while let Ok(msg) = ctl.recv().await {
+                            heard.lock().unwrap().push(msg);
+                        }
+                    });
+                }
+            });
+            offer.to_uri()
+        });
+        (code, runtime, heard)
+    }
+
+    /// The pad holds its session weakly: while the session lives, the pen's
+    /// away timer still reaches it, so the computer hears the pen left and,
+    /// a second after the pen, one finger touches it directly.
+    #[test]
+    fn the_pen_away_timer_reaches_a_live_session_and_frees_the_finger() {
+        use ib_protocol::{ControlMessage, PenState, TouchPhase};
+        let (code, _host, heard) = native_touch_host();
+        let client =
+            Client::open(temp_dir("pen-away-live"), "Tablet".into(), UsbLink::None).unwrap();
+        let session = client
+            .connect(code, true, screen(), Attempt::new())
+            .unwrap();
+        assert!(wait_until(|| session.native_touch()), "told of real touch");
+        let input = crate::PenInput::new(session.clone());
+        input.set_view(1920.0, 1200.0, 10.0);
+        input.pen(vec![crate::RawPen {
+            t_us: 0,
+            x: 100.0,
+            y: 100.0,
+            pressure: 0.0,
+            tilt: crate::RawTilt::None,
+            rotation: 0.0,
+            contact: crate::PenContact::Hover,
+            eraser: false,
+            barrel_button: false,
+        }]);
+        input.pen_away();
+        let pen_left = || {
+            heard.lock().unwrap().iter().any(|m| {
+                matches!(m, ControlMessage::PenTransition(s) if s.state == PenState::OutOfRange)
+            })
+        };
+        assert!(wait_until(pen_left), "the timer told the computer");
+
+        let finger = crate::RawFinger {
+            id: 7,
+            x: 500.0,
+            y: 500.0,
+        };
+        input.fingers(vec![finger], 1_100_000);
+        let touched = || {
+            heard.lock().unwrap().iter().any(|m| {
+                matches!(m, ControlMessage::Touch(c)
+                    if c.len() == 1 && c[0].phase == TouchPhase::Down)
+            })
+        };
+        assert!(wait_until(touched), "the finger touches the computer");
+    }
+
     /// Reconnects are the app's own doing: they don't take the computer
     /// from the tablet using it.
     #[test]
