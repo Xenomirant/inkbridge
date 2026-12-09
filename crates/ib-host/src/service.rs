@@ -5,9 +5,10 @@
 //! network host and runs it in the background; [`Service::status`] follows
 //! what it does; [`Service::shutdown`] stops it and releases the pen.
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ib_inject::{FakePenSink, KeySink, PenSink, PointerSink};
 use ib_session::PairingStore;
@@ -77,6 +78,39 @@ impl Default for ServiceOptions {
             max_tablets: DEFAULT_MAX_TABLETS,
             encoder: None,
         }
+    }
+}
+
+/// A running host's network side, its name and folder: cheap to clone,
+/// and stays usable (as a stopped host) after the service stops.
+#[derive(Clone)]
+pub struct ServiceHandle {
+    host: Arc<Host>,
+    name: String,
+    config_dir: PathBuf,
+}
+
+impl std::fmt::Debug for ServiceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceHandle")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceHandle {
+    pub fn host(&self) -> &Arc<Host> {
+        &self.host
+    }
+
+    /// This computer's name as tablets show it.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Where the host keeps its identity and pairings.
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
     }
 }
 
@@ -237,11 +271,27 @@ impl Service {
         self.host.open_pairing().await
     }
 
+    /// What answers about this host without holding on to it (the
+    /// control endpoint, [`crate::control::answer`]).
+    pub fn handle(&self) -> ServiceHandle {
+        ServiceHandle {
+            host: self.host.clone(),
+            name: self.name.clone(),
+            config_dir: self.config_dir.clone(),
+        }
+    }
+
     /// Stops the host: ends the tablet's session, removes the extra screen
     /// (it would stay on the desktop after the process), stops writing down
     /// the tablets' displays and releases the pen.
+    ///
+    /// Returns once the host's port is free (at most [`PORT_WAIT`]), so a
+    /// host started next (a restart for new settings) gets the same port,
+    /// the one tablets know.
     pub fn shutdown(mut self) {
+        let port = self.host.local_addr().ok().map(|a| a.port());
         self.host.end_session();
+        self.host.close_endpoint();
         self.task.abort();
         self.recheck.abort();
         platform::stop_displays();
@@ -249,6 +299,42 @@ impl Service {
         if let Some(t) = self.pen_thread.take() {
             let _ = t.join();
         }
+        drop(self);
+        if let Some(port) = port
+            && !wait_until_free(port, PORT_WAIT)
+        {
+            tracing::warn!(port, "the host's port is still in use after stopping");
+        }
+    }
+}
+
+/// How long stopping waits for the port to be released.
+pub const PORT_WAIT: Duration = Duration::from_secs(3);
+
+/// Whether `port` can be bound again within `limit`, trying every 20 ms:
+/// QUIC's UDP socket and the TCP fallback's listener, on IPv6 and IPv4 (a
+/// dual-stack socket holds both). They go when the last task holding the
+/// host ends, on the runtime's other threads.
+fn wait_until_free(port: u16, limit: Duration) -> bool {
+    let free = || {
+        [
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+        ]
+        .iter()
+        .all(|&a| {
+            std::net::UdpSocket::bind(a).is_ok() && std::net::TcpListener::bind(a).is_ok()
+        })
+    };
+    let start = std::time::Instant::now();
+    loop {
+        if free() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -388,6 +474,28 @@ mod tests {
             dir.join("host-cert.der").exists(),
             "identity kept in the test's folder"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: restarting for new settings bound a different port,
+    /// because the old host still held its socket; tablets know the old
+    /// one. Stopping now returns once the port is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_host_gets_the_same_port() {
+        let dir = std::env::temp_dir().join(format!("inkbridge-port-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = |port| ServiceOptions {
+            port,
+            fake_sink: true,
+            config_dir: Some(dir.clone()),
+            ..ServiceOptions::default()
+        };
+        let first = Service::start(&options(0)).unwrap();
+        let port = first.host().local_addr().unwrap().port();
+        first.shutdown();
+        let second = Service::start(&options(port)).unwrap();
+        assert_eq!(second.host().local_addr().unwrap().port(), port);
+        second.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -5,13 +5,17 @@
 //! through a channel, so async scheduling never delays injection.
 
 pub mod adb;
+pub mod autostart;
+pub mod cli;
 pub mod clock;
+pub mod control;
 pub mod displays;
 // Built for tests everywhere: file names and moves only.
 #[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
 pub mod extra_tokens;
 pub mod idle;
 pub mod links;
+pub mod logfile;
 // Built for tests everywhere: its routing runs on fakes.
 #[cfg(any(all(target_os = "linux", feature = "wayland"), test))]
 pub mod linux_sink;
@@ -25,10 +29,12 @@ pub mod scroll;
 pub mod selftest;
 pub mod server;
 pub mod service;
+pub mod settings;
 pub mod storage;
 pub mod touch;
 pub mod usb;
 pub mod usbmux;
+pub mod user_path;
 #[cfg(windows)]
 mod vdd_device;
 #[cfg(windows)]

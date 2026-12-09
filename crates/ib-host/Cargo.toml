@@ -12,6 +12,14 @@ publish.workspace = true
 [[bin]]
 name = "inkbridge-host"
 path = "src/main.rs"
+test = false
+
+# Windows: the same without a console window, for the background host
+# (ADR-0016). Built everywhere, used on Windows.
+[[bin]]
+name = "inkbridge-hostw"
+path = "src/bin/inkbridge-hostw.rs"
+test = false
 
 [dependencies]
 ib-protocol.workspace = true
@@ -31,6 +39,8 @@ directories.workspace = true
 qrcode.workspace = true
 if-addrs.workspace = true
 plist.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [features]
 default = ["wayland", "vaapi"]
@@ -63,6 +73,8 @@ windows = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_System_Console",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",

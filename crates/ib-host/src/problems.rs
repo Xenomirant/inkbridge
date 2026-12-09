@@ -24,6 +24,9 @@ pub enum Runner {
     Cli,
     /// The Inkbridge app.
     App,
+    /// `inkbridge-host --background`, started at login or by an agent: the
+    /// OS asks on behalf of `inkbridge-host` itself.
+    Background,
 }
 
 impl Runner {
@@ -32,6 +35,7 @@ impl Runner {
         match self {
             Self::App => "Inkbridge",
             Self::Cli => "the app that runs inkbridge-host (your terminal app)",
+            Self::Background => "inkbridge-host",
         }
     }
 
@@ -40,6 +44,7 @@ impl Runner {
         match self {
             Self::App => "quit Inkbridge and open it again",
             Self::Cli => "start inkbridge-host again",
+            Self::Background => "run `inkbridge-host --restart`",
         }
     }
 }

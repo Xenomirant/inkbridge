@@ -698,6 +698,12 @@ impl Host {
         self.displays.get().copied().unwrap_or_else(Displays::get)
     }
 
+    /// Stops accepting tablets: the endpoint closes, and its port is free
+    /// once the tasks still holding the host have ended.
+    pub fn close_endpoint(&self) {
+        self.endpoint.close();
+    }
+
     /// Ends every tablet's session (the host is stopping), so the tablets
     /// hear of it at once instead of after their idle timeout.
     pub fn end_session(&self) {
