@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::control::{self, Endpoint, PairView, PairedView, Reply, Request, SendError, StatusView};
+use crate::leftovers::LeftoverScreens;
 use crate::service::{Service, ServiceOptions};
 use crate::settings::{self, Settings};
 use crate::{HostStatus, Runner, autostart, platform};
@@ -549,7 +550,12 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
     let mut pending: Option<control::Incoming> = None;
     let mut first = true;
     loop {
-        let service = match Service::start(&args.options(&settings::load(), runner)) {
+        let options = ServiceOptions {
+            // The only host: it may clean up after a crashed one.
+            leftover_screens: LeftoverScreens::serving(server.is_some()),
+            ..args.options(&settings::load(), runner)
+        };
+        let service = match Service::start(&options) {
             Ok(service) => service,
             Err(e) => {
                 if let Some(incoming) = pending.take() {
