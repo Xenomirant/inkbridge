@@ -696,6 +696,23 @@ virtual display driver showed up as a second "RTX 5060" adapter in DXGI; it is n
 it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus 38–39 ms on the iGPU, encode
 5 versus 11 ms. Still to see: the desktop app's new menu on screen.
 
+## A starting host leaves another host's extra screen alone (Windows, 2026-12-08)
+Seen twice: the tablet's picture froze or went black on the extra screen, with nothing in the log,
+and choosing another display and the extra screen again brought it back. A host starting took
+every Virtual Display Driver monitor its own process doesn't hold off the desktop (the clean-up after
+a crash), so a second host process took the running host's extra screen away. The trigger was
+`cargo test --workspace`: `the_service_starts_reports_and_stops` and
+`a_restarted_host_gets_the_same_port` start a whole host. Now the clean-up runs only in the host
+whose runner serves the control endpoint, which makes it the only host (ADR-0016). The command line
+and the app pass `LeftoverScreens::serving(...)` (`ib-host/src/leftovers.rs`). Everything else,
+including the tests and a host whose endpoint couldn't be served, leaves the displays alone.
+Checked live before ADR-0016, on a combined build with the earlier design: the service test ran next
+to the tray app streaming the extra screen, and the screen stayed. Not yet tried live on this design.
+`--detach-virtual-display` still detaches without asking, as it is run by hand.
+Follow-up: a running host doesn't notice when its extra screen is taken off the desktop by anything
+else (the capture stops delivering frames without an error). It should recover the screen or tell
+the tablet.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name

@@ -65,6 +65,9 @@ What blocks that now:
   and JSON, on any of the three OSes, with no window.
 - + The app and the CLI can't run two hosts by accident; the CLI's edits reach the running host.
 - + Settings are one file, whoever changes them.
+- + Windows: only the host that serves the endpoint cleans up the extra screens a crashed host
+  left on the desktop (`ib-host/src/leftovers.rs`), so a starting host can't take a running
+  host's extra screen away.
 - − A local control endpoint is a new interface to keep compatible (versioned) and secure (per
   user; on Windows a pipe name could be taken first by another local user, who would then answer
   this user's CLI: the CLI then fails or gets wrong answers, but nothing of this user's leaks).
