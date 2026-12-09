@@ -214,6 +214,9 @@ async fn tapped(taps: Option<tokio::sync::watch::Receiver<u64>>) {
 pub struct Attempt {
     /// For waits on the network (async).
     stop: tokio::sync::watch::Sender<bool>,
+    /// The tablet code to show, once the computer doesn't answer
+    /// ([`Attempt::tablet_code`]).
+    code: Mutex<Option<String>>,
     /// For the blocking pause at the end of a fruitless look.
     stopped: Mutex<bool>,
     wake: Condvar,
@@ -225,6 +228,7 @@ impl Attempt {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             stop: tokio::sync::watch::Sender::new(false),
+            code: Mutex::new(None),
             stopped: Mutex::new(false),
             wake: Condvar::new(),
         })
@@ -241,6 +245,20 @@ impl Attempt {
         self.stop.send_replace(true);
     }
 
+    /// The tablet code to show while connecting, once the computer hasn't
+    /// answered for a few seconds (ADR-0017): "On the computer, enter
+    /// K7Q4-MZP2". A firewall on the computer can keep this tablet from
+    /// reaching it; the computer can still reach the tablet once its user
+    /// types the code (in the Inkbridge app, or `inkbridge-host
+    /// --tablet-code`). `None` until then; poll it while
+    /// [`Client::connect`] runs.
+    pub fn tablet_code(&self) -> Option<String> {
+        self.code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         *self
             .stopped
@@ -250,6 +268,13 @@ impl Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn show_code(&self, code: String) {
+        *self
+            .code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+    }
+
     /// Ends once the attempt is cancelled (at once if it was).
     pub(crate) async fn cancelled(&self) {
         let mut stop = self.stop.subscribe();
@@ -731,8 +756,14 @@ impl Client {
         let head_start = self.head_start(cable, offer.fingerprint);
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
+        // The user's own request shows the tablet code if the computer
+        // doesn't answer (ADR-0017); a reconnect only listens.
+        let show_code = stop.filter(|_| take_over);
         let won = runtime.block_on(async {
-            let network = crate::dial_network(&offer, identity.clone());
+            let network = first_ok(
+                crate::dial_network(&offer, identity.clone()),
+                crate::listen_network(&identity, offer.fingerprint, wait, show_code),
+            );
             let cable = self.listen_cable(cable, &identity, offer.fingerprint, wait);
             unless_stopped(stop, Box::pin(prefer_cable(network, cable, head_start))).await
         })?;
@@ -800,6 +831,31 @@ impl Client {
             take_over,
             stop,
         )
+    }
+}
+
+/// The first of `a` and `b` to succeed; if both fail, `a`'s error.
+async fn first_ok<T, E>(
+    a: impl Future<Output = Result<T, E>>,
+    b: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::pin!(a, b);
+    let (mut a_failed, mut b_failed) = (None, false);
+    loop {
+        tokio::select! {
+            r = &mut a, if a_failed.is_none() => match r {
+                Ok(v) => return Ok(v),
+                Err(e) if b_failed => return Err(e),
+                Err(e) => a_failed = Some(e),
+            },
+            r = &mut b, if !b_failed => match r {
+                Ok(v) => return Ok(v),
+                Err(_) => match a_failed.take() {
+                    Some(e) => return Err(e),
+                    None => b_failed = true,
+                },
+            },
+        }
     }
 }
 
@@ -1389,6 +1445,82 @@ mod tests {
         stopper.join().unwrap();
         let took = started.elapsed();
         assert!(took < Duration::from_secs(2), "took {took:?}");
+    }
+
+    /// A computer the tablet can't reach (a firewall: its address in the
+    /// code is silent) pairs once its user types the code the tablet shows
+    /// (ADR-0017): the computer dials the tablet, and the tablet then says
+    /// where it listens, for next time.
+    #[test]
+    fn a_computer_the_tablet_cant_reach_pairs_by_the_tablet_code() {
+        use ib_protocol::ControlMessage;
+        if crate::local_network_now().is_empty() {
+            eprintln!("skipped: this machine has no local network address");
+            return;
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let identity = Identity::generate().unwrap();
+        let secret = PairingSecret::random();
+        let (silent_tcp, silent_udp) = {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let udp = std::net::UdpSocket::bind(tcp.local_addr().unwrap()).unwrap();
+            (tcp, udp)
+        };
+        let code = PairingOffer {
+            addrs: vec![silent_tcp.local_addr().unwrap()],
+            fingerprint: identity.fingerprint(),
+            secret,
+        }
+        .to_uri();
+        let endpoint = runtime
+            .block_on(async { HostEndpoint::bind(&identity, "0.0.0.0:0".parse().unwrap()) })
+            .unwrap();
+
+        let client = Client::open(temp_dir("tablet-code"), "Tablet".into(), UsbLink::None).unwrap();
+        let attempt = Attempt::new();
+        let connecting = std::thread::spawn({
+            let (client, attempt) = (client.clone(), attempt.clone());
+            move || client.connect(code, true, screen(), attempt)
+        });
+        assert!(
+            wait_until(|| attempt.tablet_code().is_some()),
+            "no code shown"
+        );
+        let shown = attempt.tablet_code().unwrap();
+        let addr = ib_protocol::tablet_code::parse(&shown).unwrap();
+
+        let reported = runtime.block_on(async {
+            let conn = endpoint.dial_unpaired(addr.into()).await.unwrap();
+            let mut ctl = conn.accept_control().await.unwrap();
+            let store = tokio::sync::Mutex::new(PairingStore::in_memory());
+            ib_session::host_handshake(
+                &mut ctl,
+                conn.peer_fingerprint(),
+                &test_settings(),
+                &store,
+                Some(secret),
+            )
+            .await
+            .unwrap();
+            let reported = loop {
+                if let ControlMessage::Addresses(a) = ctl.recv().await.unwrap() {
+                    break a;
+                }
+            };
+            (reported, conn, ctl)
+        });
+        let session = connecting.join().unwrap().unwrap();
+        assert_eq!(client.paired_hosts().len(), 1, "the computer is remembered");
+        assert!(
+            reported.0.contains(&std::net::SocketAddr::from((
+                *addr.ip(),
+                ib_protocol::TABLET_PORT
+            ))),
+            "{:?} doesn't name {addr}",
+            reported.0
+        );
+        session.disconnect();
+        drop((silent_tcp, silent_udp));
     }
 
     fn screen() -> ClientScreen {

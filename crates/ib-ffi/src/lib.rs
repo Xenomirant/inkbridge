@@ -22,7 +22,7 @@ use ib_protocol::{
 };
 use ib_session::client_handshake;
 use ib_transport::{
-    ClientEndpoint, Connection, Identity, PairingOffer, PenChannel, UsbListener, UsbmuxListener,
+    ClientEndpoint, Connection, Identity, PairingOffer, PenChannel, TabletListener, UsbmuxListener,
 };
 use tokio::sync::mpsc;
 
@@ -752,6 +752,115 @@ pub(crate) async fn dial_network(
     Err(InkbridgeError::unreachable(&tried))
 }
 
+/// Interface name prefixes that aren't the local network: USB tethering
+/// (the cable's own link), VPNs and tunnels, mobile data.
+const NOT_LOCAL_NETWORK: [&str; 11] = [
+    "rndis", "usb", "ncm", "tun", "ppp", "wg", "utun", "ipsec", "rmnet", "ccmni", "pdp_ip",
+];
+
+/// This tablet's IPv4 addresses on the local network, Wi-Fi first: of
+/// `interfaces` (name, address), without loopback, link-local addresses,
+/// the cable's link, tunnels and mobile data.
+fn local_network(
+    interfaces: impl IntoIterator<Item = (String, std::net::Ipv4Addr)>,
+) -> Vec<std::net::Ipv4Addr> {
+    let mut found: Vec<(bool, std::net::Ipv4Addr)> = Vec::new();
+    for (name, ip) in interfaces {
+        let elsewhere = NOT_LOCAL_NETWORK.iter().any(|p| name.starts_with(p));
+        if ip.is_loopback()
+            || ip.is_link_local()
+            || elsewhere
+            || found.iter().any(|(_, s)| *s == ip)
+        {
+            continue;
+        }
+        let wifi = name.starts_with("wlan") || name.starts_with("en");
+        found.push((!wifi, ip));
+    }
+    found.sort_by_key(|(not_wifi, _)| *not_wifi);
+    found.into_iter().map(|(_, ip)| ip).collect()
+}
+
+fn local_network_now() -> Vec<std::net::Ipv4Addr> {
+    let interfaces = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) => Some((i.name, ip)),
+            std::net::IpAddr::V6(_) => None,
+        });
+    local_network(interfaces)
+}
+
+/// Where this tablet listens while it connects ([`listen_network`]), for
+/// the computer to remember (`ControlMessage::Addresses`).
+fn listening_addresses() -> Vec<std::net::SocketAddr> {
+    local_network_now()
+        .into_iter()
+        .take(ib_protocol::MAX_ADDRESSES)
+        .map(|ip| std::net::SocketAddr::from((ip, ib_protocol::TABLET_PORT)))
+        .collect()
+}
+
+/// After how long a connection the user asked for shows the tablet code
+/// (ADR-0017): the tablet's own connection usually completes well before.
+pub(crate) const CODE_AFTER: Duration = Duration::from_secs(3);
+
+/// How long the tablet waits for the computer once the code shows: time
+/// to read it and type it on the computer.
+pub(crate) const CODE_WAIT: Duration = Duration::from_secs(180);
+
+/// The network the other way round (ADR-0017): waits up to `wait` for the
+/// computer `host` to dial this tablet on the local network, at an address
+/// it remembers. With `code` (the user asked for this connection), the
+/// tablet code shows there after [`CODE_AFTER`], and the wait lasts
+/// [`CODE_WAIT`]: a computer this tablet can't reach dials it once its
+/// user types the code.
+pub(crate) async fn listen_network(
+    identity: &Identity,
+    host: ib_transport::Fingerprint,
+    wait: Duration,
+    code: Option<&crate::client::Attempt>,
+) -> Result<(KeepAlive, Connection), InkbridgeError> {
+    let started = tokio::time::Instant::now();
+    let any = std::net::Ipv4Addr::UNSPECIFIED;
+    let listener = TabletListener::bind(identity, (any, ib_protocol::TABLET_PORT).into(), host)
+        .or_else(|_| TabletListener::bind(identity, (any, 0).into(), host))
+        .map_err(InkbridgeError::connection)?;
+    let port = listener
+        .local_addr()
+        .map_err(InkbridgeError::connection)?
+        .port();
+    let mut deadline = started + wait;
+    // `None`: the wait is over.
+    let accepted = {
+        let accept = listener.accept();
+        tokio::pin!(accept);
+        let show = tokio::time::sleep_until(started + CODE_AFTER);
+        tokio::pin!(show);
+        let mut shown = code.is_none();
+        loop {
+            tokio::select! {
+                accepted = &mut accept => break Some(accepted),
+                () = &mut show, if !shown => {
+                    shown = true;
+                    if let (Some(attempt), Some(ip)) = (code, local_network_now().first()) {
+                        let addr = std::net::SocketAddrV4::new(*ip, port);
+                        attempt.show_code(ib_protocol::tablet_code::encode(addr));
+                        deadline = started + CODE_WAIT;
+                    }
+                },
+                () = tokio::time::sleep_until(deadline) => break None,
+            }
+        }
+    };
+    match accepted {
+        Some(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
+        Some(Some(Err(e))) => Err(InkbridgeError::connection(e)),
+        Some(None) | None => Err(InkbridgeError::no_cable()),
+    }
+}
+
 /// USB tethering (Android): waits up to `wait` for the computer to dial
 /// in on the tablet's address on the tethering link.
 pub(crate) async fn listen_tether(
@@ -762,7 +871,7 @@ pub(crate) async fn listen_tether(
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::new(ip, ib_protocol::DEFAULT_PORT);
     let deadline = tokio::time::Instant::now() + wait;
-    let listener = bind_by(|| UsbListener::bind(identity, addr, host), deadline).await?;
+    let listener = bind_by(|| TabletListener::bind(identity, addr, host), deadline).await?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
         Ok(Some(Err(e))) => Err(InkbridgeError::connection(e)),
@@ -807,6 +916,27 @@ async fn bind_by<L>(
     }
 }
 
+#[cfg(test)]
+mod local_network_tests {
+    use super::*;
+
+    #[test]
+    fn the_local_network_is_wifi_first_without_cable_tunnels_or_mobile_data() {
+        let ip = |s: &str| -> std::net::Ipv4Addr { s.parse().unwrap() };
+        let found = local_network([
+            ("lo".into(), ip("127.0.0.1")),
+            ("rndis0".into(), ip("192.168.42.129")),
+            ("eth0".into(), ip("10.1.0.5")),
+            ("tun0".into(), ip("10.8.0.2")),
+            ("rmnet_data0".into(), ip("100.64.1.2")),
+            ("wlan0".into(), ip("10.200.71.98")),
+            ("wlan1".into(), ip("169.254.1.1")),
+            ("en0".into(), ip("10.200.71.98")),
+        ]);
+        assert_eq!(found, [ip("10.200.71.98"), ip("10.1.0.5")]);
+    }
+}
+
 /// Whatever must stay alive with a session for QUIC to keep running.
 #[expect(
     dead_code,
@@ -814,7 +944,7 @@ async fn bind_by<L>(
 )]
 pub(crate) enum KeepAlive {
     Client(ClientEndpoint),
-    Usb(UsbListener),
+    Usb(TabletListener),
     Usbmux(UsbmuxListener),
 }
 
@@ -936,6 +1066,12 @@ impl Session {
                 tasks.control_tx.clone(),
             )
         });
+        if hello.version.minor >= ib_protocol::ADDRESSES_MINOR {
+            let addrs = listening_addresses();
+            if !addrs.is_empty() {
+                let _ = tasks.control_tx.send(ControlMessage::Addresses(addrs));
+            }
+        }
         let host = HostInfo {
             name: hello.host_name,
             address: connection.remote_addr().to_string(),
