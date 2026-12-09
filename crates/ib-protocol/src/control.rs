@@ -228,4 +228,13 @@ pub enum ControlMessage {
     PenElsewhere {
         elsewhere: bool,
     },
+    /// Client → host (protocol 0.8+), once a session runs: where the tablet
+    /// listens on the network while it connects ([`crate::TABLET_PORT`]),
+    /// so the computer can dial it there next time when the tablet can't
+    /// reach it (ADR-0017). At most [`MAX_ADDRESSES`]. Only sent to hosts of
+    /// 0.8 or later.
+    Addresses(Vec<std::net::SocketAddr>),
 }
+
+/// Most addresses an `Addresses` message carries.
+pub const MAX_ADDRESSES: usize = 4;

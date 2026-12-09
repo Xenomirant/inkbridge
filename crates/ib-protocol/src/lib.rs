@@ -15,24 +15,26 @@ mod codec;
 mod control;
 mod keys;
 mod pen;
+pub mod tablet_code;
 mod version;
 mod video;
 
 pub use caps::{Capabilities, PenFeatures, TransportKind, VideoCodec};
 pub use codec::{DecodeError, EncodeError, MAX_MESSAGE_LEN, decode, encode};
 pub use control::{
-    ClientHello, ControlMessage, DisplayInfo, HostHello, PAIRING_SECRET_LEN, Region, Reject,
-    RejectReason, TouchContact, TouchPhase,
+    ClientHello, ControlMessage, DisplayInfo, HostHello, MAX_ADDRESSES, PAIRING_SECRET_LEN, Region,
+    Reject, RejectReason, TouchContact, TouchPhase,
 };
 pub use keys::{Key, MAX_TEXT_LEN, Modifiers};
 pub use pen::{Buttons, PenBatch, PenSample, PenState, Tool};
 pub use version::{
-    DISPLAY_CHOICE_MINOR, KEY_NAMES_MINOR, KEYBOARD_MINOR, PEN_ELSEWHERE_MINOR, PROTOCOL_VERSION,
-    ProtocolVersion, TAKE_OVER_MINOR, TOUCH_GESTURES_MINOR,
+    ADDRESSES_MINOR, DISPLAY_CHOICE_MINOR, KEY_NAMES_MINOR, KEYBOARD_MINOR, PEN_ELSEWHERE_MINOR,
+    PROTOCOL_VERSION, ProtocolVersion, TAKE_OVER_MINOR, TOUCH_GESTURES_MINOR,
 };
 
 /// Default UDP port: the host listens here (Wi-Fi), and a tablet listens here
 /// on its USB tethering link for the host to dial in. Below 32768, outside
 /// the ranges operating systems hand out automatically.
 pub const DEFAULT_PORT: u16 = 27840;
+pub use tablet_code::TABLET_PORT;
 pub use video::{FrameKind, VideoChunk};

@@ -26,7 +26,7 @@ impl std::fmt::Display for ProtocolVersion {
 }
 
 /// The version implemented by this build.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 7 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 8 };
 
 /// First minor version whose clients understand `Displays` and can send
 /// `SelectDisplay`. Older clients stop reading at a message they don't know.
@@ -49,6 +49,9 @@ pub const TAKE_OVER_MINOR: u16 = 6;
 
 /// First minor version whose clients understand `PenElsewhere`.
 pub const PEN_ELSEWHERE_MINOR: u16 = 7;
+
+/// First minor version whose hosts understand `Addresses` (ADR-0017).
+pub const ADDRESSES_MINOR: u16 = 8;
 
 #[cfg(test)]
 mod tests {
