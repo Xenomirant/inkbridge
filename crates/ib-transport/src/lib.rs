@@ -25,7 +25,7 @@ mod tls;
 mod video;
 
 pub use endpoint::{
-    ALPN, ClientEndpoint, Connection, HostEndpoint, LinkStats, PenChannel, UsbListener,
+    ALPN, ClientEndpoint, Connection, HostEndpoint, LinkStats, PenChannel, TabletListener,
     UsbmuxListener,
 };
 pub use framing::{Control, ControlReceiver, ControlSender};

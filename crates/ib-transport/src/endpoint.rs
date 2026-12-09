@@ -154,12 +154,21 @@ fn tls_client_config(
     identity: &Identity,
     peers: Vec<Fingerprint>,
 ) -> Result<rustls::ClientConfig, TransportError> {
+    tls_client_config_for(identity, peers, false)
+}
+
+fn tls_client_config_for(
+    identity: &Identity,
+    peers: Vec<Fingerprint>,
+    any: bool,
+) -> Result<rustls::ClientConfig, TransportError> {
     let p = provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer {
             expected: peers,
+            any,
             provider: p,
         }))
         .with_client_auth_cert(identity.cert_chain(), identity.private_key())?;
@@ -171,7 +180,10 @@ fn client_config(
     identity: &Identity,
     peers: Vec<Fingerprint>,
 ) -> Result<quinn::ClientConfig, TransportError> {
-    let tls = tls_client_config(identity, peers)?;
+    quic_client_config(tls_client_config(identity, peers)?)
+}
+
+fn quic_client_config(tls: rustls::ClientConfig) -> Result<quinn::ClientConfig, TransportError> {
     let quic = QuicClientConfig::try_from(tls)
         .map_err(|e| TransportError::Tls(rustls::Error::General(e.to_string())))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
@@ -226,14 +238,33 @@ impl HostEndpoint {
     }
 
     /// Dials a tablet that listens (USB: the tablet is our gateway, so we
-    /// know its address, and outgoing connections need no firewall rule).
-    /// Only tablets whose fingerprint is in `paired` are accepted.
+    /// know its address; the network: an address the tablet reported or
+    /// its tablet code, ADR-0017). Outgoing connections need no firewall
+    /// rule. Only tablets whose fingerprint is in `paired` are accepted.
     pub async fn dial(
         &self,
         addr: SocketAddr,
         paired: Vec<Fingerprint>,
     ) -> Result<Connection, TransportError> {
-        let cfg = client_config(&self.identity, paired)?;
+        self.dial_with(addr, client_config(&self.identity, paired)?)
+            .await
+    }
+
+    /// Dials a tablet that may not be paired yet: its certificate isn't
+    /// checked against a list (its key is still proven). Only while pairing
+    /// is open, for a tablet code: the session layer then admits the tablet
+    /// by the pairing secret or as a paired tablet, as it admits a tablet
+    /// that connects to it.
+    pub async fn dial_unpaired(&self, addr: SocketAddr) -> Result<Connection, TransportError> {
+        let tls = tls_client_config_for(&self.identity, Vec::new(), true)?;
+        self.dial_with(addr, quic_client_config(tls)?).await
+    }
+
+    async fn dial_with(
+        &self,
+        addr: SocketAddr,
+        cfg: quinn::ClientConfig,
+    ) -> Result<Connection, TransportError> {
         let conn = self.endpoint.connect_with(cfg, addr, "inkbridge")?.await?;
         let peer = peer_fingerprint(&conn)?;
         Ok(Connection::quic(conn, peer))
@@ -354,16 +385,16 @@ impl ClientEndpoint {
     }
 }
 
-/// Tablet side, USB: waits for the paired computer to dial in over the
-/// tethering link. Bound to the USB interface's address only, and accepts
-/// only the paired computer's certificate.
+/// Tablet side: waits for the computer to dial in, over the USB tethering
+/// link (bound to that interface's address) or the network while the
+/// tablet connects (ADR-0017). Accepts only that computer's certificate.
 #[derive(Debug)]
-pub struct UsbListener {
+pub struct TabletListener {
     endpoint: quinn::Endpoint,
     host: Fingerprint,
 }
 
-impl UsbListener {
+impl TabletListener {
     pub fn bind(
         identity: &Identity,
         addr: SocketAddr,
@@ -666,7 +697,7 @@ mod tests {
     #[tokio::test]
     async fn a_usb_listener_frees_its_port_with_its_last_connection() {
         let (tablet, computer) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-        let listener = UsbListener::bind(
+        let listener = TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
             computer.fingerprint(),
@@ -682,12 +713,12 @@ mod tests {
         held.close("done");
         within(held.closed()).await;
         drop(listener);
-        let while_held = UsbListener::bind(&tablet, at, computer.fingerprint());
+        let while_held = TabletListener::bind(&tablet, at, computer.fingerprint());
         assert!(while_held.is_err(), "a held connection keeps the socket");
         drop(held);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let again = loop {
-            match UsbListener::bind(&tablet, at, computer.fingerprint()) {
+            match TabletListener::bind(&tablet, at, computer.fingerprint()) {
                 Ok(l) => break Ok(l),
                 Err(e) if tokio::time::Instant::now() >= deadline => break Err(e),
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -902,7 +933,7 @@ mod tests {
     #[tokio::test]
     async fn host_dials_paired_tablet_over_usb() {
         let (host_id, tablet_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-        let listener = UsbListener::bind(
+        let listener = TabletListener::bind(
             &tablet_id,
             "127.0.0.1:0".parse().unwrap(),
             host_id.fingerprint(),
@@ -933,7 +964,7 @@ mod tests {
     async fn host_refuses_unpaired_tablet_and_tablet_refuses_other_host() {
         let (host_id, tablet_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         // Host doesn't know this tablet.
-        let listener = UsbListener::bind(
+        let listener = TabletListener::bind(
             &tablet_id,
             "127.0.0.1:0".parse().unwrap(),
             host_id.fingerprint(),
@@ -950,7 +981,7 @@ mod tests {
         // the dialler's certificate, so `dial` may report success; what
         // matters is that the tablet rejects it and no session can run.
         let stranger = Identity::generate().unwrap();
-        let listener = UsbListener::bind(
+        let listener = TabletListener::bind(
             &tablet_id,
             "127.0.0.1:0".parse().unwrap(),
             stranger.fingerprint(),
