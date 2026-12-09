@@ -285,8 +285,16 @@ findings, fixed in the shared layers (protocol 0.5, the core, the backends), not
   each piece stays for the measured latency (screen + network, 30-200 ms) and fades in 40 ms, also
   while the pen is still down. Both apps only draw what the core returns. An "Ink" switch on the pad
   turns it off (kept by the core's `Client` in `settings.json`, the same on both apps).
-To check on devices: the Android app (builds, linters clean) and the iPad app (needs a build on the
-Mac) with the Windows host: map panning in Firefox, Krita canvas, pinch, the trail.
+- **Two-finger pans shook the picture (2026-12-09, TB331FC):** the fingers' spread wobbles while
+  they move together (206-301 px in one pan, 140 changes of direction, host log), and with real
+  touch the computer zooms and turns with every wobble. A pan now holds the spread and angle the
+  fingers landed with and moves only their midpoint (`Pad::held`), until they spread by 12 mm or
+  turn by 20°: then it is free (pinch, rotate). Checked on the TB331FC: pans keep one spread,
+  pinches zoom. The host logs each gesture's frame rate and longest gap (`touch gesture`, debug)
+  and every injected finger with `RUST_LOG=ib_host::touch_frames=trace`: frames arrive at about
+  90 Hz, so the network wasn't the cause.
+To check on devices: the iPad app (needs a build on the Mac) with the Windows host: map panning in
+Firefox, Krita canvas, pinch, the trail.
 
 ## Two tablets on one computer (ADR-0013, 2026-12-08)
 Protocol 0.6: the tablet whose user taps the computer (or scans its code) takes it over from the
@@ -622,6 +630,8 @@ connection the tablet held and closed is logged at debug level, not as a "connec
 admitted" warning.
 
 ## Open issues
+- `client::tests::a_restored_pad_does_not_take_over` (ib-ffi) failed once in a full `cargo test`
+  run under load (2026-12-09, WSL) and passes alone: a timing-dependent test.
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
   ("Ethernet 3") is taken for the local network.
