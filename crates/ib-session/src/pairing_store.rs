@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,20 +50,10 @@ pub struct PairingStore {
     path: Option<PathBuf>,
 }
 
-/// Whether the computer could dial a tablet at `addr`: a unicast address
-/// with a port, not this machine's loopback nor a link-local one (which
-/// needs the interface it was seen on).
+/// Whether the computer could dial a tablet at `addr` (one rule for
+/// remembered addresses and typed codes, ADR-0017).
 fn dialable(addr: &SocketAddr) -> bool {
-    let ip = addr.ip();
-    let link_local = match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local(),
-    };
-    addr.port() != 0
-        && !ip.is_loopback()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !link_local
+    ib_protocol::tablet_code::dialable(*addr)
 }
 
 /// The addresses a tablet reported that are kept: dialable, no repeats,
@@ -71,8 +61,10 @@ fn dialable(addr: &SocketAddr) -> bool {
 pub fn kept_addresses(reported: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut kept: Vec<SocketAddr> = Vec::new();
     for a in reported.iter().filter(|a| dialable(a)) {
-        if !kept.contains(a) && kept.len() < MAX_TABLET_ADDRESSES {
-            kept.push(*a);
+        // One spelling per address: an IPv4-mapped one is kept as IPv4.
+        let a = SocketAddr::new(a.ip().to_canonical(), a.port());
+        if !kept.contains(&a) && kept.len() < MAX_TABLET_ADDRESSES {
+            kept.push(a);
         }
     }
     kept
@@ -311,13 +303,29 @@ impl PairingStore {
     }
 }
 
-/// Write-then-rename, so a crash never leaves a truncated file.
+/// Write-then-rename, so a crash never leaves a truncated file. The file
+/// is owner-only from its creation (it names the paired tablets and where
+/// they are), like the folder when this makes it.
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+    // A file from an older version may be readable by others.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(text.as_bytes())?;
+    drop(file);
     std::fs::rename(tmp, path)
 }
 
@@ -405,18 +413,39 @@ mod tests {
         let (tab, stranger) = (Fingerprint([5; 32]), Fingerprint([6; 32]));
         let mut s = PairingStore::load(&path).unwrap();
         s.add(tab, "Tab").unwrap();
-        s.set_addresses(tab, &[at("10.200.71.98:27841"), at("[2001:db8::7]:27841")])
-            .unwrap();
+        s.set_addresses(
+            tab,
+            &[at("10.200.71.98:27841"), at("[::ffff:192.168.4.2]:40000")],
+        )
+        .unwrap();
         s.set_addresses(stranger, &[at("10.0.0.9:27841")]).unwrap();
 
         let mut back = PairingStore::load(&path).unwrap();
         assert_eq!(
             back.addresses(tab),
-            [at("10.200.71.98:27841"), at("[2001:db8::7]:27841")]
+            [at("10.200.71.98:27841"), at("192.168.4.2:40000")]
         );
         assert!(back.addresses(stranger).is_empty(), "only paired tablets");
         back.remove(tab).unwrap();
         assert!(!dir.join(ADDRESSES_FILE).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_files_are_readable_by_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, dir) = temp_file("private-files");
+        let tab = Fingerprint([9; 32]);
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut s = PairingStore::load(&path).unwrap();
+        s.add(tab, "Tab").unwrap();
+        s.set_addresses(tab, &[at("10.0.0.7:27841")]).unwrap();
+        for file in [path.clone(), dir.join(ADDRESSES_FILE)] {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -429,7 +458,10 @@ mod tests {
             at("[fe80::1]:27841"),
             at("224.0.0.251:5353"),
             at("10.0.0.2:0"),
+            at("[::ffff:127.0.0.1]:27841"),
+            at("[2001:db8::7]:27841"),
             at("10.0.0.2:27841"),
+            at("[::ffff:10.0.0.2]:27841"),
             at("10.0.0.2:27841"),
             at("10.0.0.3:27841"),
             at("10.0.0.4:27841"),

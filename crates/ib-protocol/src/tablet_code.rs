@@ -14,7 +14,7 @@
 //! - 12 characters (60 bits): IPv4 address, port, and a 12-bit check, for a
 //!   tablet that couldn't listen on [`TABLET_PORT`].
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
 /// The UDP port a tablet listens on over Wi-Fi while it connects, for the
 /// computer to dial (ADR-0017). Next to [`crate::DEFAULT_PORT`].
@@ -31,6 +31,33 @@ pub enum CodeError {
     Character(char),
     #[error("the code has a typing mistake: check it against the tablet")]
     Check,
+    #[error("the code is not a tablet's address on a local network ({0})")]
+    Address(SocketAddrV4),
+}
+
+/// Whether `addr` can be where a tablet listens, for the computer to dial
+/// (ADR-0017): an IPv4 unicast address (also written IPv4-mapped in IPv6)
+/// that isn't this machine, a broadcast, multicast, link-local or
+/// documentation address, on an unprivileged port. Remembered addresses and
+/// typed codes both pass through it, so neither a paired tablet nor a
+/// crafted code can make the computer dial its own services, a group, or a
+/// well-known port elsewhere. Public addresses stay allowed: some networks
+/// (campuses) give devices public addresses on the local network.
+#[must_use]
+pub fn dialable(addr: SocketAddr) -> bool {
+    let IpAddr::V4(ip) = addr.ip().to_canonical() else {
+        return false;
+    };
+    let o = ip.octets();
+    addr.port() >= 1024
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && o[0] != 0
+        && o[0] < 240
 }
 
 /// The code for a tablet listening at `addr`.
@@ -83,7 +110,13 @@ pub fn parse(typed: &str) -> Result<SocketAddrV4, CodeError> {
         }
         n => return Err(CodeError::Length(n)),
     };
-    if ok { Ok(addr) } else { Err(CodeError::Check) }
+    if !ok {
+        Err(CodeError::Check)
+    } else if dialable(addr.into()) {
+        Ok(addr)
+    } else {
+        Err(CodeError::Address(addr))
+    }
 }
 
 /// A character's value; `I`/`L` read as 1 and `O` as 0 (Crockford).
@@ -183,11 +216,56 @@ mod tests {
         assert_eq!(parse("ABCD-EFGU"), Err(CodeError::Character('U')));
     }
 
+    #[test]
+    fn a_code_for_no_tablet_is_refused() {
+        for addr in [
+            at([127, 0, 0, 1], TABLET_PORT),
+            at([0, 0, 0, 0], TABLET_PORT),
+            at([255, 255, 255, 255], TABLET_PORT),
+            at([224, 0, 0, 251], TABLET_PORT),
+            at([169, 254, 1, 2], TABLET_PORT),
+            at([192, 0, 2, 1], TABLET_PORT),
+            at([10, 0, 0, 1], 22),
+        ] {
+            assert_eq!(
+                parse(&encode(addr)),
+                Err(CodeError::Address(addr)),
+                "{addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_tablet_addresses_are_dialable_also_written_in_ipv6() {
+        let yes = |a: &str| dialable(a.parse().unwrap());
+        assert!(yes("10.200.71.98:27841"));
+        assert!(yes("192.168.1.5:40000"));
+        assert!(
+            yes("130.1.2.3:27841"),
+            "public addresses on campus networks"
+        );
+        assert!(yes("[::ffff:10.0.0.2]:27841"));
+        for no in [
+            "[::ffff:127.0.0.1]:27841",
+            "[::ffff:224.0.0.1]:27841",
+            "[::ffff:0.0.0.0]:27841",
+            "[::ffff:169.254.3.4]:27841",
+            "[::1]:27841",
+            "[2001:db8::7]:27841",
+            "10.0.0.2:0",
+            "10.0.0.2:443",
+            "240.0.0.1:27841",
+        ] {
+            assert!(!yes(no), "{no}");
+        }
+    }
+
     proptest! {
         #[test]
         fn every_address_comes_back(ip: u32, port: u16) {
             let addr = SocketAddrV4::new(Ipv4Addr::from_bits(ip), port);
-            prop_assert_eq!(parse(&encode(addr)), Ok(addr));
+            let expected = if dialable(addr.into()) { Ok(addr) } else { Err(CodeError::Address(addr)) };
+            prop_assert_eq!(parse(&encode(addr)), expected);
         }
 
         #[test]
