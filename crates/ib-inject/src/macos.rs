@@ -102,12 +102,38 @@ fn whole_units(acc: &mut f64, delta: f64) -> i32 {
     whole as i32
 }
 
+/// Where the pen's display is on the desktop. macOS moves displays when one
+/// is added (another tablet's extra screen) or the user rearranges them, so
+/// the corner is looked up again each time the pen comes into range and
+/// when a scroll places the pointer: once per stroke, hover or gesture, not
+/// per sample (a lookup takes about 15 µs).
+#[derive(Debug)]
+struct Placement {
+    /// The display, `None` for the main one (whose corner is always 0, 0).
+    display: Option<u32>,
+    /// Its top-left corner in global points.
+    origin: CGPoint,
+}
+
+impl Placement {
+    /// Looks the display's corner up again with `corner`.
+    fn refresh(&mut self, corner: impl Fn(u32) -> CGPoint) {
+        if let Some(id) = self.display {
+            self.origin = corner(id);
+        }
+    }
+}
+
+fn corner_of(id: u32) -> CGPoint {
+    CGDisplayBounds(id).origin
+}
+
 #[derive(Debug)]
 pub struct MacPenSink {
     /// Physical pixels per point of the display the pen works on.
     scale: f64,
-    /// That display's top-left corner in global points.
-    origin: CGPoint,
+    /// That display's place on the desktop.
+    place: Placement,
     tracker: PenTracker,
     /// Tool announced by the last proximity-enter event, if in proximity.
     proximity: Option<Tool>,
@@ -195,13 +221,19 @@ impl MacPenSink {
     fn use_display(&mut self, id: u32) {
         let scale = display(id).1;
         self.scale = if scale > 0.0 { scale } else { 1.0 };
-        self.origin = CGDisplayBounds(id).origin;
+        self.place = Placement {
+            display: Some(id),
+            origin: corner_of(id),
+        };
     }
 
     fn with_scale(scale: f64) -> Self {
         Self {
             scale: if scale > 0.0 { scale } else { 1.0 },
-            origin: CGPoint { x: 0.0, y: 0.0 },
+            place: Placement {
+                display: None,
+                origin: CGPoint { x: 0.0, y: 0.0 },
+            },
             tracker: PenTracker::new(),
             proximity: None,
             right: false,
@@ -216,8 +248,8 @@ impl MacPenSink {
     /// Desktop pixels to global display points.
     fn to_points(&self, at: DesktopPoint) -> CGPoint {
         CGPoint {
-            x: self.origin.x + at.x / self.scale,
-            y: self.origin.y + at.y / self.scale,
+            x: self.place.origin.x + at.x / self.scale,
+            y: self.place.origin.y + at.y / self.scale,
         }
     }
 
@@ -393,6 +425,10 @@ impl PenSink for MacPenSink {
         if !self.access.ready()? {
             return Ok(());
         }
+        if self.proximity.is_none() {
+            // The pen comes into range: its display may have moved since.
+            self.place.refresh(corner_of);
+        }
         self.last = self.to_points(at);
         let steps = self.tracker.step(sample.state);
         self.apply(&steps, sample)
@@ -471,6 +507,8 @@ impl PointerSink for MacPenSink {
         if !self.access.ready()? {
             return Ok(());
         }
+        // Once per gesture: its display may have moved since the last one.
+        self.place.refresh(corner_of);
         let event = CGEvent::new_mouse_event(
             None,
             CGEventType::MouseMoved,
@@ -525,6 +563,35 @@ mod tests {
         states.iter().flat_map(|s| t.step(*s)).collect()
     }
 
+    /// A display that moved (an extra screen was added next to it) is
+    /// found where it is now; the main display stays at 0, 0.
+    #[test]
+    fn a_moved_display_is_found_where_it_is_now() {
+        let at = |x| CGPoint { x, y: 0.0 };
+        let mut place = Placement {
+            display: Some(2),
+            origin: at(1512.0),
+        };
+        place.refresh(|_| at(-2560.0));
+        assert_eq!(place.origin.x, -2560.0);
+        let mut main = Placement {
+            display: None,
+            origin: at(0.0),
+        };
+        main.refresh(|_| at(99.0));
+        assert_eq!(main.origin.x, 0.0);
+    }
+
+    /// A sink for a display takes that display's corner from the desktop
+    /// (the main display's is always 0, 0).
+    #[test]
+    fn a_sink_on_a_display_takes_its_corner() {
+        let main = CGMainDisplayID();
+        let sink = MacPenSink::on_display(main);
+        assert_eq!(sink.place.display, Some(main));
+        assert_eq!((sink.place.origin.x, sink.place.origin.y), (0.0, 0.0));
+    }
+
     #[test]
     fn stroke_maps_to_move_down_drag_up_and_leave() {
         use PenState::{Contact, Hover, OutOfRange};
@@ -570,7 +637,7 @@ mod tests {
         assert!((p.x - 1512.0).abs() < f64::EPSILON && (p.y - 491.0).abs() < f64::EPSILON);
         // A display to the left of and above the main one.
         let mut second = MacPenSink::with_scale(1.0);
-        second.origin = CGPoint {
+        second.place.origin = CGPoint {
             x: -2560.0,
             y: -300.0,
         };
