@@ -220,14 +220,35 @@ pub(crate) async fn dial(
         pairs.push((to_device, to_host));
     }
     let live = Arc::new(AtomicUsize::new(pairs.len()));
-    for (mut to_device, mut to_host) in pairs {
+    for (to_device, to_host) in pairs {
         let live = live.clone();
         tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut to_device, &mut to_host).await;
+            relay(to_device, to_host).await;
             live.fetch_sub(1, Ordering::AcqRel);
         });
     }
     Ok(Relays { live, from })
+}
+
+/// Relays one connection until the host's side closes. The host always
+/// closes in the end (a session ends, a handshake times out), including
+/// once the device has closed; a suspended iPad may never close its side.
+async fn relay(device: Stream, mut host: tokio::net::TcpStream) {
+    let (mut from_device, mut to_device) = tokio::io::split(device);
+    let (mut from_host, mut to_host) = host.split();
+    let down = async {
+        let _ = tokio::io::copy(&mut from_host, &mut to_device).await;
+        let _ = to_device.shutdown().await;
+    };
+    let up = async {
+        let _ = tokio::io::copy(&mut from_device, &mut to_host).await;
+        let _ = to_host.shutdown().await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        () = down => {}
+        () = up => {}
+    }
 }
 
 /// The relays of one dial.
@@ -368,6 +389,41 @@ pub(crate) mod tests {
             connect(&address, 7, port).await,
             Err(MuxError::Refused)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A suspended iPad keeps its side of the connections open. Once the
+    /// host has closed its side, the relay is over: kept, it would count as
+    /// a session in progress and the iPad would never be dialled again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relay_ends_when_the_host_closes_its_side() {
+        let dir = std::env::temp_dir().join(format!("ib-mux-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = fake_usbmuxd(&dir.join("end.sock"));
+        let tablet = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tablet.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = tablet.accept().await {
+                held.push(socket);
+            }
+        });
+        let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = host.local_addr().unwrap();
+        tokio::spawn(async move { while host.accept().await.is_ok() {} });
+        let device = Device {
+            id: 7,
+            serial: "SERIAL7".into(),
+        };
+        let relays = dial(&address, &device, port, local).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while relays.live.load(Ordering::Acquire) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the relays end with the host's side");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
