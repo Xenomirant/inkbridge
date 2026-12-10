@@ -630,6 +630,10 @@ const BACKOFF_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Consecutive hardware failures before falling back to software for good.
 const HARDWARE_RETRIES: u32 = 3;
+/// Stalls in a row ([`ib_encode::EncodeError::Late`]) that count as one
+/// failure. A stall skips its frame and asks for a keyframe; an occasional
+/// stall (a briefly busy GPU) does not mean the encoder is broken.
+const STALL_LIMIT: u32 = 3;
 /// Bitrate ceiling for the hardware path (kbit/s).
 const HARDWARE_MAX_KBPS: u32 = 25_000;
 
@@ -675,6 +679,8 @@ struct Pipeline {
     encoder_max: u32,
     rate: Rate,
     failures: u32,
+    /// Stalls since the last good frame.
+    stalls: u32,
     force_key: bool,
     frame_no: u64,
     /// Last captured frame, re-encoded when a keyframe is needed on a static screen.
@@ -728,6 +734,7 @@ impl Pipeline {
             encoder_max: 0,
             rate: Rate::new(),
             failures: 0,
+            stalls: 0,
             force_key: true,
             frame_no: 0,
             last: None,
@@ -916,6 +923,13 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Keeps `frame` unencoded, to send again when the screen stays still.
+    fn skip(&mut self, frame: Frame) -> Flow {
+        self.last = Some(frame);
+        self.resend = true;
+        Flow::Continue
+    }
+
     fn encode_and_send(
         &mut self,
         frame: Frame,
@@ -934,16 +948,12 @@ impl Pipeline {
                 self.rate.on_skip(self.rate.applied);
                 self.last_cut = Some(std::time::Instant::now());
             }
-            self.last = Some(frame);
-            self.resend = true;
-            return Ok(Flow::Continue);
+            return Ok(self.skip(frame));
         }
         // An encoder below the full frame rate takes the newest frame
         // once its interval has passed.
         if !self.too_soon().is_zero() {
-            self.last = Some(frame);
-            self.resend = true;
-            return Ok(Flow::Continue);
+            return Ok(self.skip(frame));
         }
         let Made {
             encoder: enc,
@@ -962,17 +972,24 @@ impl Pipeline {
         let encoded = match enc.encode(&input, self.force_key) {
             Ok(e) => {
                 self.failures = 0;
+                self.stalls = 0;
                 self.resend = false;
                 e
             }
             Err(ib_encode::EncodeError::Dropped) => {
                 tracing::trace!("the encoder skipped a frame to hold the bitrate");
-                self.last = Some(frame);
-                self.resend = true;
-                return Ok(Flow::Continue);
+                return Ok(self.skip(frame));
+            }
+            Err(ib_encode::EncodeError::Late) if self.stalls + 1 < STALL_LIMIT => {
+                // Skip the frame; the decoder needs a keyframe after it.
+                self.stalls += 1;
+                tracing::warn!(stalls = self.stalls, "video encode stalled; frame skipped");
+                self.force_key = true;
+                return Ok(self.skip(frame));
             }
             Err(e) => {
                 // Rebuild the encoder; after repeated failures, use software.
+                self.stalls = 0;
                 self.failures += 1;
                 tracing::warn!(failures = self.failures, "video encode failed: {e}");
                 self.encoder = None;
@@ -1178,16 +1195,28 @@ mod tests {
     const SOFTWARE: u8 = b'S';
 
     /// A fake encoder whose chunks carry `tag` after the start code and
-    /// that fails every frame after its first `works_for` (never, without).
+    /// that fails every frame after its first `works_for` (never, without),
+    /// and stalls on the calls (counted from 0) `stalls_on` picks.
     struct Flaky {
         inner: ib_encode::FakeEncoder,
         tag: u8,
         works_for: Option<u32>,
         encoded: u32,
+        stalls_on: fn(u32) -> bool,
+        calls: u32,
     }
 
     impl Flaky {
         fn boxed(tag: u8, region: Region, works_for: Option<u32>) -> Box<dyn VideoEncoder> {
+            Self::stalling(tag, region, works_for, |_| false)
+        }
+
+        fn stalling(
+            tag: u8,
+            region: Region,
+            works_for: Option<u32>,
+            stalls_on: fn(u32) -> bool,
+        ) -> Box<dyn VideoEncoder> {
             Box::new(Self {
                 inner: ib_encode::FakeEncoder::new(EncoderConfig {
                     codec: VideoCodec::H264,
@@ -1199,6 +1228,8 @@ mod tests {
                 tag,
                 works_for,
                 encoded: 0,
+                stalls_on,
+                calls: 0,
             })
         }
     }
@@ -1217,6 +1248,11 @@ mod tests {
             frame: &Frame,
             force_keyframe: bool,
         ) -> Result<ib_encode::EncodedFrame, ib_encode::EncodeError> {
+            let call = self.calls;
+            self.calls += 1;
+            if (self.stalls_on)(call) {
+                return Err(ib_encode::EncodeError::Late);
+            }
             if self.works_for.is_some_and(|n| self.encoded >= n) {
                 return Err(ib_encode::EncodeError::Failed("device lost".into()));
             }
@@ -1451,6 +1487,69 @@ mod tests {
         drop(faked.pipeline);
         assert!(chunks.iter().all(|c| made_by(c) == HARDWARE));
         assert_eq!(frame_nos(&chunks), [1, 2, 3, 4, 5]);
+        assert_eq!(
+            chunks[2].kind,
+            FrameKind::Key,
+            "the rebuilt one starts on a keyframe"
+        );
+        assert_eq!(problems.status().borrow().problems, []);
+    }
+
+    /// A stall skips its frame and the next one is a keyframe, with the
+    /// same encoder: fewer than [`STALL_LIMIT`] stalls in a row, even when
+    /// repeated with good frames between, rebuild nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalls_skip_a_frame_and_resume_on_a_keyframe() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |_, region| {
+                Ok(Flaky::stalling(HARDWARE, region, None, |call| {
+                    matches!(call, 2 | 3 | 5 | 6)
+                }))
+            },
+            true,
+            tx,
+            &problems,
+        );
+        let chunks = next_chunks(&mut rx, 5).await;
+        assert!(!faked.fell_back());
+        assert_eq!(faked.hardware_made(), 1, "never rebuilt");
+        drop(faked.pipeline);
+        let keys: Vec<bool> = chunks.iter().map(|c| c.kind == FrameKind::Key).collect();
+        assert_eq!(
+            keys,
+            [true, false, true, true, false],
+            "a keyframe after each stall"
+        );
+        assert_eq!(frame_nos(&chunks), [1, 2, 3, 4, 5]);
+        assert_eq!(problems.status().borrow().problems, []);
+    }
+
+    /// [`STALL_LIMIT`] stalls in a row count as one failure: the encoder is
+    /// rebuilt and goes on with a keyframe, nothing reported.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalls_in_a_row_rebuild_the_encoder() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |n, region| {
+                Ok(if n == 0 {
+                    Flaky::stalling(HARDWARE, region, None, |call| call >= 2)
+                } else {
+                    Flaky::boxed(HARDWARE, region, None)
+                })
+            },
+            true,
+            tx,
+            &problems,
+        );
+        let chunks = next_chunks(&mut rx, 4).await;
+        assert!(!faked.fell_back());
+        assert_eq!(faked.hardware_made(), 2);
+        drop(faked.pipeline);
+        assert!(chunks.iter().all(|c| made_by(c) == HARDWARE));
+        assert_eq!(frame_nos(&chunks), [1, 2, 3, 4]);
         assert_eq!(
             chunks[2].kind,
             FrameKind::Key,

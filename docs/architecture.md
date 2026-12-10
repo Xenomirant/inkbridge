@@ -119,10 +119,12 @@ inkbridge/
   monitor that no other extra screen holds and where it goes, the first right of the computer's
   monitors and the second left of them, so one coming, going or turning never moves the other. The
   host keeps track of which monitors its extra screens hold, as Windows may put one on the desktop
-  by itself, and takes such monitors off the desktop. macOS makes one per tablet, each
-  `CGVirtualDisplay` with a serial of its tablet and kind, from the fingerprint, as macOS keeps a
-  display's arrangement by its serial. So a macOS screen is never reshaped for another tablet: the
-  tablet taking it gets a new one. GNOME makes one per tablet (a portal session and restore token
+  by itself, and takes such monitors off the desktop. A starting host takes the monitors no extra
+  screen holds off the desktop (after a crash) only if its runner serves the control endpoint, so no
+  other host runs whose extra screens they may be (ADR-0016, `ib-host/src/leftovers.rs`). macOS
+  makes one per tablet, each `CGVirtualDisplay` with a serial of its tablet and kind, from the
+  fingerprint, as macOS keeps a display's arrangement by its serial. So a macOS screen is never
+  reshaped for another tablet: the tablet taking it gets a new one. GNOME makes one per tablet (a portal session and restore token
   each). A reshape may give
   a screen another id (Windows' driver restarts for a new shape), and the model takes that id. A
   new kind needs a new screen, so the old one goes first, and if making the new one fails, the

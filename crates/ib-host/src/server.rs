@@ -279,6 +279,9 @@ enum Event {
 struct SessionState {
     /// The tablet, as the display model knows it.
     owner: Owner,
+    /// Whether it reported where it listens: once per session, more would
+    /// only rewrite the file (ADR-0017, security).
+    addresses_heard: bool,
     /// The session, as the pen thread knows it.
     pen: SessionId,
     /// Bounds of the display it shows.
@@ -443,6 +446,12 @@ pub struct TabletStatus {
     pub usb: bool,
     /// On the TCP fallback rather than QUIC.
     pub tcp: bool,
+    /// The display it shows, by name; `None` until the host moves it off
+    /// the one it started on (the main display, or the configured region).
+    pub display: Option<String>,
+    /// Whether its keyboard reaches this computer: the host can type here
+    /// and the tablet's app sends keys.
+    pub keyboard: bool,
 }
 
 /// A running host: endpoint, paired devices and the current pairing secret.
@@ -633,11 +642,14 @@ impl Host {
             .get_mut(&session.owner)
             .filter(|e| e.pen == session.pen)
         {
+            let display = entry.status.take().and_then(|s| s.display);
             entry.status = Some(TabletStatus {
                 name: name.to_owned(),
                 fingerprint: session.owner,
                 usb: transport == TransportKind::Usb,
                 tcp: conn.is_tcp(),
+                display,
+                keyboard: self.config.keyboard && session.minor >= ib_protocol::KEYBOARD_MINOR,
             });
         }
         self.publish_tablets();
@@ -733,6 +745,12 @@ impl Host {
     /// any other.
     pub async fn dial_tablet_code(&self, typed: &str) -> anyhow::Result<()> {
         let addr = SocketAddr::V4(ib_protocol::tablet_code::parse(typed)?);
+        self.dial_tablet_at(addr).await
+    }
+
+    /// [`Self::dial_tablet_code`] at an address already checked (tests dial
+    /// loopback, which no code may name).
+    async fn dial_tablet_at(&self, addr: SocketAddr) -> anyhow::Result<()> {
         let pairing = self.pairing_secret().await.is_some();
         let paired: Vec<ib_transport::Fingerprint> = self
             .store
@@ -778,9 +796,14 @@ impl Host {
 
     /// Where a tablet in session says it listens while it connects
     /// ([`crate::links::NetworkLink`] dials it there).
-    async fn remember_addresses(&self, tablet: Owner, addrs: &[SocketAddr]) {
+    /// Once per session, see [`SessionState::addresses_heard`].
+    async fn remember_addresses(&self, session: &mut SessionState, addrs: &[SocketAddr]) {
+        if std::mem::replace(&mut session.addresses_heard, true) {
+            tracing::debug!(?addrs, "the tablet reported its addresses again; ignored");
+            return;
+        }
         tracing::debug!(?addrs, "the tablet listens here while it connects");
-        if let Err(e) = self.store.lock().await.set_addresses(tablet, addrs) {
+        if let Err(e) = self.store.lock().await.set_addresses(session.owner, addrs) {
             tracing::warn!("couldn't save the tablet's addresses: {e}");
         }
     }
@@ -1301,6 +1324,7 @@ impl Host {
         tracing::info!(device = %hello.device_name, "session started");
         let mut session = SessionState {
             owner: conn.peer_fingerprint(),
+            addresses_heard: false,
             pen,
             display,
             capture_on: None,
@@ -1765,6 +1789,16 @@ impl Host {
             session.pen,
             Input::SetDisplay(display.id, display.bounds, route),
         );
+        // The window and `--status` name the display each tablet shows.
+        if let Some(entry) = self
+            .sessions()
+            .get_mut(&session.owner)
+            .filter(|e| e.pen == session.pen)
+            && let Some(status) = entry.status.as_mut()
+        {
+            status.display = Some(display.name.clone());
+        }
+        self.publish_tablets();
     }
 
     /// Tells the other sessions that `by`'s session changed the displays.
@@ -2087,7 +2121,7 @@ impl Host {
                     }
                 }
                 ControlMessage::Addresses(addrs) => {
-                    self.remember_addresses(session.owner, &addrs).await;
+                    self.remember_addresses(session, &addrs).await;
                 }
                 ControlMessage::RequestView(requested) => {
                     let region =
@@ -4058,6 +4092,9 @@ mod tests {
         let region = wait_for(&mut ctl, set_region_msg).await;
         assert!(region.width <= 1920 && region.height <= 1080, "{region:?}");
         assert_eq!(names(&host), ["Pad A"]);
+        let status = host.status().borrow().tablets[0].clone();
+        assert_eq!(status.display.as_deref(), Some(shown.name.as_str()));
+        assert!(!status.keyboard, "this host can't type");
     }
 
     /// A tablet's message that arrives in two parts, with the displays
@@ -5047,7 +5084,7 @@ mod tests {
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
         let addr = host.local_addr().unwrap();
         let offer = host.open_pairing().await.unwrap();
-        tokio::spawn(host.run(|_| {}));
+        tokio::spawn(Arc::clone(&host).run(|_| {}));
         let endpoint = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
         let conn = endpoint
             .connect(addr, identity.fingerprint())
@@ -5081,6 +5118,10 @@ mod tests {
         })
         .await;
         assert!(available);
+        assert!(
+            host.status().borrow().tablets[0].keyboard,
+            "the window says the keyboard works"
+        );
         let meta = wait_for(&mut ctl, |m| match m {
             ControlMessage::KeyNames { meta, .. } => Some(meta),
             _ => None,
@@ -5153,11 +5194,19 @@ mod tests {
             identity.fingerprint(),
         )
         .unwrap();
-        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+        let at = listener.local_addr().unwrap();
+        let std::net::SocketAddr::V4(at4) = at else {
             unreachable!()
         };
-        let code = ib_protocol::tablet_code::encode(at);
-        let closed = host.dial_tablet_code(&code).await.unwrap_err();
+        let refused = host
+            .dial_tablet_code(&ib_protocol::tablet_code::encode(at4))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("not a tablet's address"),
+            "no code names this machine: {refused:#}"
+        );
+        let closed = host.dial_tablet_at(at).await.unwrap_err();
         assert!(
             format!("{closed:#}").contains("pairing isn't open"),
             "{closed:#}"
@@ -5168,7 +5217,7 @@ mod tests {
         );
 
         let offer = host.open_pairing().await.unwrap();
-        let (dialled, accepted) = tokio::join!(host.dial_tablet_code(&code), listener.accept());
+        let (dialled, accepted) = tokio::join!(host.dial_tablet_at(at), listener.accept());
         dialled.unwrap();
         let conn = accepted.unwrap().unwrap();
         let mut ctl = conn.open_control().await.unwrap();
@@ -5209,6 +5258,16 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(remembered, [wifi]);
+
+        // Once per session: a second report changes nothing. The Pong
+        // comes after the host handled it.
+        let other: SocketAddr = "10.200.71.99:27841".parse().unwrap();
+        ctl.send(&ControlMessage::Addresses(vec![other]))
+            .await
+            .unwrap();
+        ctl.send(&ControlMessage::Ping { t0_us: 1 }).await.unwrap();
+        while !matches!(ctl.recv().await.unwrap(), ControlMessage::Pong { .. }) {}
+        assert_eq!(host.store.lock().await.addresses(fingerprint), [wifi]);
     }
 
     /// A code that has been on the screen too long no longer pairs.

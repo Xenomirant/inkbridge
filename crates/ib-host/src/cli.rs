@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::control::{self, Endpoint, PairView, PairedView, Reply, Request, SendError, StatusView};
+use crate::leftovers::LeftoverScreens;
 use crate::service::{Service, ServiceOptions};
 use crate::settings::{self, Settings};
 use crate::{HostStatus, Runner, autostart, platform};
@@ -549,7 +550,12 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
     let mut pending: Option<control::Incoming> = None;
     let mut first = true;
     loop {
-        let service = match Service::start(&args.options(&settings::load(), runner)) {
+        let options = ServiceOptions {
+            // The only host: it may clean up after a crashed one.
+            leftover_screens: LeftoverScreens::serving(server.is_some()),
+            ..args.options(&settings::load(), runner)
+        };
+        let service = match Service::start(&options) {
             Ok(service) => service,
             Err(e) => {
                 if let Some(incoming) = pending.take() {
@@ -565,10 +571,11 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
             first = false;
             if args.force_pairing || service.host().paired_count().await == 0 {
                 let offer = service.open_pairing().await?;
+                let blocked = crate::firewall::incoming_blocked_now().await;
                 if args.json {
-                    print_pairing_json(&offer, service.config_dir(), service.name());
+                    print_pairing_json(&offer, service.config_dir(), service.name(), blocked);
                 } else {
-                    show_offer(&offer, service.config_dir(), service.name());
+                    show_offer(&offer, service.config_dir(), service.name(), blocked);
                 }
             } else {
                 println!("Tablets already paired; run with --pair to pair another one.");
@@ -588,7 +595,12 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
 
 /// `--pair --json`: the code, how long it works, and a page with the QR
 /// code to show the person (written, not opened: the agent decides).
-fn print_pairing_json(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
+fn print_pairing_json(
+    offer: &PairingOffer,
+    dir: &std::path::Path,
+    host_name: &str,
+    incoming_blocked: Option<bool>,
+) {
     let page = crate::pairing_page::write(dir, offer, host_name)
         .inspect_err(|e| tracing::warn!("could not write the pairing page: {e:#}"))
         .ok();
@@ -597,6 +609,7 @@ fn print_pairing_json(offer: &PairingOffer, dir: &std::path::Path, host_name: &s
         &json!({
             "code": offer.to_uri(),
             "expires_in_s": crate::server::PAIRING_VALID.as_secs(),
+            "incoming_blocked": incoming_blocked,
             "qr_page": page,
         }),
         String::new,
@@ -650,7 +663,12 @@ async fn serve(service: &Service, runner: Runner, server: &mut Option<control::S
     }
 }
 
-fn show_offer(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
+fn show_offer(
+    offer: &PairingOffer,
+    dir: &std::path::Path,
+    host_name: &str,
+    incoming_blocked: Option<bool>,
+) {
     let uri = offer.to_uri();
     match qrcode::QrCode::new(uri.as_bytes()) {
         Ok(code) => {
@@ -666,6 +684,12 @@ fn show_offer(offer: &PairingOffer, dir: &std::path::Path, host_name: &str) {
         "Pairing code: {uri}\nIt works once, for the next {} minutes; run with --pair for a new one.\n",
         crate::server::PAIRING_VALID.as_secs() / 60
     );
+    if incoming_blocked == Some(true) {
+        println!(
+            "{} Type it with: inkbridge-host --tablet-code CODE\n",
+            crate::firewall::BLOCKED_HINT
+        );
+    }
     // A real image scans far more reliably than terminal characters.
     match crate::pairing_page::write(dir, offer, host_name) {
         Ok(page) => {
@@ -693,12 +717,14 @@ async fn pair_with_running(json: bool, wait: bool) -> anyhow::Result<u8> {
             &offer,
             std::path::Path::new(&host.config_dir),
             &host.computer,
+            view.incoming_blocked,
         );
     } else {
         show_offer(
             &offer,
             std::path::Path::new(&host.config_dir),
             &host.computer,
+            view.incoming_blocked,
         );
         if wait {
             println!("Waiting for a tablet to pair (Ctrl+C stops waiting)…");
@@ -783,10 +809,16 @@ fn status_text(s: &StatusView, login: Option<&autostart::Installed>) -> String {
     for t in &s.tablets {
         let _ = writeln!(
             out,
-            "Connected: {} over {} ({}).",
+            "Connected: {} over {} ({}), showing {}; its keyboard {}.",
             t.name,
             if t.link == "usb" { "USB" } else { "Wi-Fi" },
-            t.transport.to_uppercase()
+            t.transport.to_uppercase(),
+            t.display.as_deref().unwrap_or("the main display"),
+            if t.keyboard {
+                "types here"
+            } else {
+                "doesn't reach this computer"
+            }
         );
     }
     let _ = writeln!(
@@ -1232,6 +1264,46 @@ mod tests {
         assert!(text.contains("No tablet connected."), "{text}");
         assert!(text.contains("Fix: Allow inkbridge-host"), "{text}");
         assert!(text.contains("--install-service"), "{text}");
+    }
+
+    /// Each connected tablet's line says what it shows and whether its
+    /// keyboard types here.
+    #[test]
+    fn the_status_text_says_what_each_tablet_shows() {
+        let tablet = |name: &str, display: Option<&str>, keyboard| crate::TabletStatus {
+            name: name.into(),
+            fingerprint: ib_transport::Fingerprint([1; 32]),
+            usb: true,
+            tcp: false,
+            display: display.map(Into::into),
+            keyboard,
+        };
+        let status = HostStatus {
+            tablets: vec![
+                tablet("Pad", None, true),
+                tablet("iPad", Some("Extra screen"), false),
+            ],
+            ..HostStatus::default()
+        };
+        let view = control::status_view(
+            &status,
+            Runner::Cli,
+            "pc",
+            47_000,
+            std::path::Path::new("/c"),
+            2,
+        );
+        let text = status_text(&view, None);
+        assert!(
+            text.contains(
+                "Connected: Pad over USB (QUIC), showing the main display; its keyboard types here."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("showing Extra screen; its keyboard doesn't reach this computer."),
+            "{text}"
+        );
     }
 
     /// Each problem is printed once, when it appears, with its fix.

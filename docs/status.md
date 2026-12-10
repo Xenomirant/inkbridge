@@ -234,8 +234,13 @@ Still to do for M4:
   screen driver (install/remove), the USB routing fix. Notifications when a tablet connects or pairs.
 - Settings in `settings.json`, the log in `inkbridge.log` (both in the host's config folder).
 - Icons from `apps/desktop/icons/render.py` (the Android icon's geometry, no image library).
-Checked on Windows: start, window, pairing list, resizing. To do: installers (M6), macOS and Linux
-runs, the tablet's display choice and keyboard state in the window, a first-run guide.
+Checked on Windows: start, window, pairing list, resizing.
+- 2026-12-10 (plan step 7): each connected tablet's line says the display it shows and whether its
+  keyboard types here (`TabletStatus::display`/`keyboard`, also in `--status` and its JSON); a
+  "Getting started" card (install the app, connect, pair, draw) shows until a tablet is paired;
+  while pairing, a note when the firewall keeps tablets out (ADR-0017).
+To do: installers (M6), macOS and Linux runs, the encoder/GPU in the window (after #12, which
+makes the host report the encoder it uses).
 
 ## The computer dials the tablet (ADR-0017, 2026-12-09)
 On the campus network the PC's firewall blocks incoming connections (silent Block rules for the
@@ -696,6 +701,23 @@ virtual display driver showed up as a second "RTX 5060" adapter in DXGI; it is n
 it renders on. Measured (`docs/latency.md`): screen 26 ms on the RTX 5060 versus 38–39 ms on the iGPU, encode
 5 versus 11 ms. Still to see: the desktop app's new menu on screen.
 
+## A starting host leaves another host's extra screen alone (Windows, 2026-12-08)
+Seen twice: the tablet's picture froze or went black on the extra screen, with nothing in the log,
+and choosing another display and the extra screen again brought it back. A host starting took
+every Virtual Display Driver monitor its own process doesn't hold off the desktop (the clean-up after
+a crash), so a second host process took the running host's extra screen away. The trigger was
+`cargo test --workspace`: `the_service_starts_reports_and_stops` and
+`a_restarted_host_gets_the_same_port` start a whole host. Now the clean-up runs only in the host
+whose runner serves the control endpoint, which makes it the only host (ADR-0016). The command line
+and the app pass `LeftoverScreens::serving(...)` (`ib-host/src/leftovers.rs`). Everything else,
+including the tests and a host whose endpoint couldn't be served, leaves the displays alone.
+Checked live before ADR-0016, on a combined build with the earlier design: the service test ran next
+to the tray app streaming the extra screen, and the screen stayed. Not yet tried live on this design.
+`--detach-virtual-display` still detaches without asking, as it is run by hand.
+Follow-up: a running host doesn't notice when its extra screen is taken off the desktop by anything
+else (the capture stops delivering frames without an error). It should recover the screen or tell
+the tablet.
+
 ## One-finger touch when no pen is around (2026-12-07)
 Decisions and their reasons: ADR-0018 (`docs/adr/0018-one-finger-touch.md`). Where the computer takes real
 touch (`TouchGestures { native: true }`), a touch that starts while the pen is out of range, more than
@@ -752,8 +774,12 @@ a build on the Mac), long press, five fingers, several tablets, Linux hosts.
   more delay. Until 2026-12-09 the host took any frame over 50 ms for a stuck encoder and reopened
   it (8 times in 7 s under that load, about 100 ms without a picture plus a keyframe each time; the
   rare "no output in time" seen before was most likely this). Now it waits up to 500 ms: 0 reopens
-  in 60 s under the same load. Still to try: a higher GPU priority for the host's own work
-  (`IDXGIDevice::SetGPUThreadPriority`), if Windows grants it without admin rights.
+  in 60 s under the same load. A frame past that is a stall (`EncodeError::Late`): skipped, with a
+  keyframe after it; 3 stalls in a row rebuild the encoder like a failure. A higher GPU priority
+  doesn't help (tried 2026-12-09): Windows grants `IDXGIDevice::SetGPUThreadPriority(7)` and the "high" process class
+  (`D3DKMTSetProcessSchedulingPriorityClass`) without admin rights, but under the same 100% load the
+  fake tablet got the same picture with and without them (26 fps, frames 43 ms apart at the median,
+  65 ms at p99, 60 s each), so the limit is not the encoder's turn on the GPU. Not merged.
 - Wi-Fi stalls: on the campus network the link pauses for 100-230 ms every 5-10 s and loses 14-40
   packets in a burst (host log, `RUST_LOG=info,ib_host::server=debug`, "video link" lines). The
   picture freezes for that long. QUIC used to buffer up to 10 MB of video unseen during a pause and
