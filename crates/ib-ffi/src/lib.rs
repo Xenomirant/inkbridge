@@ -900,10 +900,15 @@ pub(crate) async fn listen_usbmux(
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
     let deadline = tokio::time::Instant::now() + wait;
-    let listener = bind_by(|| UsbmuxListener::bind(identity, addr, host), deadline).await?;
+    let listener = bind_by(|| UsbmuxListener::bind(identity, addr, host), deadline)
+        .await
+        .inspect_err(|e| tracing::debug!("the cable's port stayed taken: {e}"))?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
-        Ok(Err(e)) => Err(InkbridgeError::connection(e)),
+        Ok(Err(e)) => {
+            tracing::debug!("a session on the cable failed: {e}");
+            Err(InkbridgeError::connection(e))
+        }
         Err(_) => Err(InkbridgeError::no_cable()),
     }
 }
@@ -1068,6 +1073,7 @@ impl Session {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
+            tracing::debug!(?link, "the session's connection closed, its link let go");
             drop(link);
         });
         let video = hello.codec.map(|_| {
@@ -1327,6 +1333,7 @@ fn spawn_session_tasks(
             }
         }
         sender.close_send().await;
+        tracing::debug!("the session's control channel closed");
         closed_writer.store(true, Ordering::Release);
     });
 
@@ -1377,6 +1384,7 @@ fn spawn_session_tasks(
     let closed_watch = closed.clone();
     runtime.spawn(async move {
         conn.closed().await;
+        tracing::info!("the connection to the computer closed");
         closed_watch.store(true, Ordering::Release);
     });
 

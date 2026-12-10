@@ -561,9 +561,15 @@ impl Client {
             let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
             let left = wait.saturating_sub(started.elapsed());
             let listened = self.cable(&host.code, false, screen, left, false, Some(taps), None);
-            if let Ok(session) = listened {
-                self.connected(&host.code, &session);
-                return Some(session);
+            match listened {
+                Ok(session) => {
+                    tracing::info!(host = %host.name, "the computer connected over the cable");
+                    self.connected(&host.code, &session);
+                    return Some(session);
+                }
+                // Nobody dialled in time: the usual outcome, every turn.
+                Err(InkbridgeError::Unreachable(_)) => {}
+                Err(e) => tracing::debug!(host = %host.name, "waiting on the cable: {e}"),
             }
         }
         drop(cable);
@@ -625,6 +631,7 @@ impl Client {
             _ => None,
         };
         if let Some((code, session)) = better {
+            tracing::info!(usb = session.host().usb, "the pad has a new session");
             self.connected(&code, &session);
             return Some(session);
         }
@@ -790,6 +797,7 @@ impl Client {
         })?;
         let (keep, connection) = match won {
             Link::Cable { won, held } => {
+                tracing::debug!(network_held = held.is_some(), "the cable answered first");
                 self.heard_cable(offer.fingerprint, true);
                 if let Some((_keep, unused)) = held {
                     unused.close("the USB cable answered");
@@ -797,6 +805,7 @@ impl Client {
                 won
             }
             Link::Network(won) => {
+                tracing::debug!(?head_start, "the network answered first");
                 if head_start.is_some() {
                     self.heard_cable(offer.fingerprint, false);
                 }
