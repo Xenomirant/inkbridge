@@ -9,6 +9,7 @@
 //! untouched for VideoToolbox (zero-copy). [`MacScreenSource::new`] copies
 //! BGRA pixels to CPU memory for the software encoder.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -35,7 +36,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamErrorCode, SCStreamOutput, SCStreamOutputType,
 };
 
 use crate::{CaptureError, Display, Frame, FrameData, GpuFrame, ScreenSource};
@@ -48,7 +49,8 @@ const MAX_FPS: i32 = 60;
 type Slot = Arc<(Mutex<Option<Frame>>, Condvar)>;
 
 /// Moves an Objective-C object to another thread.
-struct Sendable<T>(T);
+#[derive(Clone)]
+pub(crate) struct Sendable<T>(pub(crate) T);
 // SAFETY: used only for ScreenCaptureKit objects (`SCDisplay`, `SCStream`,
 // our output object), which the framework creates and calls on arbitrary
 // queues; they are reference-counted and safe to use from any one thread
@@ -58,6 +60,8 @@ unsafe impl<T> Send for Sendable<T> {}
 struct OutputIvars {
     slot: Slot,
     gpu: bool,
+    /// The user stopped the capture (in the menu bar's screen-sharing item).
+    stopped: Arc<AtomicBool>,
 }
 
 define_class!(
@@ -92,11 +96,32 @@ define_class!(
             }
         }
     }
+
+    unsafe impl SCStreamDelegate for StreamOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            if error.code() != SCStreamErrorCode::UserStopped.0 {
+                // A display going away ends up here too: the host notices
+                // that by itself and starts capture elsewhere.
+                tracing::warn!(
+                    "macOS stopped the capture: {}",
+                    error.localizedDescription()
+                );
+                return;
+            }
+            tracing::info!("the capture was stopped on the Mac");
+            self.ivars().stopped.store(true, Ordering::Relaxed);
+            let (lock, ready) = &*self.ivars().slot;
+            // Taking the lock orders the flag before the waiter's check.
+            drop(lock.lock());
+            ready.notify_one();
+        }
+    }
 );
 
 impl StreamOutput {
-    fn new(slot: Slot, gpu: bool) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars { slot, gpu });
+    fn new(slot: Slot, gpu: bool, stopped: Arc<AtomicBool>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputIvars { slot, gpu, stopped });
         // SAFETY: plain `-[NSObject init]` on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
@@ -304,6 +329,10 @@ pub struct MacScreenSource {
     output: Option<(u32, u32)>,
     slot: Slot,
     active: Option<Sendable<Active>>,
+    /// Captures only a display chosen in the system picker (ADR-0020).
+    picker: bool,
+    /// The user stopped the running capture.
+    stopped: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for MacScreenSource {
@@ -324,9 +353,16 @@ pub fn screen_access_granted() -> bool {
 
 impl MacScreenSource {
     /// Fails with a fix for the user when the Screen Recording permission
-    /// is missing, and asks macOS to show its prompt.
+    /// is missing, and asks macOS to show its prompt. With
+    /// [`MacCapture::Picker`](crate::MacCapture::Picker) it captures only
+    /// displays chosen in the system picker instead, and needs no
+    /// permission; creating one counts as a tablet asking anew, so a
+    /// picker declined before may be shown again.
     pub fn new() -> Result<Self, CaptureError> {
-        if !CGPreflightScreenCaptureAccess() {
+        let picker = crate::macos_picker::uses_picker();
+        if picker {
+            crate::macos_picker::ask_again();
+        } else if !CGPreflightScreenCaptureAccess() {
             // Shows the system prompt (once per app); the grant applies
             // after the host is restarted.
             CGRequestScreenCaptureAccess();
@@ -351,6 +387,8 @@ impl MacScreenSource {
             output: None,
             slot: Arc::default(),
             active: None,
+            picker,
+            stopped: Arc::default(),
         })
     }
 
@@ -382,6 +420,7 @@ impl MacScreenSource {
         if let Ok(mut slot) = self.slot.0.lock() {
             *slot = None;
         }
+        self.stopped.store(false, Ordering::Relaxed);
     }
 }
 
@@ -403,19 +442,28 @@ impl ScreenSource for MacScreenSource {
     fn start(&mut self, region: Region) -> Result<(), CaptureError> {
         self.stop();
         let region = clamp_region(region, self.bounds);
-        let display = find_display(self.display_id)?;
+        let filter = if self.picker {
+            crate::macos_picker::filter_for(self.display_id)?
+        } else {
+            let display = find_display(self.display_id)?;
+            // SAFETY: plain initialiser with a valid display and an empty array.
+            unsafe {
+                SCContentFilter::initWithDisplay_excludingWindows(
+                    SCContentFilter::alloc(),
+                    &display,
+                    &NSArray::new(),
+                )
+            }
+        };
         let (width, height) = self
             .output
             .filter(|_| self.gpu)
             .unwrap_or((region.width, region.height));
 
-        // SAFETY: plain initialisers and property setters on valid objects.
+        let output = StreamOutput::new(Arc::clone(&self.slot), self.gpu, Arc::clone(&self.stopped));
+        // SAFETY: plain initialisers and property setters on valid objects;
+        // the delegate (`output`) outlives the stream (kept in `Active`).
         let stream = unsafe {
-            let filter = SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                &display,
-                &NSArray::new(),
-            );
             let config = SCStreamConfiguration::new();
             config.setWidth(width as usize);
             config.setHeight(height as usize);
@@ -437,10 +485,9 @@ impl ScreenSource for MacScreenSource {
                 SCStream::alloc(),
                 &filter,
                 &config,
-                None,
+                Some(ProtocolObject::from_ref(&*output)),
             )
         };
-        let output = StreamOutput::new(Arc::clone(&self.slot), self.gpu);
         let queue = DispatchQueue::new("org.inkbridge.capture", None);
         // SAFETY: `output` and `queue` outlive the stream (kept in `Active`).
         unsafe {
@@ -487,9 +534,23 @@ impl ScreenSource for MacScreenSource {
         let slot = lock
             .lock()
             .map_err(|_| CaptureError::Failed("capture thread panicked".into()))?;
+        let stopped = &self.stopped;
         let (mut slot, _) = ready
-            .wait_timeout_while(slot, timeout, |f| f.is_none())
+            .wait_timeout_while(slot, timeout, |f| {
+                f.is_none() && !stopped.load(Ordering::Relaxed)
+            })
             .map_err(|_| CaptureError::Failed("capture thread panicked".into()))?;
+        if slot.is_none() && stopped.load(Ordering::Relaxed) {
+            drop(slot);
+            if self.picker {
+                crate::macos_picker::stopped(self.display_id);
+            }
+            return Err(CaptureError::NotChosen(
+                "showing this screen was stopped on this Mac; choose the display on the tablet \
+                 to show it again"
+                    .into(),
+            ));
+        }
         Ok(slot.take())
     }
 }

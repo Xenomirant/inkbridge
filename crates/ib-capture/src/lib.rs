@@ -18,6 +18,10 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{MacScreenSource, mac_displays, screen_access_granted};
 #[cfg(target_os = "macos")]
+mod macos_picker;
+#[cfg(target_os = "macos")]
+pub use macos_picker::{MacCapture, picker_supported, set_mac_capture, uses_picker};
+#[cfg(target_os = "macos")]
 mod macos_virtual;
 #[cfg(target_os = "macos")]
 pub use macos_virtual::{MacVirtualDisplay, SIZE_STEPS, points_at, virtual_modes};
@@ -62,6 +66,10 @@ pub enum CaptureError {
     PermissionDenied(String),
     #[error("capture failed: {0}")]
     Failed(String),
+    /// The user hasn't chosen the screen to share yet (macOS's picker,
+    /// ADR-0020): capture can start once they do.
+    #[error("waiting for the screen to be chosen: {0}")]
+    NotChosen(String),
 }
 
 /// A display as seen by the host.
@@ -207,6 +215,9 @@ pub struct FakeScreenSource {
     failing_starts: u32,
     /// Frames are at most this large, in the region's shape.
     frames_within: Option<(u32, u32)>,
+    /// This many more starts wait for the user to choose the screen, as
+    /// macOS's picker does (ADR-0020).
+    unchosen_starts: u32,
 }
 
 impl FakeScreenSource {
@@ -234,6 +245,15 @@ impl FakeScreenSource {
     pub fn failing_starts(times: u32) -> Self {
         Self {
             failing_starts: times,
+            ..Self::default()
+        }
+    }
+
+    /// A screen that waits for the user to choose it for `times` starts,
+    /// then works, as a display not yet chosen in macOS's picker.
+    pub fn chosen_after(times: u32) -> Self {
+        Self {
+            unchosen_starts: times,
             ..Self::default()
         }
     }
@@ -294,6 +314,12 @@ impl ScreenSource for FakeScreenSource {
     fn start(&mut self, region: Region) -> Result<(), CaptureError> {
         if let Some(reason) = &self.unavailable {
             return Err(CaptureError::Unavailable(reason.clone()));
+        }
+        if self.unchosen_starts > 0 {
+            self.unchosen_starts -= 1;
+            return Err(CaptureError::NotChosen(
+                "choose the fake screen in the picker".into(),
+            ));
         }
         if self.failing_starts > 0 {
             self.failing_starts -= 1;
