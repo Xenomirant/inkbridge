@@ -898,14 +898,6 @@ impl Host {
                 }
                 Event::Connected { conn, dialled } => {
                     let peer = conn.peer_fingerprint();
-                    // The same tablet again: its old session is dead (app
-                    // restarted, network changed) even if the idle timeout
-                    // hasn't noticed yet, or it's now on the cable. Don't
-                    // make it wait.
-                    if let Some(running) = sessions.iter().find(|r| r.fingerprint == peer) {
-                        tracing::info!("the tablet reconnected, ending its previous session");
-                        running.conn.close("replaced by a new connection");
-                    }
                     // Not waiting for the store: placing the tablets that
                     // authenticated would stall meanwhile. While it is busy (a
                     // tablet being saved), the peer's pairing is unknown
@@ -985,6 +977,16 @@ impl Host {
             Admission::Start => {}
             Admission::Replace(old) => {
                 let stop = if old == peer {
+                    // The same tablet again, admitted: its old session is
+                    // dead (app restarted, network changed) even if the
+                    // idle timeout hasn't noticed yet, or it's now on the
+                    // cable. Not sooner: a tablet that dials on two links
+                    // drops the one the other beat, and that one must not
+                    // end the session the winner started.
+                    tracing::info!(tablet = %name, "the tablet reconnected, ending its previous session");
+                    if let Some(running) = sessions.iter().find(|r| r.fingerprint == old) {
+                        running.conn.close("replaced by a new connection");
+                    }
                     Stop::Replaced
                 } else {
                     let in_session = self.name_of(old);
@@ -2880,6 +2882,31 @@ mod tests {
             .unwrap();
         within(join(&conn, None)).await.unwrap();
         within(old.closed()).await;
+    }
+
+    /// Seen with the iPad: reconnecting, it dialled on the cable and the
+    /// network at once, the cable won, and the tablet dropped the network
+    /// connection before its handshake. The host had already ended the
+    /// cable's new session for it, as the tablet's previous one. A
+    /// connection the tablet drops before it is admitted ends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_dropped_before_its_handshake_leaves_the_session() {
+        let (identity, addr, offer) = host().await;
+        let tablet = Identity::generate().unwrap();
+        let first = ib_transport::ClientEndpoint::new(tablet.clone()).unwrap();
+        let session = within(first.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        within(join(&session, Some(offer.secret))).await.unwrap();
+
+        let second = ib_transport::ClientEndpoint::new(tablet).unwrap();
+        let dropped = within(second.connect(addr, identity.fingerprint()))
+            .await
+            .unwrap();
+        dropped.close("the USB cable answered");
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_millis(500), session.closed()).await;
+        assert!(ended.is_err(), "the session ended");
     }
 
     /// A paired tablet and its session ending, on a running host.
