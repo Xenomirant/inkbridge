@@ -52,6 +52,8 @@ const COMMAND_KEY: u16 = 0x37;
 const SHIFT_KEY: u16 = 0x38;
 const OPTION_KEY: u16 = 0x3A;
 const CONTROL_KEY: u16 = 0x3B;
+/// The Control key and its flag, for the zoom of a pinch.
+pub(crate) const CONTROL_DOWN: (u16, u64) = (CONTROL_KEY, CONTROL);
 const FORWARD_DELETE: u16 = 0x75;
 const HOME: u16 = 0x73;
 const PAGE_UP: u16 = 0x74;

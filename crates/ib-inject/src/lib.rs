@@ -30,7 +30,7 @@ mod windows_keys;
 pub use linux::UinputPenSink;
 #[cfg(target_os = "macos")]
 pub use macos::{MacPenSink, main_display, pen_access_granted};
-pub use pinch::{POINTS_PER_DOUBLING, PinchZoom};
+pub use pinch::{POINTS_PER_DOUBLING, PinchZoom, ZoomStep};
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub use portal::PortalPointerSink;
 pub use primary::PrimaryTouch;

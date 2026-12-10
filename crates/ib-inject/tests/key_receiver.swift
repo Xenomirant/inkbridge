@@ -1,6 +1,7 @@
 // Prints every key-down event this process receives, one per line:
 // "<key code> <modifiers> <characters>", and every scroll as
-// "scroll <modifiers> <vertical delta>". Used by the ignored tests
+// "scroll <modifiers> <vertical delta>", and every change of the held
+// modifiers as "flags <modifiers>". Used by the ignored tests
 // `macos::tests::keys_reach_an_app` and `pinch_reaches_an_app_as_ctrl_scroll`,
 // which post events to this process only.
 import AppKit
@@ -16,6 +17,9 @@ final class Receiver: NSApplication {
         if mods.isEmpty { mods = "-" }
         if event.type == .keyDown {
             print("\(event.keyCode) \(mods) \(event.characters ?? "")")
+            fflush(stdout)
+        } else if event.type == .flagsChanged {
+            print("flags \(mods)")
             fflush(stdout)
         } else if event.type == .scrollWheel {
             print("scroll \(mods) \(event.scrollingDeltaY)")
