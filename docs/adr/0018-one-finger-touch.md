@@ -44,8 +44,11 @@ Rejected by ADR-0010: the rules would exist twice and drift.
 ## Decision
 1. **When:** one finger touches the computer where it takes real touch, the user's switch is on, and
    no pen is around: the pen is out of range (its last state is neither hover nor contact, however
-   long ago) and sent no event (hover, contact or leaving range) in the last **1 s**. Otherwise
-   fingers keep the two-finger rules.
+   long ago) and sent no event (hover, contact or leaving range) in the last **1 s**, and the
+   computer's pen is not on another tablet (`PenElsewhere`). Otherwise fingers keep the two-finger
+   rules.
+   - The pen on another tablet counts as around (added in review): one stray finger on an idle
+     tablet would otherwise take the pen from a tablet where it hovers.
    - A pen in range counts as around however long it rests still. Until 2026-12-08 the 1 s window
      alone decided, so a hand beside a pen held still above the screen touched the computer
      (amended with the user).
@@ -58,8 +61,10 @@ Rejected by ADR-0010: the rules would exist twice and drift.
 3. **Every finger at once:** `Down` when it lands, `Move` as it moves, `Up` when it lifts, with no
    slop. Up to five fingers; a sixth is ignored until it lifts. Each finger keeps one protocol id
    (0–4) while it is down; a lifted finger's id is free again from the next frame.
-4. **Cancel, not lift:** when the pen comes near (any pen event, hover included), the OS cancels the
-   fingers, or the switch is turned off, every contact ends with `Cancel`. A lift would click under
+4. **Cancel, not lift:** when the pen comes near (any pen event, hover included), the computer's pen
+   moves to another tablet, the OS cancels the fingers, the switch is turned off, or the computer
+   stops taking real touch (it lost the picture and maps fingers at the pen cursor), every contact
+   ends with `Cancel`. A lift would click under
    the hand; a cancel tells the computer to drop the touch. The pen wins, as it already did over
    two-finger gestures.
 5. **A switch, on by default:** "Touch", next to "Ink", kept by the core's `Client` in
@@ -99,6 +104,6 @@ long-press or right-click (the computer's touch handling does that).
 - − On Linux the uinput and portal backends lift a cancelled contact like an ended one, so a
   cancelled touch may click there. uinput could mark the slot as a palm (`MT_TOOL_PALM`) first; the
   portal has no cancel. Not built or checked on Linux yet.
-- With several tablets ([ADR-0014](0014-several-tablets.md)) only this tablet's own pen counts.
-  While the computer's pen is on another tablet (`PenElsewhere`), fingers here may still touch: the
-  host drops them while that tablet's stroke runs, and otherwise they take the pen.
+- With several tablets ([ADR-0014](0014-several-tablets.md)) the pen on another tablet counts as
+  around: while the computer's pen is there (`PenElsewhere`), fingers here keep the two-finger
+  rules, and the host drops them while that tablet's stroke runs.

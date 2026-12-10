@@ -749,9 +749,12 @@ writing).
   ended one, so a direct touch cancelled by the pen, a rejected palm or the switch may click there.
   uinput could mark the slot as a palm (`MT_TOOL_PALM`) first; the portal has no cancel. Not built
   or checked on Linux yet.
-- With several tablets only this tablet's own pen counts. While the computer's pen is on another
-  tablet (`PenElsewhere`), fingers here may still touch: the host drops them while that tablet's
-  stroke runs, and otherwise they take the pen, as any finger does (ADR-0014).
+- With several tablets, the computer's pen on another tablet (`PenElsewhere`) counts as around:
+  fingers here keep the two-finger rules, so a stray finger doesn't take the pen from a tablet where
+  it hovers, and the pen moving there cancels a direct touch here. The host drops fingers while that
+  tablet's stroke runs (ADR-0014).
+- The host turning real touch off during a direct touch (it lost the picture) cancels the touch, so
+  no move or lift without its `Down` reaches the pen cursor mapping.
 Checked on 2026-12-08 with the Android app and the Windows host: a tap clicks and a drag scrolls with
 the pen away, a finger within 1 s of the pen and beside a resting or hovering pen does nothing, the
 switch off stops it, a palm while drawing makes no stray clicks. Still to check: the iPad app (needs

@@ -210,6 +210,9 @@ pub(crate) struct Pad {
     native_touch: bool,
     /// The user's switch for direct finger touch.
     finger_touch: bool,
+    /// The computer's pen is on another tablet (`PenElsewhere`): a finger
+    /// here that touched directly would take it away mid-hover.
+    pen_elsewhere: bool,
     fingers: Fingers,
     /// Direct touch: the client's finger id in each protocol id's place,
     /// and where that finger last was.
@@ -238,6 +241,7 @@ impl Pad {
             sent: None,
             native_touch: false,
             finger_touch: true,
+            pen_elsewhere: false,
             fingers: Fingers::Idle,
             contacts: [None; TouchContact::MAX],
             ignored: Vec::new(),
@@ -258,10 +262,16 @@ impl Pad {
         self.area = Area::fit(self.view, self.aspect);
     }
 
-    /// Whether the computer takes fingers as plain touch. A touch in
-    /// progress keeps its kind.
-    pub(crate) fn set_native_touch(&mut self, native: bool) {
+    /// Whether the computer takes fingers as plain touch. A gesture in
+    /// progress keeps its kind, but a direct touch ends without a click
+    /// when the computer stops taking plain touch (it lost the picture):
+    /// its moves would otherwise reach a computer that maps fingers at the
+    /// pen cursor, without their `Down`.
+    pub(crate) fn set_native_touch(&mut self, native: bool, out: &dyn Output) {
         self.native_touch = native;
+        if !native {
+            self.pen_wins(out);
+        }
     }
 
     /// The user's switch for direct finger touch; turning it off cancels a
@@ -269,6 +279,18 @@ impl Pad {
     pub(crate) fn set_finger_touch(&mut self, on: bool, out: &dyn Output) {
         self.finger_touch = on;
         if !on {
+            self.pen_wins(out);
+        }
+    }
+
+    /// Whether the computer's pen is on another tablet. Counts as a pen
+    /// around when a touch starts: its fingers keep the two-finger rules,
+    /// so one stray finger here doesn't take the pen from that tablet. As
+    /// with this tablet's own pen, the pen wins: a direct touch in progress
+    /// ends without a click.
+    pub(crate) fn set_pen_elsewhere(&mut self, elsewhere: bool, out: &dyn Output) {
+        self.pen_elsewhere = elsewhere;
+        if elsewhere {
             self.pen_wins(out);
         }
     }
@@ -388,11 +410,12 @@ impl Pad {
                 s.contact != PenContact::OutOfRange
                     || t_us.saturating_sub(s.t_us) < FINGER_TOUCH_AFTER_PEN_US
             });
-            self.fingers = if self.finger_touch && self.native_touch && !pen_near {
-                Fingers::Direct
-            } else {
-                Fingers::Gestures
-            };
+            self.fingers =
+                if self.finger_touch && self.native_touch && !pen_near && !self.pen_elsewhere {
+                    Fingers::Direct
+                } else {
+                    Fingers::Gestures
+                };
         }
         match self.fingers {
             Fingers::Direct => self.direct(touching, out),
@@ -759,7 +782,8 @@ impl PenInput {
         if let Some(session) = self.session.upgrade() {
             let host = session.host();
             pad.set_region(host.region_width, host.region_height);
-            pad.set_native_touch(session.native_touch());
+            pad.set_native_touch(session.native_touch(), &*session);
+            pad.set_pen_elsewhere(session.pen_elsewhere(), &*session);
         }
         f(&mut pad)
     }
@@ -944,7 +968,7 @@ mod tests {
     #[test]
     fn with_native_touch_two_fingers_moving_together_are_touch() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
         p.fingers(&two((100.0, 400.0), (200.0, 400.0)), 0, &out);
         p.fingers(&two((100.0, 410.0), (200.0, 410.0)), 1, &out);
@@ -974,7 +998,7 @@ mod tests {
     #[test]
     fn a_touch_pan_holds_the_spread_until_the_fingers_clearly_spread() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         // The pen near: two fingers follow the two-finger rules.
         p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
         p.fingers(&two((100.0, 400.0), (200.0, 400.0)), 0, &out);
@@ -1018,7 +1042,7 @@ mod tests {
     /// 2 µs.
     fn touch_pad(out: &Recorder) -> Pad {
         let mut p = pad();
-        p.set_native_touch(true);
+        p.set_native_touch(true, out);
         p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], out);
         p.away(out);
         p
@@ -1045,7 +1069,7 @@ mod tests {
     #[test]
     fn before_any_pen_one_finger_touches_and_moves_at_once() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         p.fingers(&at(&[(3, 500.0, 500.0)]), 10, &out);
         // Well within the gesture slop: still a move.
         p.fingers(&at(&[(3, 501.0, 500.0)]), 20, &out);
@@ -1076,7 +1100,7 @@ mod tests {
     fn a_pen_in_range_keeps_one_finger_off_however_long_it_rests() {
         for contact in [PenContact::Hover, PenContact::Contact] {
             let (mut p, out) = (pad(), Recorder::default());
-            p.set_native_touch(true);
+            p.set_native_touch(true, &out);
             p.pen(&[pen_at(10.0, 300.0, contact)], &out);
             p.fingers(&at(&[(3, 500.0, 500.0)]), 60_000_000, &out);
             p.fingers(&[], 60_000_010, &out);
@@ -1107,7 +1131,7 @@ mod tests {
     #[test]
     fn a_lift_followed_by_hover_within_the_grace_keeps_the_pen_around() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         lift(&mut p, 1_000_000, &out);
         let asked = p.away_asked();
         let hover = RawPen {
@@ -1126,7 +1150,7 @@ mod tests {
     #[test]
     fn a_lift_with_nothing_after_it_lets_one_finger_touch_a_second_later() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         lift(&mut p, 1_000_000, &out);
         let asked = p.away_asked();
         p.away_unless_back(asked, &out);
@@ -1145,7 +1169,7 @@ mod tests {
     #[test]
     fn the_second_counts_from_the_pen_leaving_range() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
         let left = RawPen {
             t_us: 5_000_000,
@@ -1276,7 +1300,7 @@ mod tests {
     #[test]
     fn a_cancelled_finger_of_a_two_finger_gesture_cancels_the_gesture() {
         let (mut p, out) = (pad(), Recorder::default());
-        p.set_native_touch(true);
+        p.set_native_touch(true, &out);
         p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
         p.fingers(&two((100.0, 400.0), (200.0, 400.0)), 2, &out);
         p.fingers(&two((100.0, 460.0), (200.0, 460.0)), 3, &out);
@@ -1415,29 +1439,63 @@ mod tests {
         );
     }
 
+    /// The computer stops taking plain touch (it lost the picture) during
+    /// a direct touch: the touch is cancelled, so no move or lift without
+    /// its `Down` reaches a computer that maps fingers at the pen cursor.
     #[test]
-    fn the_mode_is_chosen_when_the_first_finger_lands() {
-        // Direct at the first finger: native touch going away changes
-        // nothing until every finger is up.
+    fn native_touch_going_away_cancels_a_direct_touch() {
         let out = Recorder::default();
         let mut p = touch_pad(&out);
         p.fingers(&at(&[(3, 500.0, 500.0)]), LATER, &out);
-        p.set_native_touch(false);
-        p.fingers(
-            &at(&[(3, 500.0, 500.0), (4, 600.0, 500.0)]),
-            LATER + 10,
-            &out,
-        );
+        p.set_native_touch(false, &out);
+        p.fingers(&at(&[(3, 520.0, 500.0)]), LATER + 10, &out);
         p.fingers(&[], LATER + 20, &out);
         assert_eq!(
             frames(&out),
-            [
-                vec![(0, FingerPhase::Down)],
-                vec![(0, FingerPhase::Move), (1, FingerPhase::Down)],
-                vec![(0, FingerPhase::Up), (1, FingerPhase::Up)]
-            ]
+            [[(0, FingerPhase::Down)], [(0, FingerPhase::Cancel)]]
         );
+    }
 
+    /// While the computer's pen is on another tablet, one finger here does
+    /// nothing: it would take the pen from that tablet mid-hover.
+    #[test]
+    fn with_the_pen_on_another_tablet_one_finger_does_nothing() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        p.set_pen_elsewhere(true, &out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), LATER, &out);
+        p.fingers(&at(&[(3, 600.0, 500.0)]), LATER + 10, &out);
+        p.fingers(&[], LATER + 20, &out);
+        assert!(frames(&out).is_empty(), "the two-finger rules");
+
+        // Back on this computer's side: the next finger touches.
+        p.set_pen_elsewhere(false, &out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), LATER + 30, &out);
+        p.fingers(&[], LATER + 40, &out);
+        assert_eq!(
+            frames(&out),
+            [[(0, FingerPhase::Down)], [(0, FingerPhase::Up)]]
+        );
+    }
+
+    /// The pen going to another tablet during a direct touch wins, as this
+    /// tablet's own pen does: the touch is cancelled without a click.
+    #[test]
+    fn the_pen_going_to_another_tablet_cancels_a_direct_touch() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), LATER, &out);
+        p.set_pen_elsewhere(true, &out);
+        p.fingers(&at(&[(3, 520.0, 500.0)]), LATER + 10, &out);
+        p.fingers(&[], LATER + 20, &out);
+        assert_eq!(
+            frames(&out),
+            [[(0, FingerPhase::Down)], [(0, FingerPhase::Cancel)]]
+        );
+    }
+
+    #[test]
+    fn the_mode_is_chosen_when_the_first_finger_lands() {
         // Not direct at the first finger (the pen was near): a second
         // finger much later still follows the two-finger rules.
         let out = Recorder::default();

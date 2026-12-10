@@ -119,7 +119,8 @@ scrolling and zooming: the computer's apps pan, zoom and rotate as on a touchscr
 moves its canvas). Otherwise (macOS, pen-only sessions, older hosts) the client tells the two apart:
 `Scroll` for fingers moving together, pinch `Touch` frames for fingers spreading.
 With `native: true` a client may also send one-finger touches as `Touch` frames, from the moment the
-finger lands (its own rule: no pen around and the user's switch, ADR-0018). The format and handshake are
+finger lands (its own rule: no pen around, the computer's pen not on another tablet, and the user's
+switch, ADR-0018). The format and handshake are
 unchanged, so this needs no version bump: frames carry up to `TouchContact::MAX` (5) fingers, each
 holding every finger down, with ids that stay the same while a finger is down.
 
