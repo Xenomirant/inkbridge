@@ -104,3 +104,11 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 dialog p { margin: 0 0 6px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; }
 button.danger { background: var(--warn); border-color: var(--warn); color: #fff; font-weight: 600; }
+
+/* The status detail has two lines: the link, then what the tablet shows. */
+#status-detail { white-space: pre-line; }
+
+/* The first-run guide's numbered steps. */
+.steps { margin: 0.25rem 0 0; padding-left: 1.4rem; }
+.steps li { display: list-item; margin: 0; padding: 6px 0 6px 2px; border-top: none; }
+.steps li::marker { font-weight: 600; }

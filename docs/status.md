@@ -234,8 +234,13 @@ Still to do for M4:
   screen driver (install/remove), the USB routing fix. Notifications when a tablet connects or pairs.
 - Settings in `settings.json`, the log in `inkbridge.log` (both in the host's config folder).
 - Icons from `apps/desktop/icons/render.py` (the Android icon's geometry, no image library).
-Checked on Windows: start, window, pairing list, resizing. To do: installers (M6), macOS and Linux
-runs, the tablet's display choice and keyboard state in the window, a first-run guide.
+Checked on Windows: start, window, pairing list, resizing.
+- 2026-12-10 (plan step 7): each connected tablet's line says the display it shows and whether its
+  keyboard types here (`TabletStatus::display`/`keyboard`, also in `--status` and its JSON); a
+  "Getting started" card (install the app, connect, pair, draw) shows until a tablet is paired;
+  while pairing, a note when the firewall keeps tablets out (ADR-0017).
+To do: installers (M6), macOS and Linux runs, the encoder/GPU in the window (after #12, which
+makes the host report the encoder it uses).
 
 ## The computer dials the tablet (ADR-0017, 2026-12-09)
 On the campus network the PC's firewall blocks incoming connections (silent Block rules for the
