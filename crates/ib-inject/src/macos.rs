@@ -677,18 +677,27 @@ mod tests {
                 phase,
             })
         };
-        sink.touch(&fingers(100.0, TouchPhase::Down))?;
-        sink.touch(&fingers(200.0, TouchPhase::Move))?;
-        sink.touch(&fingers(100.0, TouchPhase::Move))?;
-        sink.touch(&fingers(100.0, TouchPhase::Up))?;
+        // Frames as far apart as a finger's: AppKit merges scrolls that
+        // queue up, and the two below would add up to nothing.
+        for (spread, phase) in [
+            (100.0, TouchPhase::Down),
+            (200.0, TouchPhase::Move),
+            (100.0, TouchPhase::Move),
+            (100.0, TouchPhase::Up),
+        ] {
+            sink.touch(&fingers(spread, phase))?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         let got: Vec<String> = lines.map_while(Result::ok).collect();
         let _ = child.wait();
         println!("{got:#?}");
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got[0].starts_with("scroll ctrl+ "), "{}", got[0]);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got[0], "flags ctrl+", "Control pressed first");
+        assert!(got[1].starts_with("scroll ctrl+ "), "{}", got[1]);
         let dy = |line: &str| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap();
-        assert!(dy(&got[0]) > 0.0, "spread: zoom in");
-        assert!(dy(&got[1]) < 0.0, "pinch: zoom out");
+        assert!(dy(&got[1]) > 0.0, "spread: zoom in");
+        assert!(dy(&got[2]) < 0.0, "pinch: zoom out");
+        assert_eq!(got[3], "flags -", "the lift releases Control");
         Ok(())
     }
 
