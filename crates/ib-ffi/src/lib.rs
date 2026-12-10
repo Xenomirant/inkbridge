@@ -32,11 +32,13 @@ mod apple;
 mod client;
 mod errors;
 mod ink;
+mod log;
 mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
 pub use client::{Attempt, Client, PairedHost};
 pub use errors::InkbridgeError;
 pub use ink::{InkSegment, InkTrail};
+pub use log::{LogLevel, LogSink, set_log_sink};
 pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt};
 
 // ----- Records --------------------------------------------------------------
