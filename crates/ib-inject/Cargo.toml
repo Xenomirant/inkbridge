@@ -27,10 +27,12 @@ objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
