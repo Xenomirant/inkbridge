@@ -8,18 +8,13 @@ class EncoderNoteTest {
 
     @Test
     fun theDetailedStatusNamesAnEncoderTheCoreNames() {
-        assertEquals("$line · software encoder", EncoderNote.status(line, "software encoder", detailed = true))
-        assertEquals("$line · encoder: Enc B", EncoderNote.status(line, "encoder: Enc B", detailed = true))
-    }
-
-    @Test
-    fun theShortStatusNeverNamesTheEncoder() {
-        assertEquals(line, EncoderNote.status(line, "software encoder", detailed = false))
+        assertEquals("$line · software encoder", EncoderNote.status(line, "software encoder"))
+        assertEquals("$line · encoder: Enc B", EncoderNote.status(line, "encoder: Enc B"))
     }
 
     @Test
     fun theStatusIsUnchangedOnTheUsualEncoder() {
-        assertEquals(line, EncoderNote.status(line, null, detailed = true))
-        assertEquals(line, EncoderNote.status(line, " ", detailed = true))
+        assertEquals(line, EncoderNote.status(line, null))
+        assertEquals(line, EncoderNote.status(line, " "))
     }
 }

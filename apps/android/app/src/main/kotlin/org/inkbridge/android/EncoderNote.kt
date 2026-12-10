@@ -7,7 +7,7 @@ package org.inkbridge.android
  * Pure, so it is tested.
  */
 object EncoderNote {
-    /** The status line, with the core's [encoder] note when there is one and the line is [detailed]. */
-    fun status(line: String, encoder: String?, detailed: Boolean): String =
-        if (!detailed || encoder.isNullOrBlank()) line else "$line · $encoder"
+    /** The detailed status line, with the core's [encoder] note when there is one. */
+    fun status(line: String, encoder: String?): String =
+        if (encoder.isNullOrBlank()) line else "$line · $encoder"
 }

@@ -142,8 +142,7 @@ class PadActivity : ComponentActivity() {
                         l.fps,
                         l.bitrateMbps
                     ),
-                    l.encoder,
-                    detailed = true
+                    l.encoder
                 )
             } else {
                 "${host.name} · ${"%.1f".format(s.rttUs().toDouble() / 1000.0)} ms"
