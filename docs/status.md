@@ -96,6 +96,7 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   zooms the whole screen instead. Control is pressed and released as a key around the pinch's
   scrolls (2026-12-10): with only each scroll flagged, Inkscape took Control as held after a pinch
   from the iPad and zoomed on every later two-finger scroll, until Control was pressed on the Mac.
+  Checked live the same day with the iPad on USB: after a pinch in Inkscape, two fingers scroll again.
 - **Capture:** ScreenCaptureKit (`ib-capture/src/macos.rs`), main display only. CPU frames (BGRA) for
   the software encoder, GPU pixel buffers (NV12) for VideoToolbox. The system scales frames to the
   encoder's size.
