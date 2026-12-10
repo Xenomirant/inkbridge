@@ -726,22 +726,21 @@ impl Session {
 pub(crate) async fn dial_network(
     offer: &PairingOffer,
     identity: Identity,
+    adb_reverse: Option<std::net::SocketAddr>,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let endpoint = ClientEndpoint::new(identity).map_err(InkbridgeError::connection)?;
     let mut tried = Vec::new();
     // A USB cable with `adb reverse` (the host's --adb option) brings the
-    // computer to this tablet's own loopback, over TCP only. Nothing
-    // listening there is refused at once.
-    if let Some(port) = offer.addrs.first().map(std::net::SocketAddr::port) {
-        let adb = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-        if let Ok(Ok(c)) = tokio::time::timeout(
+    // computer to `adb_reverse`, this tablet's own loopback, over TCP only.
+    // Nothing listening there is refused at once.
+    if let Some(adb) = adb_reverse
+        && let Ok(Ok(c)) = tokio::time::timeout(
             Duration::from_secs(2),
             endpoint.connect_tcp(adb, offer.fingerprint),
         )
         .await
-        {
-            return Ok((KeepAlive::Client(endpoint), c));
-        }
+    {
+        return Ok((KeepAlive::Client(endpoint), c));
     }
     for addr in &offer.addrs {
         // QUIC, or TCP where UDP doesn't get through.

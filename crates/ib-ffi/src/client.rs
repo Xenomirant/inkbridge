@@ -77,6 +77,20 @@ impl UsbLink {
             Self::None
         }
     }
+
+    /// Where `adb reverse` (the computer's Advanced option) would bring
+    /// the computer: this tablet's own loopback, at the computer's port.
+    /// Not on an iPad, whose own cable listener is there ([`crate::listen_usbmux`]):
+    /// dialling it would end that wait with a handshake between two clients.
+    fn adb_reverse(self, offer: &PairingOffer) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Usbmux => None,
+            Self::Tethering | Self::None => offer
+                .addrs
+                .first()
+                .map(|a| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, a.port()))),
+        }
+    }
 }
 
 /// A USB link that can carry a session now.
@@ -761,7 +775,7 @@ impl Client {
         let show_code = stop.filter(|_| take_over);
         let won = runtime.block_on(async {
             let network = first_ok(
-                crate::dial_network(&offer, identity.clone()),
+                crate::dial_network(&offer, identity.clone(), self.link.adb_reverse(&offer)),
                 crate::listen_network(&identity, offer.fingerprint, wait, show_code),
             );
             let cable = self.listen_cable(cable, &identity, offer.fingerprint, wait);
@@ -1366,6 +1380,23 @@ mod tests {
         }
         .to_uri();
         (code, tcp, udp)
+    }
+
+    /// `adb reverse` brings the computer to the tablet's own loopback, at
+    /// the computer's port. On an iPad that is where its own cable listener
+    /// waits for the computer (`usbmuxd` delivers there): dialling it ended
+    /// that wait, so a reconnect never heard the computer on the cable.
+    #[test]
+    fn an_ipad_never_dials_its_own_cable_port() {
+        let offer = PairingOffer {
+            addrs: vec!["10.0.0.2:27840".parse().unwrap()],
+            fingerprint: Identity::generate().unwrap().fingerprint(),
+            secret: PairingSecret::random(),
+        };
+        assert_eq!(UsbLink::Usbmux.adb_reverse(&offer), None);
+        let loopback = Some("127.0.0.1:27840".parse().unwrap());
+        assert_eq!(UsbLink::Tethering.adb_reverse(&offer), loopback);
+        assert_eq!(UsbLink::None.adb_reverse(&offer), loopback);
     }
 
     /// Cancel on the connecting screen: the call returns at once, also
