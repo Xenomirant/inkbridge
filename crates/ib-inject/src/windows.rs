@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::primary::PrimaryTouch;
 use crate::tracker::{PenTracker, Step, inject_steps};
 use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 use ib_protocol::TouchPhase;
@@ -79,6 +80,8 @@ pub struct WindowsPenSink {
     last_point: POINT,
     /// Synthetic touch device, created on first use.
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
+    /// Which touch contact carries `POINTER_FLAG_PRIMARY`.
+    primary: PrimaryTouch,
     /// Wheel units not sent yet (apps without high-resolution support act
     /// on whole notches; the remainder carries over).
     wheel_rest: (f64, f64),
@@ -210,6 +213,7 @@ impl WindowsPenSink {
             tracker: PenTracker::new(),
             last_point: POINT::default(),
             touch_device: None,
+            primary: PrimaryTouch::default(),
             wheel_rest: (0.0, 0.0),
             origin: (0.0, 0.0),
             last_emit: None,
@@ -447,11 +451,14 @@ impl PointerSink for WindowsPenSink {
             self.touch_device = Some(d);
             d
         };
+        let frame = &frame[..frame.len().min(MAX_TOUCHES as usize)];
+        // The primary contact keeps the flag for its whole life, as on a
+        // real touchscreen (not whichever finger comes first in a frame).
+        let primary = self.primary.frame(frame);
         let infos: Vec<POINTER_TYPE_INFO> = frame
             .iter()
-            .take(MAX_TOUCHES as usize)
-            .enumerate()
-            .map(|(i, t)| {
+            .zip(primary)
+            .map(|(t, primary)| {
                 let flags = match t.phase {
                     TouchPhase::Down => {
                         POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
@@ -462,7 +469,7 @@ impl PointerSink for WindowsPenSink {
                     TouchPhase::Up => POINTER_FLAG_UP,
                     TouchPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
                 };
-                let flags = if i == 0 {
+                let flags = if primary {
                     flags | POINTER_FLAG_PRIMARY
                 } else {
                     flags

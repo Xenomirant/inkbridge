@@ -165,6 +165,19 @@ mod tests {
     }
 
     #[test]
+    fn encoder_round_trips() {
+        for (software, first_choice) in [(true, false), (false, true), (false, false)] {
+            let msg = ControlMessage::Encoder {
+                name: "Encoder ✓".into(),
+                software,
+                first_choice,
+            };
+            let bytes = encode(&msg).unwrap();
+            assert_eq!(decode::<ControlMessage>(&bytes).unwrap(), msg);
+        }
+    }
+
+    #[test]
     fn pen_elsewhere_round_trips() {
         for elsewhere in [true, false] {
             let msg = ControlMessage::PenElsewhere { elsewhere };
@@ -202,6 +215,15 @@ mod tests {
             encode(&ControlMessage::PenElsewhere { elsewhere: true }).unwrap(),
             [26, 1],
             "protocol 0.7 adds PenElsewhere after the messages of 0.6"
+        );
+        assert_eq!(
+            tag(&ControlMessage::Encoder {
+                name: String::new(),
+                software: true,
+                first_choice: false,
+            }),
+            28,
+            "protocol 0.9 adds Encoder after Addresses"
         );
     }
 

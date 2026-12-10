@@ -30,6 +30,19 @@ object StylusMapper {
     fun stylusIndex(ev: MotionEvent): Int = (0 until ev.pointerCount).firstOrNull { isStylus(ev, it) } ?: -1
 
     /**
+     * The pen's contact in a touch event with the stylus at pointer [stylus], from its [action] and
+     * [actionIndex]; null for events that aren't the pen's. Beside a finger the pen lands and lifts
+     * as ACTION_POINTER_DOWN and ACTION_POINTER_UP; a finger coming or going leaves it down.
+     */
+    fun contact(action: Int, actionIndex: Int, stylus: Int): PenContact? = when (action) {
+        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_DOWN -> PenContact.CONTACT
+        MotionEvent.ACTION_UP -> PenContact.HOVER
+        MotionEvent.ACTION_POINTER_UP -> if (actionIndex == stylus) PenContact.HOVER else PenContact.CONTACT
+        MotionEvent.ACTION_CANCEL -> PenContact.OUT_OF_RANGE
+        else -> null
+    }
+
+    /**
      * All pen events carried by [ev] for pointer [index], in view pixels:
      * the historical (batched) ones first, then the current one. Keeps the
      * pen's full hardware sample rate instead of one sample per frame. The

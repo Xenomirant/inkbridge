@@ -52,6 +52,9 @@ class PadActivity : ComponentActivity() {
     private var keysChip: TextView? = null
     private var extraKeys: android.view.View? = null
 
+    /** One-finger touch; shown only when the computer takes real touch. */
+    private var touchChip: TextView? = null
+
     /** Opens the display menu; shown only when the computer has several. */
     private var screens: TextView? = null
 
@@ -126,20 +129,24 @@ class PadActivity : ComponentActivity() {
             val host = s.host()
             screens?.visibility = if (s.displays().size > 1) android.view.View.VISIBLE else android.view.View.GONE
             keysChip?.visibility = if (s.keyboardAvailable()) android.view.View.VISIBLE else android.view.View.GONE
+            touchChip?.visibility = if (s.nativeTouch()) android.view.View.VISIBLE else android.view.View.GONE
             if (s.keyboardAvailable()) keyboard.applyNames(s.keyNames())
             pad.onHostRegion(host.regionX, host.regionY, host.regionWidth, host.regionHeight)
             val link = if (host.usb) "USB" else "Wi-Fi"
+            val l = s.latency()
             val full = if (s.hasVideo()) {
-                val l = s.latency()
-                "%s · %s · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps · %.1f Mbit/s".format(
-                    host.name,
-                    link,
-                    l.totalMs,
-                    l.totalP95Ms,
-                    l.encodeMs,
-                    l.networkMs,
-                    l.fps,
-                    l.bitrateMbps
+                EncoderNote.status(
+                    "%s · %s · screen %.0f ms (p95 %.0f) · encode %.0f · net %.0f · %.0f fps · %.1f Mbit/s".format(
+                        host.name,
+                        link,
+                        l.totalMs,
+                        l.totalP95Ms,
+                        l.encodeMs,
+                        l.networkMs,
+                        l.fps,
+                        l.bitrateMbps
+                    ),
+                    l.encoder
                 )
             } else {
                 "${host.name} · ${"%.1f".format(s.rttUs().toDouble() / 1000.0)} ms"
@@ -148,7 +155,7 @@ class PadActivity : ComponentActivity() {
             val problem = decoder?.problem
             val line = when {
                 detailed || !s.hasVideo() -> full
-                else -> "%s · %s · %.0f ms".format(host.name, link, s.latency().totalMs)
+                else -> "%s · %s · %.0f ms".format(host.name, link, l.totalMs)
             }
             status(
                 if (problem != null) "${host.name} · $problem" else PenElsewhere.status(line, s.penElsewhere()),
@@ -196,13 +203,7 @@ class PadActivity : ComponentActivity() {
         pad.inkLayer = ink
         info = Ui.label(this, "", 12f, Ui.TEXT).apply { setPadding(dp(10f), dp(5f), dp(10f), dp(5f)) }
         val clear = Ui.chip(this, "Clear") { pad.clearInk() }
-        // Local ink over the picture: the short grey trail behind the pen tip.
-        val inkChip = Ui.chip(this, "Ink") { chip ->
-            val on = !client.inkPreview()
-            runCatching { client.setInkPreview(on) }
-            ink?.setEnabled(on)
-            Ui.setChecked(chip, on)
-        }.apply { Ui.setChecked(this, client.inkPreview()) }
+        val (inkChip, fingerChip) = switchChips(client, ink)
         // Zoomable view: "View" switches two-finger gestures to moving and
         // zooming the tablet's view of the desktop; "Fit" shows it all.
         val view = Ui.chip(this, "View") { chip ->
@@ -222,7 +223,7 @@ class PadActivity : ComponentActivity() {
             .apply { visibility = android.view.View.GONE }
         keysChip = typing
         val tools = if (screen != null) {
-            Ui.glassBar(this, inkChip, view, fit, choose, typing)
+            Ui.glassBar(this, inkChip, fingerChip, view, fit, choose, typing)
         } else {
             Ui.glassBar(this, clear, typing)
         }
@@ -251,6 +252,32 @@ class PadActivity : ComponentActivity() {
         SessionHolder.session = null
         keeper.stop()
         finish()
+    }
+
+    /** The "Ink" and "Touch" switches, kept by the core's client. */
+    private fun switchChips(client: org.inkbridge.core.Client, ink: InkLayer?): Pair<TextView, TextView> {
+        // Local ink over the picture: the short grey trail behind the pen tip.
+        val inkChip = Ui.chip(this, "Ink") { chip ->
+            val on = !client.inkPreview()
+            runCatching { client.setInkPreview(on) }
+            ink?.setEnabled(on)
+            Ui.setChecked(chip, on)
+        }.apply { Ui.setChecked(this, client.inkPreview()) }
+        // One-finger touch while no pen is near, where the computer takes
+        // real touch (otherwise the ticker keeps the chip hidden).
+        pad.fingerTouch = client.fingerTouch()
+        val fingerChip = Ui.chip(this, "Touch") { chip ->
+            runCatching { client.setFingerTouch(!client.fingerTouch()) }
+            // What was saved: unchanged if saving failed.
+            val on = client.fingerTouch()
+            pad.fingerTouch = on
+            Ui.setChecked(chip, on)
+        }.apply {
+            Ui.setChecked(this, client.fingerTouch())
+            visibility = android.view.View.GONE
+        }
+        touchChip = fingerChip
+        return inkChip to fingerChip
     }
 
     /** The pad under the picture and the ink, with the bars over them. */

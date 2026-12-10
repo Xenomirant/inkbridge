@@ -160,6 +160,10 @@ pub struct LatencyReport {
     pub rtt_ms: f32,
     /// Bitrate the tablet currently asks for (adaptive), Mbit/s.
     pub bitrate_mbps: f32,
+    /// The computer's video encoder, for the stats line, when it is a
+    /// fallback: "software encoder" or "encoder: <name>". `None` for the
+    /// intended encoder and with computers before protocol 0.9.
+    pub encoder: Option<String>,
 }
 
 /// Clock sync and per-stage latency statistics for one session.
@@ -171,6 +175,8 @@ struct Telemetry {
     network: ib_clock::LatencyStats,
     total: ib_clock::LatencyStats,
     presented: std::collections::VecDeque<u64>,
+    /// What [`LatencyReport::encoder`] says ([`encoder_note`]).
+    encoder: Option<String>,
 }
 
 impl Default for Telemetry {
@@ -182,6 +188,7 @@ impl Default for Telemetry {
             network: ib_clock::LatencyStats::default(),
             total: ib_clock::LatencyStats::default(),
             presented: std::collections::VecDeque::new(),
+            encoder: None,
         }
     }
 }
@@ -224,7 +231,25 @@ impl Telemetry {
             fps: self.presented.len() as f32,
             rtt_ms: self.sync.min_rtt_us().map_or(0.0, |us| us as f32 / 1000.0),
             bitrate_mbps: self.rate.target_kbps() as f32 / 1000.0,
+            encoder: self.encoder.clone(),
         }
+    }
+}
+
+/// The stats line's note on the computer's video encoder (protocol 0.9
+/// `Encoder`): `None` for the intended encoder, including a CPU encoder
+/// the user chose; otherwise the fallback, which explains a smaller
+/// picture or a lower frame rate.
+fn encoder_note(name: &str, software: bool, first_choice: bool) -> Option<String> {
+    let name = name.trim();
+    if first_choice {
+        None
+    } else if software {
+        Some("software encoder".into())
+    } else if name.is_empty() {
+        Some("another hardware encoder".into())
+    } else {
+        Some(format!("encoder: {name}"))
     }
 }
 
@@ -394,8 +419,8 @@ pub struct Session {
     /// Whether the computer types what the tablet sends (protocol 0.3).
     keyboard: Arc<AtomicBool>,
     key_names: Arc<Mutex<KeyNames>>,
-    /// Whether two-finger gestures go to the computer as plain touch
-    /// (protocol 0.5 `TouchGestures`).
+    /// Whether fingers go to the computer as plain touch (protocol 0.5
+    /// `TouchGestures`).
     native_touch: Arc<AtomicBool>,
     /// Whether the computer's pen is on another tablet (protocol 0.7
     /// `PenElsewhere`).
@@ -470,6 +495,14 @@ impl Session {
     /// Whether the computer can type for the tablet (show a keyboard).
     pub fn keyboard_available(&self) -> bool {
         self.keyboard.load(Ordering::Acquire)
+    }
+
+    /// Whether the computer injects real touch and the tablet shows its
+    /// picture (protocol 0.5 `TouchGestures`): fingers can touch it
+    /// directly, so the app shows the finger-touch switch. May change
+    /// during the session.
+    pub fn native_touch(&self) -> bool {
+        self.native_touch.load(Ordering::Acquire)
     }
 
     /// What the computer calls its modifier keys.
@@ -1007,11 +1040,6 @@ impl Session {
         self.taken_over.lock().is_ok_and(|g| g.is_some())
     }
 
-    /// Whether the computer takes two-finger gestures as plain touch.
-    pub(crate) fn native_touch(&self) -> bool {
-        self.native_touch.load(Ordering::Acquire)
-    }
-
     /// Runs `task` on the session's runtime (timers of the input code).
     pub(crate) fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
         self.runtime.spawn(task);
@@ -1245,6 +1273,22 @@ struct HostState {
 }
 
 impl HostState {
+    /// The state before any message from the computer, with the region
+    /// from its hello.
+    fn new(initial_region: ib_protocol::Region, closed: Arc<AtomicBool>) -> Self {
+        Self {
+            region: Arc::new(Mutex::new(initial_region)),
+            telemetry: Arc::new(Mutex::new(Telemetry::default())),
+            displays: Arc::new(Mutex::new(DisplayChoice::default())),
+            keyboard: Arc::new(AtomicBool::new(false)),
+            key_names: Arc::new(Mutex::new(KeyNames::default())),
+            native_touch: Arc::new(AtomicBool::new(false)),
+            pen_elsewhere: Arc::new(AtomicBool::new(false)),
+            taken_over: Arc::new(Mutex::new(None)),
+            closed,
+        }
+    }
+
     /// Takes in one message from the computer.
     fn apply(&self, msg: ControlMessage) {
         match msg {
@@ -1256,6 +1300,15 @@ impl HostState {
             }
             ControlMessage::PenElsewhere { elsewhere } => {
                 self.pen_elsewhere.store(elsewhere, Ordering::Release);
+            }
+            ControlMessage::Encoder {
+                name,
+                software,
+                first_choice,
+            } => {
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.encoder = encoder_note(&name, software, first_choice);
+                }
             }
             ControlMessage::TakenOver { by } => {
                 if let Ok(mut g) = self.taken_over.lock() {
@@ -1337,17 +1390,7 @@ fn spawn_session_tasks(
         closed_writer.store(true, Ordering::Release);
     });
 
-    let state = HostState {
-        region: Arc::new(Mutex::new(initial_region)),
-        telemetry: Arc::new(Mutex::new(Telemetry::default())),
-        displays: Arc::new(Mutex::new(DisplayChoice::default())),
-        keyboard: Arc::new(AtomicBool::new(false)),
-        key_names: Arc::new(Mutex::new(KeyNames::default())),
-        native_touch: Arc::new(AtomicBool::new(false)),
-        pen_elsewhere: Arc::new(AtomicBool::new(false)),
-        taken_over: Arc::new(Mutex::new(None)),
-        closed: closed.clone(),
-    };
+    let state = HostState::new(initial_region, closed.clone());
     let reader = state.clone();
     let conn = connection.clone();
     runtime.spawn(async move {
@@ -1488,6 +1531,60 @@ mod tests {
         assert_eq!(notice(" ", "Studio"), "Another tablet is using Studio now.");
         assert_eq!(tablet_or_another("  "), "another tablet");
         assert_eq!(tablet_or_another("Pad"), "Pad");
+    }
+
+    /// The stats line names the encoder only for a fallback, software or
+    /// hardware; the user's choice, even the CPU, is not one.
+    #[test]
+    fn the_encoder_is_named_only_when_it_is_not_the_first_choice() {
+        assert_eq!(encoder_note("Enc A", false, true), None);
+        assert_eq!(
+            encoder_note("CPU (openh264)", true, true),
+            None,
+            "the CPU the user chose is no fall back"
+        );
+        assert_eq!(
+            encoder_note("openh264", true, false).as_deref(),
+            Some("software encoder")
+        );
+        assert_eq!(
+            encoder_note("Enc B", false, false).as_deref(),
+            Some("encoder: Enc B")
+        );
+        assert_eq!(
+            encoder_note(" ", false, false).as_deref(),
+            Some("another hardware encoder")
+        );
+    }
+
+    /// The report carries the last encoder the computer named: none at
+    /// first (and with computers before 0.9), then each change.
+    #[test]
+    fn the_report_follows_the_computers_encoder() {
+        let region = ib_protocol::Region {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let state = HostState::new(region, Arc::new(AtomicBool::new(false)));
+        let encoder = |state: &HostState| state.telemetry.lock().unwrap().report().encoder;
+        assert_eq!(encoder(&state), None);
+        let tell = |name: &str, software, first_choice| {
+            state.apply(ControlMessage::Encoder {
+                name: name.into(),
+                software,
+                first_choice,
+            });
+        };
+        tell("Enc A", false, true);
+        assert_eq!(encoder(&state), None);
+        tell("openh264", true, false);
+        assert_eq!(encoder(&state).as_deref(), Some("software encoder"));
+        tell("Enc B", false, false);
+        assert_eq!(encoder(&state).as_deref(), Some("encoder: Enc B"));
+        tell("Enc A", false, true);
+        assert_eq!(encoder(&state), None, "back on the first choice");
     }
 
     #[test]

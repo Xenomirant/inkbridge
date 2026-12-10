@@ -3,7 +3,8 @@ import XCTest
 
 final class PadLineTests: XCTestCase {
     private let latency = LatencyReport(
-        encodeMs: 4.4, networkMs: 2.6, totalMs: 17.6, totalP95Ms: 24.2, fps: 59.9, rttMs: 3, bitrateMbps: 20
+        encodeMs: 4.4, networkMs: 2.6, totalMs: 17.6, totalP95Ms: 24.2, fps: 59.9, rttMs: 3, bitrateMbps: 20,
+        encoder: nil
     )
 
     func testShortStatusHasLinkAndLatency() {
@@ -18,6 +19,18 @@ final class PadLineTests: XCTestCase {
             PadLine.status(host: "Studio", usb: true, latency: latency, detailed: true),
             "Studio · USB · screen 18 ms (p95 24) · encode 4 · net 3 · 60 fps"
         )
+    }
+
+    func testTheDetailedStatusNamesAnEncoderTheCoreNames() {
+        var software = latency
+        software.encoder = "software encoder"
+        XCTAssertEqual(PadLine.status(host: "Studio", usb: false, latency: software, detailed: false),
+                       "Studio · Wi-Fi · 18 ms", "the short status never names the encoder")
+        XCTAssertEqual(
+            PadLine.status(host: "Studio", usb: true, latency: software, detailed: true),
+            "Studio · USB · screen 18 ms (p95 24) · encode 4 · net 3 · 60 fps · software encoder"
+        )
+        XCTAssertEqual(PadLine.status("Studio · USB · 18 ms", encoder: " "), "Studio · USB · 18 ms")
     }
 
     func testPenOnlyStatusHasTheRoundTrip() {

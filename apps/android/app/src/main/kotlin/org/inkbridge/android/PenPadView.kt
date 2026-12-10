@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
 import androidx.input.motionprediction.MotionEventPredictor
@@ -54,6 +55,16 @@ class PenPadView(context: Context, private val session: Session) : View(context)
 
     /** Pen and fingers, handled by the core like on every client. */
     private val input = PenInput(session)
+
+    /**
+     * One-finger touch (the "Touch" chip): where the computer takes real
+     * touch, a finger touches it directly while no pen is near.
+     */
+    var fingerTouch = true
+        set(v) {
+            field = v
+            input.setFingerTouch(v)
+        }
 
     /** Called whenever the active (letterboxed) area moves or resizes. */
     var onAreaChanged: ((RectF) -> Unit)? = null
@@ -230,18 +241,21 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         val i = StylusMapper.stylusIndex(ev)
         if (i < 0) return onFingers(ev)
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+        val action = ev.actionMasked
+        val contact = StylusMapper.contact(action, ev.actionIndex, i) ?: return true
+        val landed = action == MotionEvent.ACTION_DOWN ||
+            (action == MotionEvent.ACTION_POINTER_DOWN && ev.actionIndex == i)
+        if (landed) {
             onPenDown?.invoke()
             requestUnbufferedDispatch(ev) // full sample rate, no 60 Hz batching
         }
-        val contact = when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> PenContact.CONTACT
-            MotionEvent.ACTION_UP -> PenContact.HOVER
-            MotionEvent.ACTION_CANCEL -> PenContact.OUT_OF_RANGE
-            else -> return true
-        }
         // The core cancels any finger gesture when the pen touches.
         input.pen(StylusMapper.samples(ev, i, contact))
+        // Lifted: a pen with hover reports it within the core's grace; one
+        // without hover reports nothing more and is away after the grace.
+        val lifted = action == MotionEvent.ACTION_UP ||
+            (action == MotionEvent.ACTION_POINTER_UP && ev.actionIndex == i)
+        if (lifted) input.penAway()
         if (inkLayer != null) predictor.record(ev)
         drawLocal(ev, i, contact)
         drawPrediction(ev, i, contact)
@@ -250,9 +264,11 @@ class PenPadView(context: Context, private val session: Session) : View(context)
     }
 
     /**
-     * Fingers, handed to the core: two fingers reach the computer as real
-     * touch where it has it (it pans, zooms and rotates), otherwise as a
-     * scroll or a pinch. A single finger or a resting palm does nothing.
+     * Fingers, handed to the core: where the computer has real touch and no
+     * pen was near for a second, every finger touches it directly;
+     * otherwise two fingers reach it as real touch where it has it (it pans,
+     * zooms and rotates), or as a scroll or a pinch. Then a single finger or
+     * a resting palm does nothing.
      */
     private fun onFingers(ev: MotionEvent): Boolean {
         if (viewMode) return onViewFingers(ev)
@@ -269,12 +285,24 @@ class PenPadView(context: Context, private val session: Session) : View(context)
         } else {
             -1
         }
+        // A rejected palm leaves with FLAG_CANCELED (Android 13+): that
+        // finger is cancelled, not lifted, so it never clicks.
+        if (leaving >= 0 && ev.getToolType(leaving) == MotionEvent.TOOL_TYPE_FINGER && cancelled(ev)) {
+            input.fingerCancelled(ev.getPointerId(leaving).toUInt(), t)
+        }
         val touching = (0 until ev.pointerCount)
             .filter { ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER && it != leaving }
             .map { RawFinger(ev.getPointerId(it).toUInt(), ev.getX(it), ev.getY(it)) }
         input.fingers(touching, t)
+        // A direct touch drags on the computer's screen: no 60 Hz batching.
+        // A palm resting while writing keeps it, so it doesn't crowd the pen.
+        if (action == MotionEvent.ACTION_DOWN && input.touchingDirectly()) requestUnbufferedDispatch(ev)
         return true
     }
+
+    /** The OS cancelled the pointer going up (reported on Android 13 and later). */
+    private fun cancelled(ev: MotionEvent): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        (ev.flags and MotionEvent.FLAG_CANCELED) != 0
 
     private fun nowUs(): ULong = (android.os.SystemClock.uptimeMillis() * 1000).toULong()
 
