@@ -857,6 +857,12 @@ A test app on macOS 27.2 without the permission (2026-12-10): a display chosen i
 captured (21 frames, none black), and the same choice started two later captures, also with the
 picker made inactive. The permission stayed off, and no prompt came.
 
+Checked live in the app with the TB331FC on adb (2026-12-10): the host waited for "Built-in
+display", the picture started within a second of the choice, and the tablet's reconnect reused the
+choice with no picker. Not checked yet: whether the picker offers the extra screen, and the iPad.
+The app now opens its window when opened by hand. Only the login item (`--at-login`) keeps it in
+the menu bar.
+
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
   Wintun", "PANGP Virtual Ethernet Adapter", "... AnyConnect ..."). One renamed to a generic name
