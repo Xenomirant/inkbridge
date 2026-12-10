@@ -495,14 +495,23 @@ pub async fn serve(endpoint: &Endpoint) -> Result<Server, ServeError> {
                 }
                 // The next instance before handing this one over, so a
                 // client never finds no pipe.
-                let next = match ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&name)
-                {
-                    Ok(next) => next,
-                    Err(e) => {
-                        tracing::warn!("control endpoint stopped: {e}");
-                        return;
+                // Never give up here: a host without its endpoint looks
+                // stopped, and the next one to start would take its extra
+                // screen for a leftover. The client waits meanwhile.
+                let mut wait = Duration::from_millis(50);
+                let next = loop {
+                    match ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(&name)
+                    {
+                        Ok(next) => break next,
+                        Err(e) => {
+                            if wait == Duration::from_millis(50) {
+                                tracing::warn!("control endpoint: {e}; trying again");
+                            }
+                            tokio::time::sleep(wait).await;
+                            wait = (wait * 2).min(Duration::from_secs(1));
+                        }
                     }
                 };
                 let connected = std::mem::replace(&mut pipe, next);
