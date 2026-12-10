@@ -74,8 +74,10 @@ fn bind_udp_as_is(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 
 /// Binds UDP on `addr` and, with `bind_tcp`, TCP on the same port. A
 /// port the OS chose (`addr` has port 0) whose TCP side is taken is given
-/// up for another, so the fallback listens wherever QUIC does. A port
-/// asked for is kept: without TCP if TCP can't have it.
+/// up for another, so the fallback listens wherever QUIC does. Taken also
+/// means reserved: Windows keeps ranges of TCP ports for Hyper-V and NAT,
+/// free for UDP, and refuses them with "access denied". A port asked for
+/// is kept: without TCP if TCP can't have it.
 fn bind_both<T>(
     addr: SocketAddr,
     mut bind_tcp: impl FnMut(SocketAddr) -> Result<T, TransportError>,
@@ -89,10 +91,13 @@ fn bind_both<T>(
             Ok(tcp) => return Ok((udp, Some(tcp))),
             Err(TransportError::Io(e))
                 if addr.port() == 0
-                    && e.kind() == std::io::ErrorKind::AddrInUse
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    )
                     && given_up.len() + 1 < BIND_ATTEMPTS =>
             {
-                tracing::debug!("TCP port {port} taken, trying another port");
+                tracing::debug!("TCP port {port} unavailable ({e}), trying another port");
                 given_up.push(udp);
             }
             Err(e) => {
@@ -892,6 +897,26 @@ mod tests {
         assert!(tried[0] != tried[1] && tried[1] != tried[2] && tried[0] != tried[2]);
         assert_eq!(tcp.unwrap().port(), udp.local_addr().unwrap().port());
         assert_eq!(tried[2], udp.local_addr().unwrap().port());
+    }
+
+    /// Windows refuses a TCP port in a reserved range (Hyper-V, NAT) with
+    /// "access denied" while UDP has it: on port 0 another port is tried,
+    /// as for one in use. Six TCP tests failed at once on a CI runner
+    /// without this.
+    #[test]
+    fn a_reserved_tcp_port_is_given_up_too() {
+        let mut tried = 0;
+        let (udp, tcp) = bind_both("127.0.0.1:0".parse().unwrap(), |at| {
+            tried += 1;
+            if tried == 1 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            } else {
+                Ok(at)
+            }
+        })
+        .unwrap();
+        assert_eq!(tried, 2);
+        assert_eq!(tcp.unwrap().port(), udp.local_addr().unwrap().port());
     }
 
     /// A port asked for stays the host's port even when TCP can't have it,
