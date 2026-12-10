@@ -291,10 +291,13 @@ Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:
   session.
 - Apple Pencil: coalesced touches, pressure, tilt from altitude/azimuth (`pencilTilt`), Pencil
   Pro roll, hover. Two-finger scroll, pinch frames, the display menu, keyboard with the key row.
-- USB: the host dials the app through `usbmuxd` (`ib-host/src/usbmux.rs`); not yet tried with
-  the app.
-- To check: the pen on the Mac, USB, first-connection delay (iPadOS asks for local-network access
-  on the first connection), rotation.
+- USB: the host dials the app through `usbmuxd` (`ib-host/src/usbmux.rs`). Checked with the Mac
+  host on 2026-12-10, also through a USB-C hub that drives a monitor: the session started 1 s after
+  the host did, and the Pencil drew with pressure, beside the TB331FC on adb (two real tablets at
+  once). Reconnecting after a dropped session stalled; see "The iPad on USB after a dropped
+  session" below.
+- To check: first-connection delay (iPadOS asks for local-network access on the first
+  connection), rotation.
 - Unit tests: `apps/ios/InkbridgeTests` (an XcodeGen target) cover the app's pure parts (the home
   and pad texts, pressure, ink width, what typed text becomes). `apps/ios/test.sh` runs them in an
   iPad simulator, locally and in CI.
@@ -788,6 +791,46 @@ never sent a choice of the display already shown. A new session worked.
   freeze the picture.
 - Tried live 2026-12-09 (HP OMEN Slim 16, Samsung SM-X610): six display switches, the picture back
   each time in 0.5-0.7 s.
+
+## The iPad on USB after a dropped session (Mac, 2026-12-10)
+Seen with the iPad and the TB331FC on one Mac host: after the iPad's session dropped, the iPad
+showed a black pad for 10 minutes before the host dialled it again, and later it didn't connect at
+all while the host held three relays to it with no session. The host dials an iPad only once the
+relays of its last dial have closed, and two things kept them open:
+- A relay waited for both sides to close. A suspended iPad keeps its side open, so the relay
+  outlived the host's side. Now the host's side ends it (`usbmux::Stream::relay`, over owned halves of
+  each socket, without a lock); the host always closes in the end, also after the iPad has.
+- The host's TCP listener kept the connections of a session that arrived only in part until another
+  connection came in. Now the first one lets them go after the handshake time (5 s) and records "the
+  tablet opened only part of a session" for the relay (`tcp::accept_loop`).
+
+Also, the reason for a failed handshake was never found on macOS and Linux: the listener on `[::]`
+recorded it under the relay's IPv4-mapped address, and the relay asked with plain IPv4, so "The
+iPad … on USB is waiting for another computer" never appeared. One key now (`Failures::key`).
+Tests: `a_relay_ends_when_the_host_closes_its_side`, `the_host_lets_go_of_part_of_a_session`,
+`the_host_says_why_on_a_dual_stack_listener_too`; each failed before its fix.
+
+With the host fixed it dialled again every 5 s, and the iPad, in front and unlocked, still didn't
+answer for 90 s. The client core's log on the iPad (ADR-0019, new) showed why, in a reproduction
+(the host restarted while the iPad was in session):
+- Each reconnect first dialled `127.0.0.1` at the computer's port, meant for `adb reverse` on
+  Android. On an iPad that is its own cable listener: two TLS clients met ("got ClientHello when
+  expecting ServerHello") and the cable's wait ended at once, so the iPad came back only if the
+  network reached the computer. Now only Android and desktop builds try loopback
+  (`UsbLink::adb_reverse`).
+- A dropped session's reconnect listened on the cable only for the pad's loop interval (1.5 s),
+  while its network dials took about 6 s, so the cable refused the computer most of the time. It
+  now listens for the whole attempt, as long as a tap's (`CONNECT_WAIT`, 8 s).
+
+Checked live on 2026-12-10 (Mac host, iPad on `usbmuxd`, TB331FC on adb): with the host restarted
+while the iPad was in session, the iPad was back on the cable 1 s after the host started, on its
+first dial. Tests: `an_ipad_never_dials_its_own_cable_port`,
+`a_dropped_session_comes_back_over_the_cable_while_the_network_is_silent`.
+
+Follow-up: the home screen's cable wait (`Client::wait_usb`) listens for one paired computer at a
+time, taking turns every 2 s. With two computers paired, every other turn refuses the one on the
+cable ("The iPad … is waiting for another computer"), which delays a connection by up to 2 s per
+other computer. It could accept any paired computer on the cable.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

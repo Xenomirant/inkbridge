@@ -1300,8 +1300,25 @@ mod tests {
     /// host remembers why, for the relay's address, and tells it once.
     #[tokio::test]
     async fn the_host_says_why_a_relayed_tablet_refused_it() {
-        let (host, _host_id, _client, client_id) = pair();
-        let host_addr = host.tcp_addr().expect("TCP listening");
+        says_why_a_relayed_tablet_refused_it("127.0.0.1:0").await;
+    }
+
+    /// A host on `[::]` (macOS and Linux) sees the relay's IPv4 address
+    /// mapped into IPv6; the relay asks with the address it knows.
+    #[tokio::test]
+    async fn the_host_says_why_on_a_dual_stack_listener_too() {
+        says_why_a_relayed_tablet_refused_it("[::]:0").await;
+    }
+
+    async fn says_why_a_relayed_tablet_refused_it(bind: &str) {
+        let client_id = Identity::generate().unwrap();
+        let host =
+            HostEndpoint::bind(&Identity::generate().unwrap(), bind.parse().unwrap()).unwrap();
+        // Where the relays dial it (`ib_host::links::UsbmuxLink`).
+        let host_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            host.tcp_addr().expect("TCP listening").port(),
+        ));
         let other_computer = Identity::generate().unwrap();
         let tablet = UsbmuxListener::bind(
             &client_id,
@@ -1331,6 +1348,50 @@ mod tests {
             Some(crate::HandshakeFailure::CertificateRefused)
         );
         assert_eq!(host.tcp_handshake_failure(relay_addr), None, "told once");
+    }
+
+    /// An iPad that stops part-way through a session's connections (its
+    /// app suspended or the attempt cancelled) leaves the host holding the
+    /// ones that arrived. The host lets them go after the handshake time,
+    /// so their relays end and the iPad can be dialled again, and says why.
+    #[tokio::test]
+    async fn the_host_lets_go_of_part_of_a_session() {
+        let (host, host_id, _client, client_id) = pair();
+        let host_addr = host.tcp_addr().expect("TCP listening");
+        let tablet = UsbmuxListener::bind(
+            &client_id,
+            "127.0.0.1:0".parse().unwrap(),
+            host_id.fingerprint(),
+        )
+        .unwrap();
+        let tablet_addr = tablet.local_addr().unwrap();
+        let waiting = tokio::spawn(async move { tablet.accept().await.is_err() });
+        // Only the control connection is relayed.
+        let to_tablet = within(tokio::net::TcpStream::connect(tablet_addr))
+            .await
+            .unwrap();
+        let to_host = within(tokio::net::TcpStream::connect(host_addr))
+            .await
+            .unwrap();
+        let relay_addr = to_host.local_addr().unwrap();
+        let (mut from_tablet, mut tablet_w) = to_tablet.into_split();
+        let (mut from_host, mut host_w) = to_host.into_split();
+        // The tablet's side stays open, as a suspended iPad's does.
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut from_tablet, &mut host_w).await;
+            std::future::pending::<()>().await;
+        });
+        // Ends only when the host closes its side.
+        within(tokio::io::copy(&mut from_host, &mut tablet_w))
+            .await
+            .unwrap();
+        assert_eq!(
+            host.tcp_handshake_failure(relay_addr),
+            Some(crate::HandshakeFailure::Other(
+                "the tablet opened only part of a session".into()
+            ))
+        );
+        assert!(within(waiting).await.unwrap(), "the tablet gave up too");
     }
 
     /// Where UDP is blocked QUIC never answers: after its head start the

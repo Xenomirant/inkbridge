@@ -32,11 +32,13 @@ mod apple;
 mod client;
 mod errors;
 mod ink;
+mod log;
 mod pen;
 pub use apple::{AvcFrame, Tilt, avc_frame, pencil_tilt};
 pub use client::{Attempt, Client, PairedHost};
 pub use errors::InkbridgeError;
 pub use ink::{InkSegment, InkTrail};
+pub use log::{LogLevel, LogSink, set_log_sink};
 pub use pen::{Area, PenInput, RawFinger, RawPen, RawTilt};
 
 // ----- Records --------------------------------------------------------------
@@ -757,22 +759,21 @@ impl Session {
 pub(crate) async fn dial_network(
     offer: &PairingOffer,
     identity: Identity,
+    adb_reverse: Option<std::net::SocketAddr>,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let endpoint = ClientEndpoint::new(identity).map_err(InkbridgeError::connection)?;
     let mut tried = Vec::new();
     // A USB cable with `adb reverse` (the host's --adb option) brings the
-    // computer to this tablet's own loopback, over TCP only. Nothing
-    // listening there is refused at once.
-    if let Some(port) = offer.addrs.first().map(std::net::SocketAddr::port) {
-        let adb = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-        if let Ok(Ok(c)) = tokio::time::timeout(
+    // computer to `adb_reverse`, this tablet's own loopback, over TCP only.
+    // Nothing listening there is refused at once.
+    if let Some(adb) = adb_reverse
+        && let Ok(Ok(c)) = tokio::time::timeout(
             Duration::from_secs(2),
             endpoint.connect_tcp(adb, offer.fingerprint),
         )
         .await
-        {
-            return Ok((KeepAlive::Client(endpoint), c));
-        }
+    {
+        return Ok((KeepAlive::Client(endpoint), c));
     }
     for addr in &offer.addrs {
         // QUIC, or TCP where UDP doesn't get through.
@@ -932,10 +933,15 @@ pub(crate) async fn listen_usbmux(
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
     let deadline = tokio::time::Instant::now() + wait;
-    let listener = bind_by(|| UsbmuxListener::bind(identity, addr, host), deadline).await?;
+    let listener = bind_by(|| UsbmuxListener::bind(identity, addr, host), deadline)
+        .await
+        .inspect_err(|e| tracing::debug!("the cable's port stayed taken: {e}"))?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
-        Ok(Err(e)) => Err(InkbridgeError::connection(e)),
+        Ok(Err(e)) => {
+            tracing::debug!("a session on the cable failed: {e}");
+            Err(InkbridgeError::connection(e))
+        }
         Err(_) => Err(InkbridgeError::no_cable()),
     }
 }
@@ -1095,6 +1101,7 @@ impl Session {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
+            tracing::debug!(?link, "the session's connection closed, its link let go");
             drop(link);
         });
         let video = hello.codec.map(|_| {
@@ -1379,6 +1386,7 @@ fn spawn_session_tasks(
             }
         }
         sender.close_send().await;
+        tracing::debug!("the session's control channel closed");
         closed_writer.store(true, Ordering::Release);
     });
 
@@ -1419,6 +1427,7 @@ fn spawn_session_tasks(
     let closed_watch = closed.clone();
     runtime.spawn(async move {
         conn.closed().await;
+        tracing::info!("the connection to the computer closed");
         closed_watch.store(true, Ordering::Release);
     });
 

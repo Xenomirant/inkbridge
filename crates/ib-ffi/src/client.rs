@@ -77,6 +77,20 @@ impl UsbLink {
             Self::None
         }
     }
+
+    /// Where `adb reverse` (the computer's Advanced option) would bring
+    /// the computer: this tablet's own loopback, at the computer's port.
+    /// Not on an iPad, whose own cable listener is there ([`crate::listen_usbmux`]):
+    /// dialling it would end that wait with a handshake between two clients.
+    fn adb_reverse(self, offer: &PairingOffer) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Usbmux => None,
+            Self::Tethering | Self::None => offer
+                .addrs
+                .first()
+                .map(|a| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, a.port()))),
+        }
+    }
 }
 
 /// A USB link that can carry a session now.
@@ -103,6 +117,13 @@ enum Cable {
 /// tablet now answers), plus the handshake. Not measured on the devices:
 /// 2 s leaves a margin.
 const CABLE_HEAD_START: Duration = Duration::from_secs(2);
+
+/// How long connecting waits for the computer, on the cable and on the
+/// network: also a dropped session's reconnect, whatever the pad's loop
+/// interval. The network's dials alone take seconds (3 s per address), and
+/// a cable that stopped listening sooner refused the computer for the
+/// rest of the attempt.
+const CONNECT_WAIT: Duration = Duration::from_secs(8);
 
 /// The connection a cable listener accepted, or why there is none.
 type Listened<'a> =
@@ -482,8 +503,7 @@ impl Client {
             if attempt.is_cancelled() {
                 return Err(InkbridgeError::cancelled());
             }
-            let wait = Duration::from_secs(8);
-            self.race(&code, pair, screen, wait, true, Some(&attempt))?
+            self.race(&code, pair, screen, CONNECT_WAIT, true, Some(&attempt))?
         };
         let session = kept_unless_cancelled(session, &attempt)?;
         self.connected(&code, &session);
@@ -508,8 +528,7 @@ impl Client {
             if attempt.is_cancelled() {
                 return Err(InkbridgeError::cancelled());
             }
-            let wait = Duration::from_secs(8);
-            self.race(&code, false, screen, wait, false, Some(&attempt))?
+            self.race(&code, false, screen, CONNECT_WAIT, false, Some(&attempt))?
         };
         let session = kept_unless_cancelled(session, &attempt)?;
         self.connected(&code, &session);
@@ -555,9 +574,15 @@ impl Client {
             let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
             let left = wait.saturating_sub(started.elapsed());
             let listened = self.cable(&host.code, false, screen, left, false, Some(taps), None);
-            if let Ok(session) = listened {
-                self.connected(&host.code, &session);
-                return Some(session);
+            match listened {
+                Ok(session) => {
+                    tracing::info!(host = %host.name, "the computer connected over the cable");
+                    self.connected(&host.code, &session);
+                    return Some(session);
+                }
+                // Nobody dialled in time: the usual outcome, every turn.
+                Err(InkbridgeError::Unreachable(_)) => {}
+                Err(e) => tracing::debug!(host = %host.name, "waiting on the cable: {e}"),
             }
         }
         drop(cable);
@@ -571,8 +596,9 @@ impl Client {
     /// `current` dropped, reconnects by any link; if it runs over the
     /// network, moves it onto the USB cable when the computer answers
     /// there. Returns the new session to use, or `None` after about
-    /// `timeout_ms` if there is nothing better. Blocks. Never takes the
-    /// computer from another tablet.
+    /// `timeout_ms` if there is nothing better; a reconnect waits for the
+    /// computer as long as [`Client::reconnect`] (8 s) if `timeout_ms` is
+    /// shorter. Blocks. Never takes the computer from another tablet.
     ///
     /// Once `attempt` is cancelled (the user stopped reconnecting), returns
     /// `None` at once and leaves no new session open.
@@ -600,9 +626,10 @@ impl Client {
             _ if current.taken_over() => None,
             Some(code) if !current.is_connected() => {
                 let _cable = self.cable_turn.take();
-                let left = wait.saturating_sub(started.elapsed());
+                let left = wait.max(CONNECT_WAIT).saturating_sub(started.elapsed());
                 self.race(&code, false, screen, left, false, Some(&attempt))
                     .and_then(|s| kept_unless_cancelled(s, &attempt))
+                    .inspect_err(|e| tracing::debug!("reconnecting failed: {e}"))
                     .ok()
                     .map(|s| (code, s))
             }
@@ -617,6 +644,7 @@ impl Client {
             _ => None,
         };
         if let Some((code, session)) = better {
+            tracing::info!(usb = session.host().usb, "the pad has a new session");
             self.connected(&code, &session);
             return Some(session);
         }
@@ -788,7 +816,7 @@ impl Client {
         let show_code = stop.filter(|_| take_over);
         let won = runtime.block_on(async {
             let network = first_ok(
-                crate::dial_network(&offer, identity.clone()),
+                crate::dial_network(&offer, identity.clone(), self.link.adb_reverse(&offer)),
                 crate::listen_network(&identity, offer.fingerprint, wait, show_code),
             );
             let cable = self.listen_cable(cable, &identity, offer.fingerprint, wait);
@@ -796,6 +824,7 @@ impl Client {
         })?;
         let (keep, connection) = match won {
             Link::Cable { won, held } => {
+                tracing::debug!(network_held = held.is_some(), "the cable answered first");
                 self.heard_cable(offer.fingerprint, true);
                 if let Some((_keep, unused)) = held {
                     unused.close("the USB cable answered");
@@ -803,6 +832,7 @@ impl Client {
                 won
             }
             Link::Network(won) => {
+                tracing::debug!(?head_start, "the network answered first");
                 if head_start.is_some() {
                     self.heard_cable(offer.fingerprint, false);
                 }
@@ -1513,6 +1543,23 @@ mod tests {
         }
         .to_uri();
         (code, tcp, udp)
+    }
+
+    /// `adb reverse` brings the computer to the tablet's own loopback, at
+    /// the computer's port. On an iPad that is where its own cable listener
+    /// waits for the computer (`usbmuxd` delivers there): dialling it ended
+    /// that wait, so a reconnect never heard the computer on the cable.
+    #[test]
+    fn an_ipad_never_dials_its_own_cable_port() {
+        let offer = PairingOffer {
+            addrs: vec!["10.0.0.2:27840".parse().unwrap()],
+            fingerprint: Identity::generate().unwrap().fingerprint(),
+            secret: PairingSecret::random(),
+        };
+        assert_eq!(UsbLink::Usbmux.adb_reverse(&offer), None);
+        let loopback = Some("127.0.0.1:27840".parse().unwrap());
+        assert_eq!(UsbLink::Tethering.adb_reverse(&offer), loopback);
+        assert_eq!(UsbLink::None.adb_reverse(&offer), loopback);
     }
 
     /// Cancel on the connecting screen: the call returns at once, also
@@ -2277,6 +2324,40 @@ mod tests {
         assert!(took < CABLE_HEAD_START, "took {took:?}");
         std::thread::sleep(MS(300));
         assert!(started.lock().unwrap().is_empty());
+    }
+
+    /// The pad's session drops where the network doesn't reach the
+    /// computer (campus Wi-Fi): the keeper reconnects over the cable even
+    /// when the computer dials there later than the keeper's interval. The
+    /// network's dials take seconds; a cable that listened only for the
+    /// interval refused the computer for the rest of each attempt.
+    #[test]
+    fn a_dropped_session_comes_back_over_the_cable_while_the_network_is_silent() {
+        let (code, cable, _host, started) = two_link_host();
+        let silent_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _silent_udp = std::net::UdpSocket::bind(silent_tcp.local_addr().unwrap()).unwrap();
+        let mut offer = PairingOffer::parse(&code).unwrap();
+        offer.addrs = vec![silent_tcp.local_addr().unwrap()];
+        let client = cable_client(
+            "dropped-cable",
+            UsbLink::Usbmux,
+            FakeCable {
+                to: cable,
+                after: Some(MS(1000)),
+            },
+        );
+        let first = client
+            .connect(offer.to_uri(), true, screen(), Attempt::new())
+            .unwrap();
+        assert!(first.host().usb);
+        first.disconnect();
+        assert!(wait_until(|| !first.is_connected()), "the session ended");
+        let back = client
+            .better_session(first, screen(), 300, Attempt::new())
+            .expect("back over the cable");
+        assert!(back.host().usb);
+        std::thread::sleep(MS(300));
+        assert_eq!(*started.lock().unwrap(), ["cable", "cable"]);
     }
 
     /// An iPad learns its cable: its first session goes over Wi-Fi and

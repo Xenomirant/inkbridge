@@ -26,6 +26,7 @@ final class AppModel: ObservableObject {
     private var reconnecting: Attempt?
 
     init() {
+        CoreLog.start()
         client = try? Client(dataDir: Self.dataDir.path, deviceName: Self.deviceName)
         if let client { Self.importOldData(into: client) }
         refresh()

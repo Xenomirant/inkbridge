@@ -379,7 +379,6 @@ struct Partial {
     control: Option<Tls>,
     video: Option<Tls>,
     pen: Option<Tls>,
-    since: Option<Instant>,
 }
 
 type PendingMap = HashMap<(Fingerprint, Token), Partial>;
@@ -395,6 +394,12 @@ const FAILURES_KEPT: usize = 64;
 struct Failures(Mutex<HashMap<SocketAddr, (HandshakeFailure, Instant)>>);
 
 impl Failures {
+    /// One key per address: a dual-stack listener sees IPv4 peers mapped
+    /// into IPv6, while whoever asks knows the plain IPv4 address.
+    fn key(remote: SocketAddr) -> SocketAddr {
+        SocketAddr::new(remote.ip().to_canonical(), remote.port())
+    }
+
     fn record(&self, remote: SocketAddr, failure: HandshakeFailure) {
         let mut map = self
             .0
@@ -402,7 +407,7 @@ impl Failures {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.retain(|_, (_, at)| at.elapsed() < FAILURE_KEPT);
         if map.len() < FAILURES_KEPT {
-            map.insert(remote, (failure, Instant::now()));
+            map.insert(Self::key(remote), (failure, Instant::now()));
         }
     }
 
@@ -411,7 +416,7 @@ impl Failures {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.remove(&remote)
+        map.remove(&Self::key(remote))
             .filter(|(_, at)| at.elapsed() < FAILURE_KEPT)
             .map(|(failure, _)| failure)
     }
@@ -530,33 +535,50 @@ async fn accept_loop(
                     return;
                 }
             };
-            let complete = {
+            let key = (peer, token);
+            let (complete, first) = {
                 let mut map = pending
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.retain(|_, p| p.since.is_none_or(|t| t.elapsed() < HANDSHAKE_TIMEOUT));
-                let p = map.entry((peer, token)).or_default();
-                p.since.get_or_insert_with(Instant::now);
+                let first = !map.contains_key(&key);
+                let p = map.entry(key).or_default();
                 match channel {
                     Channel::Control => p.control = Some(tls),
                     Channel::Video => p.video = Some(tls),
                     Channel::Pen => p.pen = Some(tls),
                 }
-                if p.control.is_some() && p.video.is_some() && p.pen.is_some() {
-                    map.remove(&(peer, token))
+                let complete = if p.control.is_some() && p.video.is_some() && p.pen.is_some() {
+                    map.remove(&key)
                 } else {
                     None
-                }
+                };
+                (complete, first)
             };
             if let Some(Partial {
                 control: Some(control),
                 video: Some(video),
                 pen: Some(pen),
-                ..
             }) = complete
             {
                 let session = TcpSession::start(remote, control, video, pen);
                 let _ = sessions.send((session, peer)).await;
+            } else if first {
+                // The rest come at once or not at all. Held, the ones that
+                // came would keep their relay (an iPad on USB) open with
+                // nothing to end it. Keeping the permit meanwhile bounds
+                // the attempts held.
+                tokio::time::sleep(HANDSHAKE_TIMEOUT).await;
+                let gone = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                if gone.is_some() {
+                    tracing::debug!(%remote, "TCP session incomplete, letting it go");
+                    failures.record(
+                        remote,
+                        HandshakeFailure::Other("the tablet opened only part of a session".into()),
+                    );
+                }
             }
         });
     }

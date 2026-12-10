@@ -112,7 +112,8 @@ app are in; a v0.1.1 release is drafted on GitHub. The order from here:
    after the shared core (done 2026-12-09: take-over, touch gestures, ink trail, Krita, moving onto
    the cable); a tap after leaving the pad goes straight over the cable (fixed and confirmed
    2026-12-09); the iPad app rebuilt on the Mac with the current core (gestures, trail, take-over);
-   two real tablets at once; the iPad over USB on Windows (Apple Devices app, Advanced).
+   two real tablets at once (done 2026-12-10 on the Mac: the iPad on `usbmuxd` and the TB331FC on
+   adb, each drawing with pressure); the iPad over USB on Windows (Apple Devices app, Advanced).
 2. **Encoder backends (ADR-0015).** The `EncoderBackend` list and the choice rule with fakes, the
    three native backends and openh264 behind it without changes in behaviour (done 2026-12-09,
    checked on Windows; the Mac and a Linux desktop at their next run); `--list-encoders`,
