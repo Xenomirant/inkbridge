@@ -1300,8 +1300,25 @@ mod tests {
     /// host remembers why, for the relay's address, and tells it once.
     #[tokio::test]
     async fn the_host_says_why_a_relayed_tablet_refused_it() {
-        let (host, _host_id, _client, client_id) = pair();
-        let host_addr = host.tcp_addr().expect("TCP listening");
+        says_why_a_relayed_tablet_refused_it("127.0.0.1:0").await;
+    }
+
+    /// A host on `[::]` (macOS and Linux) sees the relay's IPv4 address
+    /// mapped into IPv6; the relay asks with the address it knows.
+    #[tokio::test]
+    async fn the_host_says_why_on_a_dual_stack_listener_too() {
+        says_why_a_relayed_tablet_refused_it("[::]:0").await;
+    }
+
+    async fn says_why_a_relayed_tablet_refused_it(bind: &str) {
+        let client_id = Identity::generate().unwrap();
+        let host =
+            HostEndpoint::bind(&Identity::generate().unwrap(), bind.parse().unwrap()).unwrap();
+        // Where the relays dial it (`ib_host::links::UsbmuxLink`).
+        let host_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            host.tcp_addr().expect("TCP listening").port(),
+        ));
         let other_computer = Identity::generate().unwrap();
         let tablet = UsbmuxListener::bind(
             &client_id,

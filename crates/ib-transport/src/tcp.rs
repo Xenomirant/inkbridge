@@ -395,6 +395,12 @@ const FAILURES_KEPT: usize = 64;
 struct Failures(Mutex<HashMap<SocketAddr, (HandshakeFailure, Instant)>>);
 
 impl Failures {
+    /// One key per address: a dual-stack listener sees IPv4 peers mapped
+    /// into IPv6, while whoever asks knows the plain IPv4 address.
+    fn key(remote: SocketAddr) -> SocketAddr {
+        SocketAddr::new(remote.ip().to_canonical(), remote.port())
+    }
+
     fn record(&self, remote: SocketAddr, failure: HandshakeFailure) {
         let mut map = self
             .0
@@ -402,7 +408,7 @@ impl Failures {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.retain(|_, (_, at)| at.elapsed() < FAILURE_KEPT);
         if map.len() < FAILURES_KEPT {
-            map.insert(remote, (failure, Instant::now()));
+            map.insert(Self::key(remote), (failure, Instant::now()));
         }
     }
 
@@ -411,7 +417,7 @@ impl Failures {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.remove(&remote)
+        map.remove(&Self::key(remote))
             .filter(|(_, at)| at.elapsed() < FAILURE_KEPT)
             .map(|(failure, _)| failure)
     }
