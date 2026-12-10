@@ -118,6 +118,13 @@ enum Cable {
 /// 2 s leaves a margin.
 const CABLE_HEAD_START: Duration = Duration::from_secs(2);
 
+/// How long connecting waits for the computer, on the cable and on the
+/// network: also a dropped session's reconnect, whatever the pad's loop
+/// interval. The network's dials alone take seconds (3 s per address), and
+/// a cable that stopped listening sooner refused the computer for the
+/// rest of the attempt.
+const CONNECT_WAIT: Duration = Duration::from_secs(8);
+
 /// The connection a cable listener accepted, or why there is none.
 type Listened<'a> =
     Pin<Box<dyn Future<Output = Result<(KeepAlive, Connection), InkbridgeError>> + 'a>>;
@@ -483,8 +490,7 @@ impl Client {
             if attempt.is_cancelled() {
                 return Err(InkbridgeError::cancelled());
             }
-            let wait = Duration::from_secs(8);
-            self.race(&code, pair, screen, wait, true, Some(&attempt))?
+            self.race(&code, pair, screen, CONNECT_WAIT, true, Some(&attempt))?
         };
         let session = kept_unless_cancelled(session, &attempt)?;
         self.connected(&code, &session);
@@ -509,8 +515,7 @@ impl Client {
             if attempt.is_cancelled() {
                 return Err(InkbridgeError::cancelled());
             }
-            let wait = Duration::from_secs(8);
-            self.race(&code, false, screen, wait, false, Some(&attempt))?
+            self.race(&code, false, screen, CONNECT_WAIT, false, Some(&attempt))?
         };
         let session = kept_unless_cancelled(session, &attempt)?;
         self.connected(&code, &session);
@@ -572,8 +577,9 @@ impl Client {
     /// `current` dropped, reconnects by any link; if it runs over the
     /// network, moves it onto the USB cable when the computer answers
     /// there. Returns the new session to use, or `None` after about
-    /// `timeout_ms` if there is nothing better. Blocks. Never takes the
-    /// computer from another tablet.
+    /// `timeout_ms` if there is nothing better; a reconnect waits for the
+    /// computer as long as [`Client::reconnect`] (8 s) if `timeout_ms` is
+    /// shorter. Blocks. Never takes the computer from another tablet.
     ///
     /// Once `attempt` is cancelled (the user stopped reconnecting), returns
     /// `None` at once and leaves no new session open.
@@ -601,9 +607,10 @@ impl Client {
             _ if current.taken_over() => None,
             Some(code) if !current.is_connected() => {
                 let _cable = self.cable_turn.take();
-                let left = wait.saturating_sub(started.elapsed());
+                let left = wait.max(CONNECT_WAIT).saturating_sub(started.elapsed());
                 self.race(&code, false, screen, left, false, Some(&attempt))
                     .and_then(|s| kept_unless_cancelled(s, &attempt))
+                    .inspect_err(|e| tracing::debug!("reconnecting failed: {e}"))
                     .ok()
                     .map(|s| (code, s))
             }
@@ -2161,6 +2168,40 @@ mod tests {
         assert!(took < CABLE_HEAD_START, "took {took:?}");
         std::thread::sleep(MS(300));
         assert!(started.lock().unwrap().is_empty());
+    }
+
+    /// The pad's session drops where the network doesn't reach the
+    /// computer (campus Wi-Fi): the keeper reconnects over the cable even
+    /// when the computer dials there later than the keeper's interval. The
+    /// network's dials take seconds; a cable that listened only for the
+    /// interval refused the computer for the rest of each attempt.
+    #[test]
+    fn a_dropped_session_comes_back_over_the_cable_while_the_network_is_silent() {
+        let (code, cable, _host, started) = two_link_host();
+        let silent_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _silent_udp = std::net::UdpSocket::bind(silent_tcp.local_addr().unwrap()).unwrap();
+        let mut offer = PairingOffer::parse(&code).unwrap();
+        offer.addrs = vec![silent_tcp.local_addr().unwrap()];
+        let client = cable_client(
+            "dropped-cable",
+            UsbLink::Usbmux,
+            FakeCable {
+                to: cable,
+                after: Some(MS(1000)),
+            },
+        );
+        let first = client
+            .connect(offer.to_uri(), true, screen(), Attempt::new())
+            .unwrap();
+        assert!(first.host().usb);
+        first.disconnect();
+        assert!(wait_until(|| !first.is_connected()), "the session ended");
+        let back = client
+            .better_session(first, screen(), 300, Attempt::new())
+            .expect("back over the cable");
+        assert!(back.host().usb);
+        std::thread::sleep(MS(300));
+        assert_eq!(*started.lock().unwrap(), ["cable", "cable"]);
     }
 
     /// An iPad learns its cable: its first session goes over Wi-Fi and
