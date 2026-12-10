@@ -278,8 +278,6 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             input.fingersCancelled(t)
             return true
         }
-        // A direct touch drags on the computer's screen: no 60 Hz batching.
-        if (action == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(ev)
         val leaving = if (action == MotionEvent.ACTION_POINTER_UP ||
             action == MotionEvent.ACTION_UP
         ) {
@@ -296,6 +294,9 @@ class PenPadView(context: Context, private val session: Session) : View(context)
             .filter { ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER && it != leaving }
             .map { RawFinger(ev.getPointerId(it).toUInt(), ev.getX(it), ev.getY(it)) }
         input.fingers(touching, t)
+        // A direct touch drags on the computer's screen: no 60 Hz batching.
+        // A palm resting while writing keeps it, so it doesn't crowd the pen.
+        if (action == MotionEvent.ACTION_DOWN && input.touchingDirectly()) requestUnbufferedDispatch(ev)
         return true
     }
 

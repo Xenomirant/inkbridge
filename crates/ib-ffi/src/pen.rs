@@ -426,6 +426,11 @@ impl Pad {
         }
     }
 
+    /// Whether the fingers down now touch the computer directly.
+    pub(crate) fn is_direct(&self) -> bool {
+        self.fingers == Fingers::Direct
+    }
+
     /// Direct touch: every finger goes as a contact from the moment it
     /// lands, with a protocol id it keeps until lifted. Each frame holds
     /// every finger down, as the computer's touch injection wants.
@@ -740,6 +745,14 @@ impl PenInput {
             return;
         };
         self.with(|p| p.fingers(&touching, t_us, &*session));
+    }
+
+    /// Whether the fingers down now touch the computer directly (decided
+    /// when the first finger landed). Android asks once a finger lands and
+    /// lifts its 60 Hz batching only for a direct touch: a palm resting
+    /// while writing keeps the batching, so its moves don't crowd the pen.
+    pub fn touching_directly(&self) -> bool {
+        self.with(|p| p.is_direct())
     }
 
     /// The OS cancelled the fingers' touches.
@@ -1185,6 +1198,23 @@ mod tests {
             frames(&out),
             [[(0, FingerPhase::Down)], [(0, FingerPhase::Up)]]
         );
+    }
+
+    /// The apps can ask whether the touch is direct, from its first finger
+    /// until every finger is up (and not near the pen).
+    #[test]
+    fn the_pad_says_whether_the_touch_is_direct() {
+        let out = Recorder::default();
+        let mut p = touch_pad(&out);
+        assert!(!p.is_direct(), "no finger yet");
+        p.fingers(&at(&[(3, 500.0, 500.0)]), LATER, &out);
+        assert!(p.is_direct());
+        p.fingers(&[], LATER + 10, &out);
+        assert!(!p.is_direct(), "every finger is up");
+
+        p.pen(&[pen_at(10.0, 300.0, PenContact::Hover)], &out);
+        p.fingers(&at(&[(3, 500.0, 500.0)]), LATER + 20, &out);
+        assert!(!p.is_direct(), "a palm beside the pen");
     }
 
     #[test]
