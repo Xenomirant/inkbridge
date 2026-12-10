@@ -145,6 +145,12 @@ The remaining checks need particular machines, so the order follows them. Code t
 Later, not scheduled: HEVC/AV1 (when a tablet and encoder pair benefits), V4L2 encoders for ARM
 Linux boards, `cargo-fuzz` and criterion benchmarks (from the engineering practices).
 
+Wanted, not scheduled: **one window on the tablet.** The tablet shows a single window instead of a
+display, and the pen maps onto the window's frame, following it when it moves or resizes. Covered
+windows and windows on another display need a decision (the window's own pixels, or what is on
+screen there). Each OS can capture a window: the macOS picker's single-window mode (ADR-0020),
+Windows Graphics Capture and the Wayland portal. The window's frame comes from the OS's window list.
+
 **M6 — Release**
 - Windows per-user installer (no UAC, MSIX/NSIS per-user) + portable zip; macOS notarised dmg (signing costs to decide); Linux AppImage + Flatpak; Android APK on GitHub/Gitee Releases + F-Droid; Google developer verification registration (required for sideloading on certified devices from 2027 — one-time fee); auto-update check (no telemetry). Docs site, user guide, troubleshooting (firewall prompt, campus Wi-Fi isolation, tethering).
 
