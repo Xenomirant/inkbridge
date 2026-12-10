@@ -776,6 +776,17 @@ fn run_admin_flag() -> Option<i32> {
     }
 }
 
+/// The flag Inkbridge's login item starts it with: then it stays in the
+/// menu bar (or the tray). Opened by hand, it shows its window.
+const AT_LOGIN: &str = "--at-login";
+
+/// Whether the window opens when Inkbridge starts with `args` (without
+/// the program name) and `paired` tablets: when the user opened it, or
+/// with nothing paired yet (the window opens on the pairing code).
+fn window_at_start(mut args: impl Iterator<Item = String>, paired: usize) -> bool {
+    paired == 0 || !args.any(|a| a == AT_LOGIN)
+}
+
 fn main() {
     // Before logging starts: these run with admin rights and leave the
     // app's log alone.
@@ -788,7 +799,11 @@ fn main() {
             // Started again: show the running one instead.
             show_window(app);
         }))
-        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args([AT_LOGIN])
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .manage(AppState {
             service: Mutex::new(None),
@@ -830,7 +845,7 @@ fn main() {
             if let Some(server) = server {
                 tauri::async_runtime::spawn(answer_requests(app.handle().clone(), server));
             }
-            let first_run = tauri::async_runtime::block_on(service.host().paired_count()) == 0;
+            let paired = tauri::async_runtime::block_on(service.host().paired_count());
             *app.state::<AppState>()
                 .service
                 .lock()
@@ -841,8 +856,17 @@ fn main() {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tray);
             follow_status(app.handle().clone());
-            if first_run {
-                // Nothing paired yet: the window opens on the pairing code.
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                // A login item made before it passed `AT_LOGIN` gets it.
+                let launcher = app.autolaunch();
+                if launcher.is_enabled().unwrap_or(false)
+                    && let Err(e) = launcher.enable()
+                {
+                    tracing::warn!("the login item wasn't updated: {e}");
+                }
+            }
+            if window_at_start(std::env::args().skip(1), paired) {
                 show_window(app.handle());
             }
             Ok(())
@@ -948,6 +972,22 @@ mod tests {
         });
         assert_eq!(chosen.encoder.as_deref(), Some("pci-8086-7d67"));
         assert!(encoder_views().iter().any(|e| e.id == "cpu"));
+    }
+
+    /// Opened by hand, Inkbridge shows its window; started at login it
+    /// stays in the menu bar, unless nothing is paired yet.
+    #[test]
+    fn the_window_opens_unless_started_at_login() {
+        let args = |a: &[&str]| {
+            a.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(window_at_start(args(&[]), 2));
+        assert!(!window_at_start(args(&[AT_LOGIN]), 2));
+        assert!(window_at_start(args(&[AT_LOGIN]), 0));
+        assert!(window_at_start(args(&["-psn_0_12345"]), 1));
     }
 
     /// Exiting waits for the host to stop, but not forever.
