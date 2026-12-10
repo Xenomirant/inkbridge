@@ -15,6 +15,7 @@ pub mod displays;
 pub mod extra_tokens;
 pub mod firewall;
 pub mod idle;
+pub mod leftovers;
 pub mod links;
 pub mod logfile;
 // Built for tests everywhere: its routing runs on fakes.
