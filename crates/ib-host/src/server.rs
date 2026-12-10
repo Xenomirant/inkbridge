@@ -311,6 +311,13 @@ struct SessionState {
     /// Its pen use, which holds its picture to a lower frame rate while
     /// it rests and another tablet's pen is in use ([`crate::idle`]).
     activity: Arc<crate::idle::TabletActivity>,
+    /// Its video pipelines report their encoder here (tablets of protocol
+    /// 0.9 or later), and the control loop tells the tablet.
+    encoders: tokio::sync::mpsc::UnboundedSender<ib_encode::EncoderInfo>,
+    encoder_news: tokio::sync::mpsc::UnboundedReceiver<ib_encode::EncoderInfo>,
+    /// The encoder the tablet was last told of: a new picture on the same
+    /// encoder (another display) is not reported again.
+    told_encoder: Option<ib_encode::EncoderInfo>,
 }
 
 /// Logs what the network did to the video every couple of seconds (debug
@@ -1322,6 +1329,7 @@ impl Host {
         };
         host_hello(&mut ctl, &hello, &settings).await?;
         tracing::info!(device = %hello.device_name, "session started");
+        let (encoders, encoder_news) = tokio::sync::mpsc::unbounded_channel();
         let mut session = SessionState {
             owner: conn.peer_fingerprint(),
             addresses_heard: false,
@@ -1338,6 +1346,9 @@ impl Host {
             minor: hello.version.minor,
             touch_video: false,
             activity: Arc::new(self.pen_activity.join(crate::clock::now_us())),
+            encoders,
+            encoder_news,
+            told_encoder: None,
         };
         self.publish_tablet(&session, conn, &hello.device_name, transport);
         // The pen thread learns where this tablet starts before an extra
@@ -1479,6 +1490,9 @@ impl Host {
         match pipeline {
             Ok(p) => {
                 p.pace_by(Arc::clone(&session.activity));
+                if session.minor >= ib_protocol::ENCODER_MINOR {
+                    p.report_encoders(session.encoders.clone());
+                }
                 session.video = Some(p);
             }
             Err(e) => {
@@ -2062,8 +2076,38 @@ impl Host {
         Ok(None)
     }
 
+    /// Tells the tablet (protocol 0.9 `Encoder`) which encoder its picture
+    /// comes from, unless it was told of this one last.
+    async fn tell_encoder(
+        ctl: &mut ib_transport::Control,
+        session: &mut SessionState,
+        info: ib_encode::EncoderInfo,
+    ) -> anyhow::Result<()> {
+        if session.told_encoder.as_ref() == Some(&info) {
+            return Ok(());
+        }
+        tracing::info!(
+            encoder = %info.name,
+            software = info.software,
+            first_choice = info.first_choice,
+            "telling the tablet the video encoder"
+        );
+        ctl.send(&ControlMessage::Encoder {
+            name: info.name.clone(),
+            software: info.software,
+            first_choice: info.first_choice,
+        })
+        .await?;
+        session.told_encoder = Some(info);
+        Ok(())
+    }
+
     /// Handles the tablet's messages until it leaves or a command stops the
     /// session; then returns why it was stopped.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per message the tablet sends"
+    )]
     async fn control_loop(
         &self,
         ctl: &mut ib_transport::Control,
@@ -2082,6 +2126,10 @@ impl Host {
                     Some(why) => return Ok(Some(why)),
                     None => continue,
                 },
+                Some(info) = session.encoder_news.recv() => {
+                    Self::tell_encoder(ctl, session, info).await?;
+                    continue;
+                }
             };
             match msg {
                 ControlMessage::PenTransition(s) => {
@@ -4508,6 +4556,75 @@ mod tests {
             .await
             .unwrap();
         assert!(wait_for(&mut ctl_a, touch_msg).await, "a picture now");
+    }
+
+    fn encoder_msg(m: ControlMessage) -> Option<(String, bool, bool)> {
+        match m {
+            ControlMessage::Encoder {
+                name,
+                software,
+                first_choice,
+            } => Some((name, software, first_choice)),
+            _ => None,
+        }
+    }
+
+    /// A tablet with a picture is told which encoder it comes from once
+    /// the encoder runs. The fake screen gives frames in memory, which
+    /// only the software encoder takes: with nothing chosen and no
+    /// fallback, it is the host's intended encoder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tablet_is_told_the_encoder() {
+        let (host, identity, addr, _sink) = several_host(1);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let (_conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        let (name, software, first_choice) = wait_for(&mut ctl, encoder_msg).await;
+        assert!(software, "{name}");
+        assert!(first_choice);
+        assert_ne!(name, "");
+    }
+
+    /// A new picture on another display runs a new encoder, the same kind
+    /// as before: the tablet isn't told of it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_picture_on_the_same_encoder_says_nothing() {
+        let (host, identity, addr, _os) = fake_display_host(1, &[(2, (1920, 1080))]);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let (_conn, mut ctl) = connect_with_video(&identity, addr, &a, "Pad A").await;
+        wait_for(&mut ctl, encoder_msg).await;
+        ctl.send(&ControlMessage::SelectDisplay { index: 1 })
+            .await
+            .unwrap();
+        let (mut moved, mut told) = (false, 0);
+        let quiet = std::time::Duration::from_millis(700);
+        while let Ok(msg) = tokio::time::timeout(quiet, ctl.recv()).await {
+            let msg = msg.unwrap();
+            moved |= matches!(msg, ControlMessage::SetRegion(_));
+            told += usize::from(encoder_msg(msg).is_some());
+        }
+        assert!(moved, "the picture moved to the other display");
+        assert_eq!(told, 0, "the same encoder again");
+    }
+
+    /// An app before 0.9 can't read `Encoder`, so it is never sent one.
+    /// The session is short: a software encoder held long would make
+    /// another test's software encoder run shared, at a lower rate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_app_is_not_told_the_encoder() {
+        let (host, identity, addr, _sink) = several_host(1);
+        let a = paired_as(&host, &identity, addr, "Pad A").await;
+        let (conn, mut ctl) =
+            connect_with_video_at(&identity, addr, &a, "Pad A", ib_protocol::ENCODER_MINOR - 1)
+                .await;
+        let mut video = within(conn.accept_video()).await.unwrap();
+        within(video.recv()).await.expect("the encoder runs");
+        let quiet = std::time::Duration::from_millis(300);
+        while let Ok(msg) = tokio::time::timeout(quiet, ctl.recv()).await {
+            assert!(
+                encoder_msg(msg.unwrap()).is_none(),
+                "Encoder sent to an app that can't read it"
+            );
+        }
     }
 
     /// A tablet without a picture tries again when another tablet's

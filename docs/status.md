@@ -18,6 +18,13 @@ moves or an open issue is found or fixed.
   fallback, adaptive bitrate, per-stage latency telemetry on the tablet, front-buffered local ink with
   motion prediction, touchpad-style two-finger scrolling, native touch gestures, portrait/landscape,
   zoomable view (View toggle button).
+- **Encoder in the stats line (protocol 0.9, 2026-12-09):** the host tells the tablet which video
+  encoder its picture comes from (`Encoder`), and the tablet's stats line names it only when the
+  host fell back from the encoder it meant to use (the one chosen with `--encoder` or in Advanced,
+  or else the first it tries): "software encoder" or "encoder: <name>", so a smaller, slower picture
+  has a visible reason. A chosen CPU encoder shows nothing. Checked live on Android on 2026-12-09
+  (a combined test build with the fallback forced). The iPad change is built in CI but not yet run on
+  an iPad.
 - **M3 USB (Windows):** Android USB tethering (RNDIS); the computer dials the tablet over the USB link;
   optional `--fix-usb-routing` keeps internet traffic off the tablet.
 
@@ -717,6 +724,48 @@ to the tray app streaming the extra screen, and the screen stayed. Not yet tried
 Follow-up: a running host doesn't notice when its extra screen is taken off the desktop by anything
 else (the capture stops delivering frames without an error). It should recover the screen or tell
 the tablet.
+
+## One-finger touch when no pen is around (2026-12-07)
+Decisions and their reasons: ADR-0018 (`docs/adr/0018-one-finger-touch.md`). Where the computer takes real
+touch (`TouchGestures { native: true }`), a touch that starts while the pen is out of range, more than
+1 s after its last event (hover, contact or leaving range), goes to it as on its own touchscreen. A
+pen hovering or touching counts as around however long it rests still. Every finger is a contact at
+once, a tap is a click, a drag scrolls or moves, a long press is whatever the OS does with touch. Up to
+five fingers, each with a stable id while it is down. The kind of touch is chosen when its first
+finger lands and kept until every finger is up; the pen coming near (even hovering), the OS
+cancelling the fingers or the switch turning off cancel it without a click. While the pen is in
+range, and sooner after it left, fingers keep the two-finger rules above (palm rejection while
+writing).
+- A "Touch" switch on the pad, next to Ink, turns it off; on by default, kept by the core's `Client`
+  in `settings.json` (`finger_touch`).
+- Both apps report every pen lift as hover and ask the core for "away" at once. A pen that hovers
+  sends its hover within the 60 ms grace (`PEN_AWAY_MS`) and stays around. One that never hovers
+  (iPads without Pencil hover, some Android pens) says nothing more, so it counts as out of range
+  after the grace and fingers touch a second later. Not checked on devices yet: whether every
+  hovering pen sends hover within 60 ms of its lift (one that doesn't shows out of range on the
+  computer for a moment, and comes back with its next hover).
+- A palm the OS rejects while other fingers stay (Android 13 and later flag it, iPadOS cancels its
+  touch) is cancelled on its own: no click, and the other fingers go on.
+- Windows marks as primary (the one apps take as the mouse) the contact that went down while no
+  other was down, for its whole life; after it lifts, no contact is primary until every finger is
+  up, as on a real touchscreen (`ib-inject/src/primary.rs`).
+- **Limitation:** macOS, Linux without touch injection and pen-only sessions have no one-finger
+  touch, and the switch is hidden there: the host can't inject real touch, or the tablet shows no
+  picture to touch. Fingers keep scroll and pinch.
+- **Limitation (Linux):** the uinput and portal touch backends lift a cancelled contact like an
+  ended one, so a direct touch cancelled by the pen, a rejected palm or the switch may click there.
+  uinput could mark the slot as a palm (`MT_TOOL_PALM`) first; the portal has no cancel. Not built
+  or checked on Linux yet.
+- With several tablets, the computer's pen on another tablet (`PenElsewhere`) counts as around:
+  fingers here keep the two-finger rules, so a stray finger doesn't take the pen from a tablet where
+  it hovers, and the pen moving there cancels a direct touch here. The host drops fingers while that
+  tablet's stroke runs (ADR-0014).
+- The host turning real touch off during a direct touch (it lost the picture) cancels the touch, so
+  no move or lift without its `Down` reaches the pen cursor mapping.
+Checked on 2026-12-08 with the Android app and the Windows host: a tap clicks and a drag scrolls with
+the pen away, a finger within 1 s of the pen and beside a resting or hovering pen does nothing, the
+switch off stops it, a palm while drawing makes no stray clicks. Still to check: the iPad app (needs
+a build on the Mac), long press, five fingers, several tablets, Linux hosts.
 
 ## Capture after leaving the extra screen (Windows, 2026-12-08)
 Seen twice in a live session: a tablet that left its extra screen for the main display kept the

@@ -12,7 +12,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ib_capture::{Frame, FrameData, ScreenSource};
-use ib_encode::{EncoderConfig, InputFormat, VideoEncoder, Want, fit_within, scale_bgra};
+use ib_encode::{
+    EncoderConfig, EncoderInfo, InputFormat, VideoEncoder, Want, fit_within, scale_bgra,
+};
 use ib_protocol::{Region, VideoChunk, VideoCodec};
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -203,6 +205,24 @@ struct Made {
     /// can take as they are: if it keeps failing, its backend is given up
     /// for the process (see [`GivenUp`]) instead of capture changing.
     gives_way: bool,
+    /// Which encoder it is, for the tablet.
+    info: EncoderInfo,
+}
+
+/// Whether the encoder on device `device` of backend `backend` is the
+/// host's intended encoder: the device the user chose (`chosen`;
+/// `--encoder`, Advanced), whatever it is, or without a choice `first`,
+/// the first candidate (backend, device) before any backend was given up.
+fn meant_to_use(
+    chosen: Option<&str>,
+    first: Option<(&str, &str)>,
+    backend: &str,
+    device: &str,
+) -> bool {
+    match chosen {
+        Some(id) => id == device,
+        None => first == Some((backend, device)),
+    }
 }
 
 /// Backends given up for the rest of the process because they kept
@@ -246,6 +266,8 @@ pub enum VideoCommand {
     Bitrate(u32),
     /// Hold the picture to [`IDLE_FPS`] while this tablet is idle.
     PaceBy(std::sync::Arc<TabletActivity>),
+    /// Report the encoder running now, and each different one after it.
+    ReportEncoders(tokio::sync::mpsc::UnboundedSender<EncoderInfo>),
     Stop,
 }
 
@@ -415,6 +437,13 @@ impl VideoPipeline {
     pub fn pace_by(&self, tablet: std::sync::Arc<TabletActivity>) {
         let _ = self.commands.send(VideoCommand::PaceBy(tablet));
     }
+
+    /// Sends `to` the encoder the picture comes from, as soon as it runs
+    /// (at once if one does), and again whenever another one takes over:
+    /// the fallback to software, or a rebuild on a different encoder.
+    pub fn report_encoders(&self, to: tokio::sync::mpsc::UnboundedSender<EncoderInfo>) {
+        let _ = self.commands.send(VideoCommand::ReportEncoders(to));
+    }
 }
 
 impl Drop for VideoPipeline {
@@ -524,6 +553,10 @@ fn make_encoder(
         frame_device: frame_device.as_deref(),
         chosen: chosen.as_deref(),
     };
+    let first = ib_encode::candidates(&backends, want, |_| false)
+        .into_iter()
+        .next()
+        .map(|c| (c.backend.name(), c.device.id));
     let mut failures = Vec::new();
     for c in ib_encode::candidates(&backends, want, |b| given_up.contains(&b)) {
         let backend = c.backend.name();
@@ -550,9 +583,19 @@ fn make_encoder(
                     shared,
                     "video encoder"
                 );
+                // Another encoder on the device failed to set up first
+                // (Media Foundation), or this isn't the intended one.
+                let first_choice = opened.skipped.is_empty()
+                    && meant_to_use(
+                        chosen.as_deref(),
+                        first.as_ref().map(|(b, d)| (*b, d.as_str())),
+                        backend,
+                        &c.device.id,
+                    );
                 return Ok(Made {
                     encoder: opened.encoder,
                     gives_way: c.device.hardware && input == InputFormat::CpuBgra,
+                    info: EncoderInfo::new(&c.device, first_choice),
                 });
             }
             Err(e) => {
@@ -684,6 +727,17 @@ enum Flow {
     Stop,
 }
 
+/// Where a pipeline reports its encoder (the session tells its tablet).
+#[derive(Default)]
+struct Told {
+    to: Option<tokio::sync::mpsc::UnboundedSender<EncoderInfo>>,
+    /// The encoder reported last.
+    last: Option<EncoderInfo>,
+    /// The pipeline fell back to CPU capture and the software encoder:
+    /// encoders from then on are fallbacks.
+    fell_back: bool,
+}
+
 /// State of one running pipeline (owned by the video thread).
 struct Pipeline {
     source: Box<dyn ScreenSource>,
@@ -732,6 +786,8 @@ struct Pipeline {
     was_idle: bool,
     /// The time in µs: [`ib_clock::now_us`], fake in tests.
     clock: Box<dyn Fn() -> u64 + Send>,
+    /// Encoder reports for the tablet.
+    told: Told,
 }
 
 impl Pipeline {
@@ -769,6 +825,7 @@ impl Pipeline {
             idle: None,
             was_idle: false,
             clock: Box::new(ib_clock::now_us),
+            told: Told::default(),
         }
     }
 
@@ -801,6 +858,13 @@ impl Pipeline {
                     Ok(VideoCommand::Keyframe) => self.force_key = true,
                     Ok(VideoCommand::Bitrate(kbps)) => self.rate.requested = kbps,
                     Ok(VideoCommand::PaceBy(tablet)) => self.idle = Some(tablet),
+                    Ok(VideoCommand::ReportEncoders(to)) => {
+                        // No encoder yet: the first one is reported once
+                        // capture starts and it is made.
+                        self.told.to = Some(to);
+                        self.told.last = None;
+                        self.report_encoder();
+                    }
                     Ok(VideoCommand::Stop) | Err(RecvTimeoutError::Disconnected) => {
                         return Ok(Flow::Stop);
                     }
@@ -893,6 +957,11 @@ impl Pipeline {
                 Ok(VideoCommand::Keyframe) => self.force_key = true,
                 Ok(VideoCommand::Bitrate(kbps)) => self.rate.requested = kbps,
                 Ok(VideoCommand::PaceBy(tablet)) => self.idle = Some(tablet),
+                Ok(VideoCommand::ReportEncoders(to)) => {
+                    self.told.to = Some(to);
+                    self.told.last = None;
+                    self.report_encoder();
+                }
                 Ok(VideoCommand::Stop) | Err(TryRecvError::Disconnected) => return Ok(Flow::Stop),
                 Err(TryRecvError::Empty) => return Ok(Flow::Continue),
             }
@@ -950,18 +1019,36 @@ impl Pipeline {
             self.software_slot = None;
         }
         match made {
-            Ok(made) => {
+            Ok(mut made) => {
+                // After the fallback to CPU capture, the software encoder
+                // leads the list, but it is still a fallback.
+                made.info.first_choice &= !self.told.fell_back;
                 note_hardware_given_up(&self.problems, self.given_up.why().as_deref());
                 self.encoder_max = made.encoder.config().bitrate_kbps;
                 self.rate.applied = self.encoder_max;
                 self.encoder = Some(made);
                 self.force_key = true;
+                self.report_encoder();
                 Ok(true)
             }
             Err(e) => {
                 self.fall_back(&e)?;
                 Ok(false)
             }
+        }
+    }
+
+    /// Reports the encoder in use if it differs from the one reported
+    /// last (a rebuild of the same encoder is not reported).
+    fn report_encoder(&mut self) {
+        let (Some(to), Some(made)) = (&self.told.to, &self.encoder) else {
+            return;
+        };
+        let info = made.info.clone();
+        if self.told.last.as_ref() != Some(&info) {
+            tracing::debug!(encoder = %info.name, software = info.software, "telling the tablet the encoder");
+            let _ = to.send(info.clone());
+            self.told.last = Some(info);
         }
     }
 
@@ -976,6 +1063,7 @@ impl Pipeline {
             .raise(HostProblem::software_encoder(&format!("{why:#}")));
         self.source = make();
         start_capture(self.source.as_mut(), self.region, self.client_max)?;
+        self.told.fell_back = true;
         self.encoder = None;
         self.last = None;
         Ok(())
@@ -1016,6 +1104,7 @@ impl Pipeline {
         let Made {
             encoder: enc,
             gives_way,
+            ..
         } = self.encoder.as_mut().expect("ensure_encoder ran");
         let (backend, gives_way) = (enc.name(), *gives_way);
         self.rate.tick();
@@ -1497,6 +1586,18 @@ mod tests {
         }
     }
 
+    /// The [`EncoderInfo`] of the fake encoders of [`start_faked`]:
+    /// each is the first of its list (the software one leads the list for
+    /// frames in memory), so only the pipeline knows it fell back.
+    fn fake_info(tag: u8) -> EncoderInfo {
+        let software = tag == SOFTWARE;
+        EncoderInfo {
+            name: if software { "soft" } else { "hard" }.into(),
+            software,
+            first_choice: true,
+        }
+    }
+
     /// Which fake encoder made `chunk`.
     fn made_by(chunk: &VideoChunk) -> u8 {
         chunk.payload[4]
@@ -1570,10 +1671,15 @@ mod tests {
                 Ok(Made {
                     encoder: Flaky::boxed(SOFTWARE, region, None),
                     gives_way: false,
+                    // The first of the CPU frames' list, as for real.
+                    info: fake_info(SOFTWARE),
                 })
             } else {
-                hardware(made.fetch_add(1, Ordering::SeqCst), region)
-                    .map(|encoder| Made { encoder, gives_way })
+                hardware(made.fetch_add(1, Ordering::SeqCst), region).map(|encoder| Made {
+                    encoder,
+                    gives_way,
+                    info: fake_info(HARDWARE),
+                })
             }
         });
         let reporter = problems.clone();
@@ -1875,6 +1981,100 @@ mod tests {
         assert!(text.contains("cpu ") && text.contains("auto "), "{text}");
         choose_encoder(Some("auto".into()));
         assert_eq!(chosen_encoder(), None);
+    }
+
+    /// The encoders a pipeline reported, waiting a moment for the last.
+    async fn reported(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ib_encode::EncoderInfo>,
+    ) -> Vec<(String, bool, bool)> {
+        let mut seen = Vec::new();
+        while let Ok(Some(info)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            seen.push((info.name, info.software, info.first_choice));
+        }
+        seen
+    }
+
+    /// The pipeline reports its encoder when the first one starts, and
+    /// again when it falls back to software; the rebuilds of the hardware
+    /// encoder in between are the same encoder and are not reported.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_encoder_is_reported_at_start_and_on_fallback() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |n, region| {
+                Ok(Flaky::boxed(
+                    HARDWARE,
+                    region,
+                    Some(if n == 0 { 2 } else { 0 }),
+                ))
+            },
+            true,
+            tx,
+            &problems,
+        );
+        let (info_tx, mut info_rx) = tokio::sync::mpsc::unbounded_channel();
+        faked.pipeline.report_encoders(info_tx);
+        next_chunks(&mut rx, 5).await;
+        assert!(faked.fell_back());
+        drop(faked.pipeline);
+        assert_eq!(
+            reported(&mut info_rx).await,
+            [("hard".into(), false, true), ("soft".into(), true, false)]
+        );
+    }
+
+    /// Asked for its encoder after it started, a pipeline reports the one
+    /// running; a rebuild on the same encoder isn't reported again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_running_encoder_is_reported_once() {
+        let problems = Problems::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let faked = start_faked(
+            |n, region| Ok(Flaky::boxed(HARDWARE, region, (n == 0).then_some(2))),
+            true,
+            tx,
+            &problems,
+        );
+        next_chunks(&mut rx, 1).await;
+        let (info_tx, mut info_rx) = tokio::sync::mpsc::unbounded_channel();
+        faked.pipeline.report_encoders(info_tx);
+        next_chunks(&mut rx, 4).await;
+        assert_eq!(faked.hardware_made(), 2, "rebuilt once");
+        drop(faked.pipeline);
+        assert_eq!(reported(&mut info_rx).await, [("hard".into(), false, true)]);
+    }
+
+    /// The encoder the user chose is the intended one, even the CPU or one
+    /// that isn't first; without a choice it is the list's first. Any
+    /// other is a fallback, as is the first once given up.
+    #[test]
+    fn the_chosen_or_first_encoder_is_the_one_meant() {
+        let first = Some(("media-foundation", "igpu"));
+        assert!(meant_to_use(Some("cpu"), first, "openh264", "cpu"));
+        assert!(meant_to_use(
+            Some("dgpu"),
+            first,
+            "media-foundation",
+            "dgpu"
+        ));
+        assert!(!meant_to_use(
+            Some("dgpu"),
+            first,
+            "media-foundation",
+            "igpu"
+        ));
+        assert!(!meant_to_use(Some("dgpu"), first, "openh264", "cpu"));
+        assert!(meant_to_use(None, first, "media-foundation", "igpu"));
+        assert!(!meant_to_use(None, first, "media-foundation", "dgpu"));
+        assert!(!meant_to_use(None, first, "openh264", "cpu"));
+        assert!(!meant_to_use(
+            None,
+            Some(("vaapi", "renderD128")),
+            "openh264",
+            "cpu"
+        ));
     }
 
     /// A hardware encoder given up for the process (VA-API) is reported in
@@ -2285,6 +2485,7 @@ mod tests {
                 Ok(Made {
                     encoder: Flaky::boxed(HARDWARE, region, None),
                     gives_way: false,
+                    info: fake_info(HARDWARE),
                 })
             });
             let clock = std::sync::Arc::clone(&now);

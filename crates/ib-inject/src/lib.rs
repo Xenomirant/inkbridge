@@ -19,6 +19,7 @@ mod macos_keys;
 mod pinch;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod portal;
+mod primary;
 mod tracker;
 #[cfg(windows)]
 mod windows;
@@ -32,6 +33,7 @@ pub use macos::{MacPenSink, main_display, pen_access_granted};
 pub use pinch::{POINTS_PER_DOUBLING, PinchZoom};
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub use portal::PortalPointerSink;
+pub use primary::PrimaryTouch;
 pub use tracker::{PenTracker, Step};
 #[cfg(windows)]
 pub use windows::WindowsPenSink;
