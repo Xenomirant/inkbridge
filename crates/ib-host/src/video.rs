@@ -7,7 +7,7 @@
 //! decoder stays in sync and no keyframe is needed; the bitrate is lowered
 //! and the newest picture is sent as soon as there is room.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -34,6 +34,15 @@ const FPS: u16 = 60;
 /// hardware path is not limited.
 const SHARED_SOFTWARE_MAX_PIXELS: u64 = 1280 * 720;
 const SHARED_SOFTWARE_FPS: u16 = 30;
+
+/// How many times a pipeline tries to start capture of an unavailable
+/// screen before it gives up and reports it, [`START_RETRY`] apart (about
+/// 1.75 s in all), and for how long at most when each try is slow. The OS
+/// may refuse to capture a display for a moment while it reconfigures the
+/// desktop (after an extra screen is removed).
+const START_TRIES: u32 = 8;
+const START_RETRY: Duration = Duration::from_millis(250);
+const START_RETRY_FOR: Duration = Duration::from_secs(2);
 
 /// How often a pipeline with a reduced software encoder looks whether it
 /// runs alone now.
@@ -373,8 +382,10 @@ impl VideoPipeline {
         let reporter = problems.clone();
         Self::spawn(
             move || {
-                Pipeline::new(source, fallback, region, client_max, reporter)
-                    .map(|p| Pipeline { software, ..p })
+                Ok(Pipeline {
+                    software,
+                    ..Pipeline::new(source, fallback, region, client_max, reporter)
+                })
             },
             out,
             problems,
@@ -413,6 +424,12 @@ impl VideoPipeline {
 
     pub fn set_bitrate(&self, kbps: u32) {
         let _ = self.commands.send(VideoCommand::Bitrate(kbps));
+    }
+
+    /// Whether it still runs: `false` once capture couldn't start or the
+    /// stream failed (raised as a problem), so the picture is frozen.
+    pub fn running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// Holds the picture to [`IDLE_FPS`] while `tablet` is idle
@@ -692,6 +709,9 @@ fn run(
     out: &tokio::sync::mpsc::Sender<VideoChunk>,
     problems: &Problems,
 ) -> anyhow::Result<()> {
+    if p.begin(commands)? == Flow::Stop {
+        return Ok(());
+    }
     // The screen is captured: this session's capture problem from an
     // earlier try is solved (another session's stays). So is a missing
     // Screen Recording permission, which is the process's.
@@ -771,15 +791,15 @@ struct Pipeline {
 }
 
 impl Pipeline {
+    /// A pipeline for `region`; capture starts with [`begin`](Self::begin).
     fn new(
-        mut source: Box<dyn ScreenSource>,
+        source: Box<dyn ScreenSource>,
         fallback: Option<SourceFactory>,
         region: Region,
         client_max: (u32, u32),
         problems: Problems,
-    ) -> anyhow::Result<Self> {
-        start_capture(source.as_mut(), region, client_max)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             source,
             fallback,
             region,
@@ -806,7 +826,52 @@ impl Pipeline {
             was_idle: false,
             clock: Box::new(ib_clock::now_us),
             told: Told::default(),
-        })
+        }
+    }
+
+    /// Starts capture. A screen that is unavailable is tried again,
+    /// [`START_TRIES`] times in all, [`START_RETRY`] apart, for at most
+    /// [`START_RETRY_FOR`]: right after a display change (an extra screen
+    /// removed) the OS may refuse to capture a display for a moment. The
+    /// commands that arrive meanwhile are followed; [`Flow::Stop`] if one
+    /// stops the pipeline. Other errors are not tried again: waiting grants
+    /// no permission, and a start the system failed fails again.
+    fn begin(&mut self, commands: &Receiver<VideoCommand>) -> anyhow::Result<Flow> {
+        let began = std::time::Instant::now();
+        let mut tries = 1;
+        loop {
+            match start_capture(self.source.as_mut(), self.region, self.client_max) {
+                Ok(()) => return Ok(Flow::Continue),
+                Err(e @ ib_capture::CaptureError::Unavailable(_))
+                    if tries < START_TRIES && began.elapsed() < START_RETRY_FOR =>
+                {
+                    tracing::warn!(tries, "screen capture didn't start, trying again: {e}");
+                }
+                Err(e) => return Err(e.into()),
+            }
+            tries += 1;
+            let until = std::time::Instant::now() + START_RETRY;
+            loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                match commands.recv_timeout(left) {
+                    Ok(VideoCommand::SetRegion(r)) => self.region = r,
+                    Ok(VideoCommand::Keyframe) => self.force_key = true,
+                    Ok(VideoCommand::Bitrate(kbps)) => self.rate.requested = kbps,
+                    Ok(VideoCommand::PaceBy(tablet)) => self.idle = Some(tablet),
+                    Ok(VideoCommand::ReportEncoders(to)) => {
+                        // No encoder yet: the first one is reported once
+                        // capture starts and it is made.
+                        self.told.to = Some(to);
+                        self.told.last = None;
+                        self.report_encoder();
+                    }
+                    Ok(VideoCommand::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                        return Ok(Flow::Stop);
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                }
+            }
+        }
     }
 
     /// One frame: the commands, the next input, and its encoding.
@@ -1246,6 +1311,179 @@ mod tests {
         assert_eq!(problems.status().borrow().problems, []);
     }
 
+    /// Tests of trying capture again while a display change settles.
+    mod capture_retry {
+        use super::*;
+        use ib_capture::CaptureError;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::sync::{Arc, Mutex};
+
+        /// A screen that counts its starts and keeps the region of the
+        /// last one that worked; `refuse`, if set, fails every start.
+        struct Counting {
+            inner: FakeScreenSource,
+            refuse: Option<fn() -> CaptureError>,
+            starts: Arc<AtomicU32>,
+            started: Arc<Mutex<Option<Region>>>,
+        }
+
+        impl ScreenSource for Counting {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+            fn displays(&self) -> Result<Vec<ib_capture::Display>, CaptureError> {
+                self.inner.displays()
+            }
+            fn start(&mut self, region: Region) -> Result<(), CaptureError> {
+                self.starts.fetch_add(1, SeqCst);
+                if let Some(refuse) = self.refuse {
+                    return Err(refuse());
+                }
+                self.inner.start(region)?;
+                *self.started.lock().unwrap() = Some(region);
+                Ok(())
+            }
+            fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame>, CaptureError> {
+                self.inner.next_frame(timeout)
+            }
+        }
+
+        type Started = Arc<Mutex<Option<Region>>>;
+
+        /// A pipeline on `inner` (or a screen refusing every start with
+        /// `refuse`), its start count and the region it started with.
+        fn start(
+            inner: FakeScreenSource,
+            refuse: Option<fn() -> CaptureError>,
+            out: tokio::sync::mpsc::Sender<VideoChunk>,
+            problems: &Problems,
+        ) -> (VideoPipeline, Arc<AtomicU32>, Started) {
+            let source = Counting {
+                inner,
+                refuse,
+                starts: Arc::default(),
+                started: Arc::default(),
+            };
+            let (starts, started) = (Arc::clone(&source.starts), Arc::clone(&source.started));
+            let p = start_alone(Box::new(source), None, small(), (1920, 1080), out, problems);
+            (p.unwrap(), starts, started)
+        }
+
+        /// Waits up to 5 s for `done`.
+        fn wait(done: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(done(), "in time");
+        }
+
+        /// Capture of a display that the OS is still reconfiguring fails
+        /// for a moment: the pipeline tries again, frames flow, and no
+        /// problem is raised.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn capture_that_fails_to_start_a_few_times_is_tried_again() {
+            let problems = Problems::default();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let (p, starts, _) = start(FakeScreenSource::failing_starts(3), None, tx, &problems);
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a picture within the retries")
+                .expect("frames flow");
+            assert_eq!(starts.load(SeqCst), 4);
+            assert!(p.running());
+            assert_eq!(problems.status().borrow().problems, []);
+        }
+
+        /// Capture that never starts is tried up to [`START_TRIES`] times,
+        /// then reported within about two seconds; the pipeline has
+        /// stopped. A slow machine that oversleeps the waits may reach
+        /// [`START_RETRY_FOR`] before the last try, so the count is a range.
+        #[test]
+        fn capture_that_keeps_failing_is_reported_after_a_bounded_time() {
+            let problems = Problems::default();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let began = std::time::Instant::now();
+            let unavailable = FakeScreenSource::unavailable("no display connected");
+            let (p, starts, _) = start(unavailable, None, tx, &problems);
+            wait(|| !p.running());
+            let took = began.elapsed();
+            assert!(took <= Duration::from_secs(3), "{took:?}");
+            let n = starts.load(SeqCst);
+            assert!((2..=START_TRIES).contains(&n), "{n} starts");
+            assert!(problems.has(ProblemKind::ScreenCapture));
+        }
+
+        /// Only an unavailable screen is tried again: waiting grants no
+        /// permission, and a start the system failed fails again.
+        #[test]
+        fn only_an_unavailable_screen_is_tried_again() {
+            // On macOS a denied permission is the Screen Recording problem.
+            let denied = if cfg!(target_os = "macos") {
+                ProblemKind::ScreenRecording
+            } else {
+                ProblemKind::ScreenCapture
+            };
+            let errors: [(fn() -> CaptureError, ProblemKind); 2] = [
+                (
+                    || CaptureError::PermissionDenied("not granted".into()),
+                    denied,
+                ),
+                (
+                    || CaptureError::Failed("the system said no".into()),
+                    ProblemKind::ScreenCapture,
+                ),
+            ];
+            for (refuse, kind) in errors {
+                let problems = Problems::default();
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let (p, starts, _) =
+                    start(FakeScreenSource::default(), Some(refuse), tx, &problems);
+                wait(|| !p.running());
+                assert_eq!(starts.load(SeqCst), 1);
+                assert!(problems.has(kind));
+            }
+        }
+
+        /// A pipeline stopped while it waits to try again stops at once,
+        /// without raising a problem.
+        #[test]
+        fn a_pipeline_waiting_to_retry_capture_stops_at_once() {
+            let problems = Problems::default();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let unavailable = FakeScreenSource::unavailable("no display connected");
+            let (p, starts, _) = start(unavailable, None, tx, &problems);
+            wait(|| starts.load(SeqCst) > 0);
+            let stopping = std::time::Instant::now();
+            drop(p);
+            assert!(
+                stopping.elapsed() < START_RETRY * 2,
+                "{:?}",
+                stopping.elapsed()
+            );
+            assert_eq!(problems.status().borrow().problems, []);
+        }
+
+        /// A region set while capture waits to be tried again is the one
+        /// it starts with.
+        #[test]
+        fn a_region_set_while_waiting_to_retry_is_the_one_captured() {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let failing = FakeScreenSource::failing_starts(2);
+            let (p, starts, started) = start(failing, None, tx, &Problems::default());
+            wait(|| starts.load(SeqCst) > 0);
+            let moved = Region {
+                x: 8,
+                y: 4,
+                width: 32,
+                height: 24,
+            };
+            p.set_region(moved);
+            wait(|| started.lock().unwrap().is_some());
+            assert_eq!(*started.lock().unwrap(), Some(moved));
+        }
+    }
+
     /// Falling back from the hardware encoder to the CPU is reported, with
     /// why the hardware path failed.
     #[test]
@@ -1258,8 +1496,7 @@ mod tests {
             small(),
             (1920, 1080),
             problems.clone(),
-        )
-        .unwrap();
+        );
         p.fall_back(&anyhow::anyhow!("no H.264 encoder on this GPU"))
             .unwrap();
         let status = problems.status().borrow().clone();
@@ -1454,7 +1691,7 @@ mod tests {
                     small(),
                     (1920, 1080),
                     reporter,
-                )?;
+                );
                 p.encoders = encoders;
                 p.given_up = given_up;
                 Ok(p)
@@ -2243,8 +2480,7 @@ mod tests {
                 small(),
                 (1920, 1080),
                 Problems::default(),
-            )
-            .unwrap();
+            );
             pipeline.encoders = Box::new(|_frame, region, _max, _given_up, _shared| {
                 Ok(Made {
                     encoder: Flaky::boxed(HARDWARE, region, None),
@@ -2255,6 +2491,7 @@ mod tests {
             let clock = std::sync::Arc::clone(&now);
             pipeline.clock = Box::new(move || clock.load(std::sync::atomic::Ordering::SeqCst));
             let (commands, commands_rx) = channel();
+            assert_eq!(pipeline.begin(&commands_rx).unwrap(), Flow::Continue);
             let (out, chunks) = tokio::sync::mpsc::channel(4);
             Self {
                 pipeline,

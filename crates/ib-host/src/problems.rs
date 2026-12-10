@@ -172,8 +172,8 @@ impl HostProblem {
         Self {
             kind: ProblemKind::ScreenCapture,
             summary: format!("The tablet can't show this screen ({detail})."),
-            fix: "The pen works without the picture. Connect the tablet again to retry; \
-                  Inkbridge's log has the details."
+            fix: "The pen works without the picture. Connect the tablet again, or choose its \
+                  display again, to retry; Inkbridge's log has the details."
                 .into(),
         }
     }
