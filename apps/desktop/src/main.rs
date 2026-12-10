@@ -226,6 +226,10 @@ struct AdvancedView {
     encoder: Option<String>,
     /// The encoders to choose from, hardware first.
     encoders: Vec<EncoderView>,
+    /// macOS: the screen is captured without the system picker (ADR-0020).
+    direct_capture: bool,
+    /// macOS: the picker can be used, so direct capture is a choice.
+    screen_picker: bool,
 }
 
 /// A video encoder as the window lists it.
@@ -266,6 +270,8 @@ fn advanced(app: AppHandle) -> AdvancedView {
         extra_screen_installed: ib_host::platform::extend_supported(),
         encoder: settings.encoder,
         encoders: encoder_views(),
+        direct_capture: settings.direct_capture,
+        screen_picker: ib_host::platform::screen_picker_available(),
     }
 }
 
@@ -303,6 +309,16 @@ async fn set_adb(app: AppHandle, enabled: bool) -> Result<(), String> {
 async fn set_several_tablets(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut s = settings::load();
     s.several_tablets = enabled;
+    settings::save(&s).map_err(|e| e.to_string())?;
+    restart_service(&app)
+}
+
+/// Turns "Capture the screen without asking" on or off (macOS, ADR-0020);
+/// the host restarts to apply it (the tablets connected now connect again).
+#[tauri::command]
+async fn set_direct_capture(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut s = settings::load();
+    s.direct_capture = enabled;
     settings::save(&s).map_err(|e| e.to_string())?;
     restart_service(&app)
 }
@@ -805,6 +821,7 @@ fn main() {
             set_adb,
             set_several_tablets,
             set_encoder,
+            set_direct_capture,
             install_extra_screen,
             remove_extra_screen,
             fix_usb_routing,
@@ -936,6 +953,18 @@ mod tests {
             ..settings::Settings::default()
         });
         assert_eq!(on.max_sessions(), 2);
+    }
+
+    /// The app shows macOS's screen picker unless "Capture the screen
+    /// without asking" is on (ADR-0020).
+    #[test]
+    fn direct_capture_reaches_the_host() {
+        assert!(options_from(&settings::Settings::default()).screen_picked());
+        let direct = options_from(&settings::Settings {
+            direct_capture: true,
+            ..settings::Settings::default()
+        });
+        assert!(!direct.screen_picked());
     }
 
     /// The chosen encoder reaches the host; none is automatic.

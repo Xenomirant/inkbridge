@@ -25,6 +25,10 @@ const DISPLAYS_FILE: &str = "displays.txt";
 
 /// How to start the host. The defaults are the plain `inkbridge-host`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, as the settings and flags set them"
+)]
 pub struct ServiceOptions {
     pub port: u16,
     /// Display to show, numbered from 1 as `--list-displays` prints them.
@@ -49,6 +53,11 @@ pub struct ServiceOptions {
     /// Advanced: the encode device to use ([`crate::video::encoders`]);
     /// `None` chooses automatically (hardware, the capture GPU's first).
     pub encoder: Option<String>,
+    /// Advanced (macOS): capture any display with the Screen Recording
+    /// permission instead of the ones chosen in the system picker
+    /// (ADR-0020). Only the app shows the picker: the terminal and
+    /// background host always capture directly.
+    pub direct_capture: bool,
     /// Extra screens a crashed host left on the desktop. Tests pass
     /// [`LeftoverScreens::Leave`]: they must never change the displays.
     pub leftover_screens: LeftoverScreens,
@@ -67,6 +76,12 @@ impl ServiceOptions {
             1
         }
     }
+
+    /// Whether the screen is captured only once chosen in macOS's picker
+    /// (ADR-0020): in the app, unless direct capture is turned on.
+    pub fn screen_picked(&self) -> bool {
+        self.runner == Runner::App && !self.direct_capture
+    }
 }
 
 impl Default for ServiceOptions {
@@ -81,6 +96,7 @@ impl Default for ServiceOptions {
             several_tablets: false,
             max_tablets: DEFAULT_MAX_TABLETS,
             encoder: None,
+            direct_capture: false,
             leftover_screens: LeftoverScreens::default(),
         }
     }
@@ -144,6 +160,12 @@ impl Service {
     pub fn start(options: &ServiceOptions) -> anyhow::Result<Self> {
         platform::init_process();
         crate::video::choose_encoder(options.encoder.clone());
+        #[cfg(target_os = "macos")]
+        ib_capture::set_mac_capture(if options.screen_picked() {
+            ib_capture::MacCapture::Picker
+        } else {
+            ib_capture::MacCapture::Direct
+        });
         // After a crash or restart the driver's monitor may be left on the
         // desktop; it belongs there only while a tablet is an extra screen.
         leftovers::at_startup(options.leftover_screens, platform::extend_by_default());
@@ -441,6 +463,29 @@ impl KeySink for LoggingSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the app shows macOS's screen picker, unless direct capture is
+    /// turned on; the terminal and background host capture directly.
+    #[test]
+    fn only_the_app_waits_for_the_screen_to_be_picked() {
+        let app = ServiceOptions {
+            runner: Runner::App,
+            ..ServiceOptions::default()
+        };
+        assert!(app.screen_picked());
+        let direct = ServiceOptions {
+            direct_capture: true,
+            ..app
+        };
+        assert!(!direct.screen_picked());
+        for runner in [Runner::Cli, Runner::Background] {
+            let host = ServiceOptions {
+                runner,
+                ..ServiceOptions::default()
+            };
+            assert!(!host.screen_picked(), "{runner:?}");
+        }
+    }
 
     /// The whole host starts on a free port with a fake pen, reports no
     /// tablet, opens pairing on request and stops cleanly, keeping to its

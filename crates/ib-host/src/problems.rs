@@ -52,6 +52,9 @@ impl Runner {
 /// The kinds of problem, at most one of each at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProblemKind {
+    /// The tablet waits for the screen to be chosen in macOS's picker
+    /// (ADR-0020).
+    ChooseScreen,
     /// macOS hasn't allowed screen recording.
     ScreenRecording,
     /// macOS hasn't allowed posting input (Accessibility).
@@ -68,7 +71,8 @@ pub enum ProblemKind {
 
 impl ProblemKind {
     /// Every kind, for looking one up by [`id`](Self::id).
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::ChooseScreen,
         Self::ScreenRecording,
         Self::Accessibility,
         Self::PenInjection,
@@ -80,6 +84,7 @@ impl ProblemKind {
     /// A stable name, for a user interface to refer to the kind.
     pub fn id(self) -> &'static str {
         match self {
+            Self::ChooseScreen => "choose-screen",
             Self::ScreenRecording => "screen-recording",
             Self::Accessibility => "accessibility",
             Self::PenInjection => "pen-injection",
@@ -97,7 +102,10 @@ impl ProblemKind {
     /// Whether it belongs to a session: each session has its own, cleared
     /// when the session ends (the next one tries again).
     pub fn per_session(self) -> bool {
-        matches!(self, Self::ScreenCapture | Self::SoftwareEncoder)
+        matches!(
+            self,
+            Self::ChooseScreen | Self::ScreenCapture | Self::SoftwareEncoder
+        )
     }
 
     /// The pane of macOS System Settings where the user fixes it.
@@ -163,6 +171,23 @@ impl HostProblem {
                  still does nothing afterwards, {}.",
                 runner.allowed_app(),
                 runner.restart()
+            ),
+        }
+    }
+
+    /// The tablet waits for the screen to be chosen in macOS's picker;
+    /// `detail` says which display and how (the capture backend's message).
+    pub fn choose_screen(detail: &str) -> Self {
+        let mut fix = detail.to_owned();
+        if let Some(first) = fix.get(..1) {
+            fix.replace_range(..1, &first.to_uppercase());
+        }
+        Self {
+            kind: ProblemKind::ChooseScreen,
+            summary: "The tablet is waiting for you to choose the screen it shows.".into(),
+            fix: format!(
+                "{fix}. The pen works meanwhile. To skip this, turn on \"Capture the screen \
+                 without asking\" under Advanced."
             ),
         }
     }
@@ -364,6 +389,7 @@ impl Problems {
             .chain()
             .find_map(|cause| cause.downcast_ref::<ib_capture::CaptureError>());
         match capture {
+            Some(ib_capture::CaptureError::NotChosen(detail)) => HostProblem::choose_screen(detail),
             Some(ib_capture::CaptureError::PermissionDenied(_)) if cfg!(target_os = "macos") => {
                 HostProblem::screen_recording(self.runner)
             }
@@ -577,6 +603,16 @@ mod tests {
             ProblemKind::ScreenCapture
         };
         assert_eq!(kinds(&problems), [expected]);
+
+        let problems = Problems::new(Runner::App);
+        let waiting = anyhow::Error::new(ib_capture::CaptureError::NotChosen(
+            "choose “Studio Display” in the window macOS shows on this Mac".into(),
+        ));
+        problems.capture_failed(&waiting);
+        assert_eq!(kinds(&problems), [ProblemKind::ChooseScreen]);
+        let fix = problems.status().borrow().problems[0].fix.clone();
+        assert!(fix.starts_with("Choose “Studio Display”"), "{fix}");
+        assert!(fix.contains("without asking"), "{fix}");
 
         let problems = Problems::new(Runner::App);
         problems.capture_failed(&anyhow::anyhow!("encoder broke"));

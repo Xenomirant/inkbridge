@@ -203,6 +203,8 @@ async function loadAdvanced() {
   $("autostart").checked = a.autostart;
   $("adb").checked = a.adb;
   $("several-tablets").checked = a.several_tablets;
+  $("direct-capture-option").hidden = !a.screen_picker;
+  $("direct-capture").checked = a.direct_capture;
   const enc = $("encoder");
   enc.replaceChildren();
   const auto = new Option("Automatic (recommended)", "auto");
@@ -256,6 +258,18 @@ $("several-tablets").onchange = async (e) => {
     $("advanced-note").textContent = e.target.checked
       ? "Several tablets at once is on. Open Inkbridge on each tablet."
       : "One tablet at a time: a tablet you open takes over from the other.";
+  } catch (err) {
+    $("advanced-note").textContent = String(err);
+  }
+  loadAdvanced();
+};
+$("direct-capture").onchange = async (e) => {
+  $("advanced-note").textContent = "Restarting Inkbridge…";
+  try {
+    await invoke("set_direct_capture", { enabled: e.target.checked });
+    $("advanced-note").textContent = e.target.checked
+      ? "Inkbridge captures the screen without asking. Allow Screen Recording when macOS asks."
+      : "This Mac asks which screen to show when a tablet first needs one.";
   } catch (err) {
     $("advanced-note").textContent = String(err);
   }

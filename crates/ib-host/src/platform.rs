@@ -151,6 +151,19 @@ pub fn capture_source(
     ib_capture::platform_source()
 }
 
+/// Whether this Mac can capture the display chosen in the system picker
+/// (ADR-0020), so "capture without asking" is a choice.
+pub fn screen_picker_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ib_capture::picker_supported()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Whether sessions can stream the screen. On macOS this doesn't touch the
 /// capture backend, so the Screen Recording prompt appears when a tablet
 /// first connects rather than when the host starts.

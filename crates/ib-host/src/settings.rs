@@ -22,6 +22,10 @@ pub struct Settings {
     /// Advanced: the video encoder (a GPU, or the CPU) by its id from
     /// `inkbridge-host --list-encoders`; `None` chooses automatically.
     pub encoder: Option<String>,
+    /// Advanced (macOS): capture the screen without asking, with the
+    /// Screen Recording permission, instead of the display chosen in the
+    /// system picker (ADR-0020).
+    pub direct_capture: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +35,7 @@ impl Default for Settings {
             several_tablets: false,
             max_tablets: crate::service::DEFAULT_MAX_TABLETS,
             encoder: None,
+            direct_capture: false,
         }
     }
 }
@@ -92,6 +97,7 @@ pub fn options(settings: &Settings, runner: crate::Runner) -> crate::service::Se
         several_tablets: settings.several_tablets,
         max_tablets: settings.max_tablets,
         encoder: settings.encoder.clone(),
+        direct_capture: settings.direct_capture,
         runner,
         ..crate::service::ServiceOptions::default()
     }
@@ -143,6 +149,17 @@ mod tests {
         assert!(with(&s, "adb", "yes").is_err(), "a string isn't a bool");
         let unknown = with(&s, "colour", "blue").unwrap_err();
         assert!(unknown.contains("adb"), "{unknown}");
+    }
+
+    /// Settings saved before direct capture existed keep the picker
+    /// (ADR-0020); turned on, it reaches the host.
+    #[test]
+    fn direct_capture_is_off_until_turned_on() {
+        let s: Settings = serde_json::from_str(r#"{"adb": false}"#).unwrap();
+        assert!(!s.direct_capture);
+        let on = with(&s, "direct_capture", "true").unwrap();
+        assert!(options(&on, crate::Runner::App).direct_capture);
+        assert!(!options(&s, crate::Runner::App).direct_capture);
     }
 
     #[test]

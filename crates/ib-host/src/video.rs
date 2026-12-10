@@ -709,7 +709,10 @@ fn run(
     out: &tokio::sync::mpsc::Sender<VideoChunk>,
     problems: &Problems,
 ) -> anyhow::Result<()> {
-    if p.begin(commands)? == Flow::Stop {
+    let begun = p.begin(commands);
+    // Chosen, or no longer wanted: the tablet doesn't wait for a choice.
+    problems.clear(ProblemKind::ChooseScreen);
+    if begun? == Flow::Stop {
         return Ok(());
     }
     // The screen is captured: this session's capture problem from an
@@ -834,14 +837,28 @@ impl Pipeline {
     /// [`START_RETRY_FOR`]: right after a display change (an extra screen
     /// removed) the OS may refuse to capture a display for a moment. The
     /// commands that arrive meanwhile are followed; [`Flow::Stop`] if one
-    /// stops the pipeline. Other errors are not tried again: waiting grants
-    /// no permission, and a start the system failed fails again.
+    /// stops the pipeline. A screen the user hasn't chosen yet (macOS's
+    /// picker, ADR-0020) is tried as long as it takes, with the problem
+    /// saying what to choose. Other errors are not tried again: waiting
+    /// grants no permission, and a start the system failed fails again.
     fn begin(&mut self, commands: &Receiver<VideoCommand>) -> anyhow::Result<Flow> {
-        let began = std::time::Instant::now();
+        let mut began = std::time::Instant::now();
         let mut tries = 1;
+        let mut waited = false;
         loop {
             match start_capture(self.source.as_mut(), self.region, self.client_max) {
                 Ok(()) => return Ok(Flow::Continue),
+                Err(ib_capture::CaptureError::NotChosen(why)) => {
+                    if !waited {
+                        tracing::info!("waiting for the screen to be chosen: {why}");
+                    }
+                    waited = true;
+                    self.problems.raise(HostProblem::choose_screen(&why));
+                    // The tries for an unavailable screen count from the
+                    // choice on.
+                    began = std::time::Instant::now();
+                    tries = 0;
+                }
                 Err(e @ ib_capture::CaptureError::Unavailable(_))
                     if tries < START_TRIES && began.elapsed() < START_RETRY_FOR =>
                 {
@@ -1392,6 +1409,38 @@ mod tests {
                 .expect("frames flow");
             assert_eq!(starts.load(SeqCst), 4);
             assert!(p.running());
+            assert_eq!(problems.status().borrow().problems, []);
+        }
+
+        /// A screen not chosen yet in macOS's picker (ADR-0020) is waited
+        /// for longer than an unavailable one, with the problem saying what
+        /// to choose; once chosen, frames flow and the problem goes.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_screen_not_chosen_yet_is_waited_for() {
+            let problems = Problems::default();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let unchosen = FakeScreenSource::chosen_after(START_TRIES + 2);
+            let (p, starts, _) = start(unchosen, None, tx, &problems);
+            wait(|| starts.load(SeqCst) > 1);
+            assert!(problems.has(ProblemKind::ChooseScreen));
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("a picture once chosen")
+                .expect("frames flow");
+            assert_eq!(starts.load(SeqCst), START_TRIES + 3);
+            assert!(p.running());
+            assert_eq!(problems.status().borrow().problems, []);
+        }
+
+        /// The tablet stops waiting (it chose another display, or left):
+        /// the choice it waited for is no longer asked for.
+        #[test]
+        fn a_pipeline_stopped_while_waiting_for_a_choice_drops_the_problem() {
+            let problems = Problems::default();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let (p, starts, _) = start(FakeScreenSource::chosen_after(1000), None, tx, &problems);
+            wait(|| starts.load(SeqCst) > 0 && problems.has(ProblemKind::ChooseScreen));
+            drop(p);
             assert_eq!(problems.status().borrow().problems, []);
         }
 
