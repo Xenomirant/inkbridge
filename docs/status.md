@@ -737,8 +737,29 @@ Also, the reason for a failed handshake was never found on macOS and Linux: the 
 recorded it under the relay's IPv4-mapped address, and the relay asked with plain IPv4, so "The
 iPad … on USB is waiting for another computer" never appeared. One key now (`Failures::key`).
 Tests: `a_relay_ends_when_the_host_closes_its_side`, `the_host_lets_go_of_part_of_a_session`,
-`the_host_says_why_on_a_dual_stack_listener_too`; each failed before its fix. Not yet checked live
-with the fix.
+`the_host_says_why_on_a_dual_stack_listener_too`; each failed before its fix.
+
+With the host fixed it dialled again every 5 s, and the iPad, in front and unlocked, still didn't
+answer for 90 s. The client core's log on the iPad (ADR-0019, new) showed why, in a reproduction
+(the host restarted while the iPad was in session):
+- Each reconnect first dialled `127.0.0.1` at the computer's port, meant for `adb reverse` on
+  Android. On an iPad that is its own cable listener: two TLS clients met ("got ClientHello when
+  expecting ServerHello") and the cable's wait ended at once, so the iPad came back only if the
+  network reached the computer. Now only Android and desktop builds try loopback
+  (`UsbLink::adb_reverse`).
+- A dropped session's reconnect listened on the cable only for the pad's loop interval (1.5 s),
+  while its network dials took about 6 s, so the cable refused the computer most of the time. It
+  now listens for the whole attempt, as long as a tap's (`CONNECT_WAIT`, 8 s).
+
+Checked live on 2026-12-10 (Mac host, iPad on `usbmuxd`, TB331FC on adb): with the host restarted
+while the iPad was in session, the iPad was back on the cable 1 s after the host started, on its
+first dial. Tests: `an_ipad_never_dials_its_own_cable_port`,
+`a_dropped_session_comes_back_over_the_cable_while_the_network_is_silent`.
+
+Follow-up: the home screen's cable wait (`Client::wait_usb`) listens for one paired computer at a
+time, taking turns every 2 s. With two computers paired, every other turn refuses the one on the
+cable ("The iPad … is waiting for another computer"), which delays a connection by up to 2 s per
+other computer. It could accept any paired computer on the cable.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
