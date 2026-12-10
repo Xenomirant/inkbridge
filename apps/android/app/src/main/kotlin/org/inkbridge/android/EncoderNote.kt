@@ -8,6 +8,5 @@ package org.inkbridge.android
  */
 object EncoderNote {
     /** The detailed status line, with the core's [encoder] note when there is one. */
-    fun status(line: String, encoder: String?): String =
-        if (encoder.isNullOrBlank()) line else "$line · $encoder"
+    fun status(line: String, encoder: String?): String = if (encoder.isNullOrBlank()) line else "$line · $encoder"
 }
