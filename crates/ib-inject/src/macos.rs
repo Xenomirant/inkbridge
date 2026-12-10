@@ -117,7 +117,6 @@ pub struct MacPenSink {
     scroll_carry: (f64, f64),
     /// A pinch on the tablet, zooming as Ctrl + scroll.
     pinch: PinchZoom,
-    zoom_carry: f64,
     access: Access,
     /// Where key and zoom events go: the focused app, or (tests) one process.
     key_target: Option<i32>,
@@ -209,7 +208,6 @@ impl MacPenSink {
             last: CGPoint { x: 0.0, y: 0.0 },
             scroll_carry: (0.0, 0.0),
             pinch: PinchZoom::default(),
-            zoom_carry: 0.0,
             access: Access::default(),
             key_target: None,
         }
@@ -221,6 +219,12 @@ impl MacPenSink {
             x: self.origin.x + at.x / self.scale,
             y: self.origin.y + at.y / self.scale,
         }
+    }
+
+    /// Presses or releases Control for a pinch's zoom scrolls.
+    fn zoom_key(&self, down: bool) -> Result<(), InjectError> {
+        let (code, flags) = crate::macos_keys::CONTROL_DOWN;
+        self.post_key(code, down, if down { flags } else { 0 }, None)
     }
 
     /// Posts one key event with exactly `flags`, so modifiers held on the
@@ -395,6 +399,9 @@ impl PenSink for MacPenSink {
     }
 
     fn release(&mut self) -> Result<(), InjectError> {
+        if self.pinch.end() && self.access.ready()? {
+            self.zoom_key(false)?;
+        }
         let steps = self.tracker.step(PenState::OutOfRange);
         self.apply(&steps, &PenSample::default())
     }
@@ -410,25 +417,37 @@ impl PenSink for MacPenSink {
 
 impl PointerSink for MacPenSink {
     /// A pinch zooms as Ctrl + scroll: macOS has no documented way to post
-    /// a pinch gesture, and apps that zoom understand this one.
+    /// a pinch gesture, and apps that zoom understand this one. Control is
+    /// pressed and released as a key around the pinch's scrolls (see
+    /// [`PinchZoom`]).
     fn touch(&mut self, frame: &[TouchPoint]) -> Result<(), InjectError> {
-        let zoom = self.pinch.frame(frame);
+        let step = self.pinch.frame(frame);
         if !self.access.ready()? {
             return Ok(());
         }
-        let steps = whole_units(&mut self.zoom_carry, zoom);
-        if steps == 0 {
-            return Ok(());
+        if step.press {
+            self.zoom_key(true)?;
         }
-        let event =
-            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, steps, 0, 0);
-        let Some(e) = event.as_deref() else {
-            return Err(InjectError::Rejected("could not create the event".into()));
-        };
-        CGEvent::set_flags(Some(e), CGEventFlags::MaskControl);
-        match self.key_target {
-            Some(pid) => CGEvent::post_to_pid(pid, Some(e)),
-            None => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(e)),
+        if step.scroll != 0 {
+            let event = CGEvent::new_scroll_wheel_event2(
+                None,
+                CGScrollEventUnit::Pixel,
+                1,
+                step.scroll,
+                0,
+                0,
+            );
+            let Some(e) = event.as_deref() else {
+                return Err(InjectError::Rejected("could not create the event".into()));
+            };
+            CGEvent::set_flags(Some(e), CGEventFlags::MaskControl);
+            match self.key_target {
+                Some(pid) => CGEvent::post_to_pid(pid, Some(e)),
+                None => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(e)),
+            }
+        }
+        if step.release {
+            self.zoom_key(false)?;
         }
         Ok(())
     }
@@ -636,8 +655,9 @@ mod tests {
     }
 
     /// Pinches in a small app that records the events it gets
-    /// (`tests/key_receiver.swift`): spreading the fingers arrives as
-    /// Ctrl + scroll up, pinching as Ctrl + scroll down. The events go to
+    /// (`tests/key_receiver.swift`): Control is pressed, spreading the
+    /// fingers arrives as Ctrl + scroll up, pinching as Ctrl + scroll down,
+    /// and the lift releases Control. The events go to
     /// that process only. Needs Xcode's `swiftc` and the Accessibility
     /// permission for the terminal app. Run with:
     /// `cargo test -p ib-inject --lib pinch_reaches_an_app -- --ignored --nocapture`

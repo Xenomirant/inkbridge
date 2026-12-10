@@ -93,7 +93,9 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   (Preview, Safari, Maps) don't: macOS has no public way to post a zoom gesture, and a synthesized
   one (undocumented `CGEvent` fields) was taken out on 2026-11-20 as it can break with any release.
   If macOS's own screen zoom is set to "Use scroll gesture with modifier keys" with Control, it
-  zooms the whole screen instead.
+  zooms the whole screen instead. Control is pressed and released as a key around the pinch's
+  scrolls (2026-12-10): with only each scroll flagged, Inkscape took Control as held after a pinch
+  from the iPad and zoomed on every later two-finger scroll, until Control was pressed on the Mac.
 - **Capture:** ScreenCaptureKit (`ib-capture/src/macos.rs`), main display only. CPU frames (BGRA) for
   the software encoder, GPU pixel buffers (NV12) for VideoToolbox. The system scales frames to the
   encoder's size.
