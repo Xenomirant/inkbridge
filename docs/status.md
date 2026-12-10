@@ -1,4 +1,4 @@
-# Status (updated 2026-12-08)
+# Status (updated 2026-12-10)
 
 Where the project stands against the milestones in `docs/plan.md`. Update this file when a milestone
 moves or an open issue is found or fixed.
@@ -175,8 +175,10 @@ Implemented on the MacBook (Apple silicon, macOS 27), tested with the TB331FC ov
   last used. Pad: two small glass bars (tools left, status right) that fade while the pen draws;
   the status shows computer, link and latency, and every figure after a tap. With the sharp extra
   screen the bars sit in the black strip above the picture.
-- **Permissions:** asked when needed, with an explanation: Screen Recording when a tablet first
-  connects, Accessibility at the first pen touch.
+- **Permissions:** asked when needed, with an explanation: Accessibility at the first pen touch. The
+  app on macOS 15.2+ captures the display chosen in the system picker and needs no Screen
+  Recording (ADR-0020); the terminal host, older macOS and the Advanced option ask for Screen
+  Recording when a tablet first connects.
 - **Bindings:** the `objc2` crate family (generated from Apple's headers) for all three backends.
 - **Decoder limit:** the tablet reports what its hardware decoder can take (TB331FC: 1920x1088, either
   orientation) and the host keeps the picture within it.
@@ -838,6 +840,22 @@ connection says which computer dialled; over TCP all three channels must come fr
 `the_cable_waits_for_every_paired_computer_at_once`. Checked on the iPad the same day: from the
 home screen it connected over the cable 1 s after the host started, on the first dial, without a
 refusal.
+
+## The screen chosen in macOS's picker (ADR-0020, 2026-12-10)
+The desktop app on macOS 15.2+ captures only displays chosen in the system screen-sharing picker
+(`SCContentSharingPicker`), so it needs no Screen Recording permission and macOS shows no warning
+about bypassing the picker. When a tablet needs a display not chosen yet, the host shows the picker
+and the tablet waits, as long as it takes, with a problem in the window naming the display to
+choose (`CaptureError::NotChosen`, `ProblemKind::ChooseScreen`). Each choice is kept by display
+until the host stops. Cancelling the picker or stopping the sharing in the menu bar leaves the
+tablet without a picture until it asks anew (chooses a display, connects again). **Advanced →
+Capture the screen without asking** (`direct_capture`) brings back direct capture with the Screen
+Recording permission. The terminal and background host, and macOS before 15.2, always capture
+directly.
+
+A test app on macOS 27.2 without the permission (2026-12-10): a display chosen in the picker was
+captured (21 frames, none black), and the same choice started two later captures, also with the
+picker made inactive. The permission stayed off, and no prompt came.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN

@@ -32,12 +32,22 @@ expected.
 2. The build isn't notarised by Apple yet, so macOS refuses to open it the first time. Open
    **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to
    Inkbridge.
-3. Inkbridge lives in the menu bar. macOS asks for two permissions:
-   - **Screen Recording**, when the tablet connects: to show this screen on the tablet;
-   - **Accessibility**, when you first use the pen: to move the pointer and draw.
+3. Inkbridge lives in the menu bar. The first time a tablet needs a picture after Inkbridge starts,
+   macOS asks you on the Mac which screen to share: click the screen to show on the tablet. Inkbridge
+   remembers the choice until it quits. Cancel, or stop the sharing in the menu bar, and the tablet
+   shows no picture until you choose a display on it again. The pen works either way.
+4. macOS asks for **Accessibility** when you first use the pen: to move the pointer and draw.
+
+To skip the question after each start, for example when Inkbridge starts at login, turn on
+**Advanced → Capture the screen without asking**. macOS then asks for the **Screen Recording**
+permission and warns that Inkbridge "is requesting to bypass the system private window picker and
+directly access your screen and audio". That warning is expected for this option: Inkbridge captures
+only the screen shown on your tablet, no audio, sends it encrypted only to your paired tablets and
+stores nothing. macOS 15.1 and older always work this way, and so do `inkbridge-host` from a
+terminal and as a background agent.
 
 Each alpha build counts as a new app for these permissions. If the pen or the picture stops working
-after an update, remove Inkbridge from both lists in **System Settings → Privacy & Security** and
+after an update, remove Inkbridge from the lists in **System Settings → Privacy & Security** and
 allow it again.
 
 Intel Macs aren't covered by the alpha builds yet.
@@ -99,7 +109,7 @@ picture and lower latency, and a running session moves onto the cable when you p
 | The tablet doesn't find the computer | Both on the same network? If the tablet shows a code, type it on the computer (pairing section of the Inkbridge window, or `inkbridge-host --tablet-code CODE`). Some networks at universities, hotels and offices keep devices apart completely: then use the USB cable, or the phone's hotspot for both. |
 | The picture shows, but the pen does nothing | macOS: the Accessibility permission (see above). Linux: the pen works as a mouse until the setup above. |
 | The pen draws on Windows, but without pressure (Krita and other apps that use WinTab) | Inkbridge makes a Windows pen, which WinTab doesn't see. In Krita: Settings → Configure Krita → Tablet settings → **Windows 8+ Pointer Input (Windows Ink)**, then restart Krita, and use a brush whose size or opacity follows pressure. Other apps have a similar "Windows Ink" switch. |
-| The tablet shows a black screen | macOS: the Screen Recording permission. Linux on Wayland: allow screen sharing when asked. |
+| The tablet shows a black screen | macOS: choose the screen when the Mac asks, or with "Capture the screen without asking", the Screen Recording permission. Linux on Wayland: allow screen sharing when asked. |
 | The picture stutters or lags | Wi-Fi interference: try the USB cable, or a 5 GHz network. The status at the top of the pad shows the latency; tap it for details. |
 | Two fingers don't zoom on macOS | Pinching works in apps that zoom with Ctrl + scroll (Krita, Inkscape, Rnote, GIMP, browsers), not in Preview, Safari or Maps. |
 

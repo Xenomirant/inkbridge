@@ -94,7 +94,7 @@ inkbridge/
 | OS | Capture (user-level) | Hardware encode | Permission |
 |---|---|---|---|
 | Windows 10 1903+ | Windows.Graphics.Capture | Media Foundation (NVENC/QSV/AMF via MF) | none (yellow capture border on some builds) |
-| macOS 12.3+ | ScreenCaptureKit | VideoToolbox | Screen Recording (one-time OS prompt) |
+| macOS 12.3+ | ScreenCaptureKit | VideoToolbox | the system picker (15.2+, ADR-0020), or Screen Recording |
 | Linux Wayland | xdg-desktop-portal ScreenCast + PipeWire | VA-API (fallback: software) | portal dialog per session (can be persisted with restore token) |
 | Linux X11 | XShm / XComposite | VA-API | none |
 
@@ -238,7 +238,7 @@ lists the tablets in session, which the tray and the window show.
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Install | per-user installer (no UAC) | drag-to-Applications, notarised | AppImage / Flatpak |
-| Screen | — | Screen Recording prompt | portal dialog (Wayland) |
+| Screen | — | system picker, or Screen Recording (ADR-0020) | portal dialog (Wayland) |
 | Input | — | Accessibility prompt | optional udev rule for pressure; otherwise reduced features |
 | Firewall | per-user firewall prompt may appear for UDP listen | — | — |
 | Admin / drivers / adb | **not required for the default path** | **not required for the default path** | **not required for the default path** |
