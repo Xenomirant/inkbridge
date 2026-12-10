@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -132,12 +132,13 @@ type Listened<'a> =
 /// Waits for the computer to dial this tablet over a USB link: the
 /// platform's listeners ([`PlatformCable`]), or a fake in tests.
 trait CableListener: Send + Sync {
-    /// Waits up to `wait` on `cable` for the computer `host`.
+    /// Waits up to `wait` on `cable` for any of the computers `hosts`; the
+    /// connection's peer fingerprint says which one dialled.
     fn listen<'a>(
         &'a self,
         cable: Cable,
         identity: &'a Identity,
-        host: Fingerprint,
+        hosts: &'a [Fingerprint],
         wait: Duration,
     ) -> Listened<'a>;
 }
@@ -151,13 +152,13 @@ impl CableListener for PlatformCable {
         &'a self,
         cable: Cable,
         identity: &'a Identity,
-        host: Fingerprint,
+        hosts: &'a [Fingerprint],
         wait: Duration,
     ) -> Listened<'a> {
         Box::pin(async move {
             match cable {
-                Cable::Usbmux => crate::listen_usbmux(identity, host, wait).await,
-                Cable::Tether(ip) => crate::listen_tether(identity, ip, host, wait).await,
+                Cable::Usbmux => crate::listen_usbmux(identity, hosts, wait).await,
+                Cable::Tether(ip) => crate::listen_tether(identity, ip, hosts, wait).await,
             }
         })
     }
@@ -177,8 +178,8 @@ fn tether_address() -> Option<std::net::IpAddr> {
 /// Who listens on the USB cable. Its port can be bound once, and the home
 /// screen's wait ([`Client::wait_usb`]) holds it most of the time: a tap
 /// on a computer stops that wait first, so the tap's own listener gets the
-/// port and the computer's next dial reaches the connection that takes
-/// over, not the wait, which would decline.
+/// port and the computer's next dial reaches the connection the user asked
+/// for (which may take the computer over), not the wait.
 #[derive(Debug)]
 struct CableTurn {
     slot: Mutex<()>,
@@ -360,8 +361,6 @@ pub struct Client {
     link: UsbLink,
     /// Finds the tethering interface ([`tether_address`]; tests replace it).
     tether: fn() -> Option<std::net::IpAddr>,
-    /// Which paired computer waiting for USB listens for next.
-    turn: AtomicUsize,
     cable_turn: CableTurn,
     /// The user left the pad on purpose ([`Client::pause_cable`]): the
     /// home screen's cable wait connects nothing by itself until a tap.
@@ -552,7 +551,8 @@ impl Client {
     }
 
     /// Waits up to `timeout_ms` for a paired computer to connect over the
-    /// USB cable (it dials the tablet), taking turns between them. `None`
+    /// USB cable (it dials the tablet), listening for all of them at once.
+    /// `None`
     /// after about `timeout_ms` if none did, there is no cable link (say,
     /// on Wi-Fi), or this platform has no USB link. Blocks. Never takes
     /// the computer from another tablet.
@@ -571,18 +571,18 @@ impl Client {
         // A tap while this waited for the cable: it goes first.
         let tapped = taps.has_changed().unwrap_or(true);
         if !hosts.is_empty() && !tapped {
-            let host = &hosts[self.turn.fetch_add(1, Ordering::Relaxed) % hosts.len()];
+            let codes: Vec<String> = hosts.iter().map(|h| h.code.clone()).collect();
             let left = wait.saturating_sub(started.elapsed());
-            let listened = self.cable(&host.code, false, screen, left, false, Some(taps), None);
-            match listened {
-                Ok(session) => {
-                    tracing::info!(host = %host.name, "the computer connected over the cable");
-                    self.connected(&host.code, &session);
+            match self.cable(&codes, screen, left, Some(taps), None) {
+                Ok((code, session)) => {
+                    let name = hosts.iter().find(|h| h.code == code).map(|h| &h.name);
+                    tracing::info!(host = ?name, "the computer connected over the cable");
+                    self.connected(&code, &session);
                     return Some(session);
                 }
-                // Nobody dialled in time: the usual outcome, every turn.
+                // Nobody dialled in time: the usual outcome, every wait.
                 Err(InkbridgeError::Unreachable(_)) => {}
-                Err(e) => tracing::debug!(host = %host.name, "waiting on the cable: {e}"),
+                Err(e) => tracing::debug!("waiting on the cable: {e}"),
             }
         }
         drop(cable);
@@ -636,10 +636,16 @@ impl Client {
             Some(code) if !current.host().usb && self.link != UsbLink::None => {
                 let _cable = self.cable_turn.take();
                 let left = wait.saturating_sub(started.elapsed());
-                self.cable(&code, false, screen, left, false, None, Some(&attempt))
-                    .and_then(|s| kept_unless_cancelled(s, &attempt))
-                    .ok()
-                    .map(|s| (code, s))
+                self.cable(
+                    std::slice::from_ref(&code),
+                    screen,
+                    left,
+                    None,
+                    Some(&attempt),
+                )
+                .and_then(|(_, s)| kept_unless_cancelled(s, &attempt))
+                .ok()
+                .map(|s| (code, s))
             }
             _ => None,
         };
@@ -698,7 +704,6 @@ impl Client {
             settings: Mutex::new(settings),
             link,
             tether: tether_address,
-            turn: AtomicUsize::new(0),
             cable_turn: CableTurn::new(),
             cable_paused: AtomicBool::new(false),
             listener: Box::new(PlatformCable),
@@ -773,16 +778,17 @@ impl Client {
             .insert(host, answered);
     }
 
-    /// Waits for the computer on the USB link ([`Client::cable_link`]).
+    /// Waits for any of the computers `hosts` on the USB link
+    /// ([`Client::cable_link`]).
     async fn listen_cable(
         &self,
         cable: Option<Cable>,
         identity: &Identity,
-        host: Fingerprint,
+        hosts: &[Fingerprint],
         wait: Duration,
     ) -> Result<(KeepAlive, Connection), InkbridgeError> {
         match cable {
-            Some(cable) => self.listener.listen(cable, identity, host, wait).await,
+            Some(cable) => self.listener.listen(cable, identity, hosts, wait).await,
             None => Err(InkbridgeError::no_cable()),
         }
     }
@@ -819,7 +825,8 @@ impl Client {
                 crate::dial_network(&offer, identity.clone(), self.link.adb_reverse(&offer)),
                 crate::listen_network(&identity, offer.fingerprint, wait, show_code),
             );
-            let cable = self.listen_cable(cable, &identity, offer.fingerprint, wait);
+            let hosts = [offer.fingerprint];
+            let cable = self.listen_cable(cable, &identity, &hosts, wait);
             unless_stopped(stop, Box::pin(prefer_cable(network, cable, head_start))).await
         })?;
         let (keep, connection) = match won {
@@ -852,42 +859,52 @@ impl Client {
         )
     }
 
-    /// The USB cable only. Fails at once, without starting a runtime, when
-    /// there is no cable link. Stops listening when `taps` sees a tap, or
-    /// `stop` is cancelled. The caller holds the cable ([`CableTurn`]).
-    #[allow(clippy::too_many_arguments)]
+    /// The USB cable only, for any of the computers `codes` (their pairing
+    /// codes): whichever dials first gets the session, returned with its
+    /// code. Fails at once, without starting a runtime, when there is no
+    /// cable link. Stops listening when `taps` sees a tap, or `stop` is
+    /// cancelled. The caller holds the cable ([`CableTurn`]).
     fn cable(
         &self,
-        code: &str,
-        pair: bool,
+        codes: &[String],
         screen: ClientScreen,
         wait: Duration,
-        take_over: bool,
         taps: Option<tokio::sync::watch::Receiver<u64>>,
         stop: Option<&Attempt>,
-    ) -> Result<Arc<Session>, InkbridgeError> {
-        let offer = PairingOffer::parse(code).map_err(|e| InkbridgeError::invalid_code(&e))?;
+    ) -> Result<(String, Arc<Session>), InkbridgeError> {
+        let offers: Vec<(&String, PairingOffer)> = codes
+            .iter()
+            .map(|code| PairingOffer::parse(code).map(|offer| (code, offer)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| InkbridgeError::invalid_code(&e))?;
+        let hosts: Vec<Fingerprint> = offers.iter().map(|(_, o)| o.fingerprint).collect();
         let cable = self.cable_link().ok_or_else(InkbridgeError::no_cable)?;
         let runtime = crate::new_runtime()?;
         let identity = self.identity_for_transport();
         let (keep, connection) = runtime.block_on(unless_stopped(stop, async {
             tokio::select! {
-                listened = self.listen_cable(Some(cable), &identity, offer.fingerprint, wait) => listened,
+                listened = self.listen_cable(Some(cable), &identity, &hosts, wait) => listened,
                 () = tapped(taps) => Err(InkbridgeError::no_cable()),
             }
         }))?;
-        self.heard_cable(offer.fingerprint, true);
-        let pairing = pair.then(|| (offer.secret.0, self.device_name.clone()));
-        Session::establish(
+        let computer = connection.peer_fingerprint();
+        // The listener took only these computers' certificates.
+        let (code, _) = offers
+            .into_iter()
+            .find(|(_, o)| o.fingerprint == computer)
+            .ok_or_else(InkbridgeError::no_cable)?;
+        self.heard_cable(computer, true);
+        let session = Session::establish(
             runtime,
             keep,
             connection,
             self.device_name.clone(),
-            pairing,
+            None,
             screen,
-            take_over,
+            false,
             stop,
-        )
+        )?;
+        Ok((code.clone(), session))
     }
 }
 
@@ -1042,6 +1059,7 @@ mod tests {
     use ib_protocol::{Capabilities, PenFeatures, Region, TransportKind, VideoCodec};
     use ib_session::{HostSettings, PairingStore};
     use ib_transport::{HostEndpoint, PairingSecret};
+    use std::sync::atomic::AtomicUsize;
 
     fn host_entry(fp: &str, last_used_ms: u64) -> PairedHost {
         PairedHost {
@@ -2039,7 +2057,8 @@ mod tests {
 
     /// A cable for tests: dials the computer's cable endpoint `to` after
     /// `after` (the other way round from a real cable, where the computer
-    /// dials), or keeps silent for the whole wait (`None`).
+    /// dials), or keeps silent for the whole wait (`None`). It connects
+    /// only if the computer there is one listened for: it tries each.
     struct FakeCable {
         to: std::net::SocketAddr,
         after: Option<Duration>,
@@ -2050,7 +2069,7 @@ mod tests {
             &'a self,
             _cable: Cable,
             identity: &'a Identity,
-            host: Fingerprint,
+            hosts: &'a [Fingerprint],
             wait: Duration,
         ) -> Listened<'a> {
             Box::pin(async move {
@@ -2061,11 +2080,12 @@ mod tests {
                 tokio::time::sleep(after).await;
                 let endpoint = ib_transport::ClientEndpoint::new(identity.clone())
                     .map_err(InkbridgeError::connection)?;
-                let conn = endpoint
-                    .connect(self.to, host)
-                    .await
-                    .map_err(InkbridgeError::connection)?;
-                Ok((KeepAlive::Client(endpoint), conn))
+                for &host in hosts {
+                    if let Ok(conn) = endpoint.connect(self.to, host).await {
+                        return Ok((KeepAlive::Client(endpoint), conn));
+                    }
+                }
+                Err(InkbridgeError::no_cable())
             })
         }
     }
@@ -2358,6 +2378,44 @@ mod tests {
         assert!(back.host().usb);
         std::thread::sleep(MS(300));
         assert_eq!(*started.lock().unwrap(), ["cable", "cable"]);
+    }
+
+    /// With two computers paired, the home screen listened on the cable
+    /// for one at a time, in turns: the computer on the cable was refused
+    /// every other turn. It listens for every paired computer at once, and
+    /// the first wait connects the one that dials.
+    #[test]
+    fn the_cable_waits_for_every_paired_computer_at_once() {
+        let (code, cable, _host, started) = two_link_host();
+        let client = cable_client(
+            "cable-any",
+            UsbLink::Usbmux,
+            FakeCable {
+                to: cable,
+                after: Some(MS(1000)),
+            },
+        );
+        let first = client
+            .connect(code.clone(), true, screen(), Attempt::new())
+            .unwrap();
+        first.disconnect();
+        assert!(wait_until(|| !first.is_connected()), "the session ended");
+        client
+            .import_host(unreachable_code(), "Other".into(), now_ms() + 60_000)
+            .unwrap();
+        let hosts = client.paired_hosts();
+        assert_eq!(hosts.len(), 2);
+        assert_ne!(
+            hosts[0].code, code,
+            "the computer on the cable comes second"
+        );
+
+        let session = client
+            .wait_usb(screen(), 3000)
+            .expect("the computer on the cable connects on the first wait");
+        assert!(session.host().usb);
+        std::thread::sleep(MS(300));
+        assert_eq!(started.lock().unwrap().last(), Some(&"cable"));
     }
 
     /// An iPad learns its cable: its first session goes over Wi-Fi and

@@ -390,12 +390,13 @@ impl ClientEndpoint {
     }
 }
 
-/// Tablet side: waits for the computer to dial in, over the USB tethering
+/// Tablet side: waits for a computer to dial in, over the USB tethering
 /// link (bound to that interface's address) or the network while the
-/// tablet connects (ADR-0017). Accepts only that computer's certificate.
+/// tablet connects (ADR-0017). Accepts only the certificates of the
+/// computers it listens for.
 pub struct TabletListener {
     endpoint: quinn::Endpoint,
-    host: Fingerprint,
+    hosts: Vec<Fingerprint>,
     /// The local addresses connections may arrive at, see [`Self::only_at`].
     local: Option<LocalFilter>,
 }
@@ -406,7 +407,7 @@ impl std::fmt::Debug for TabletListener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TabletListener")
             .field("endpoint", &self.endpoint)
-            .field("host", &self.host)
+            .field("hosts", &self.hosts)
             .field("local", &self.local.is_some())
             .finish()
     }
@@ -422,13 +423,15 @@ const LISTENER_QUEUE: usize = 16;
 const LISTENER_QUEUE_BYTES: u64 = 256 * 1024;
 
 impl TabletListener {
+    /// Listens on `addr` for any of the computers `hosts`.
     pub fn bind(
         identity: &Identity,
         addr: SocketAddr,
-        host: Fingerprint,
+        hosts: impl IntoIterator<Item = Fingerprint>,
     ) -> Result<Self, TransportError> {
+        let hosts: Vec<Fingerprint> = hosts.into_iter().collect();
         let verifier = Arc::new(crate::tls::PinnedClient {
-            expected: host,
+            expected: hosts.clone(),
             provider: provider(),
         });
         let mut cfg = server_config(identity, verifier)?;
@@ -443,7 +446,7 @@ impl TabletListener {
         )?;
         Ok(Self {
             endpoint,
-            host,
+            hosts,
             local: None,
         })
     }
@@ -472,10 +475,10 @@ impl TabletListener {
         self.endpoint.set_server_config(None);
     }
 
-    /// Waits for the computer, its certificate checked. Connections that
-    /// fail their handshake (anyone else on the network) are skipped, and
-    /// run side by side so none holds up the computer's. `None` once
-    /// closed.
+    /// Waits for a computer, its certificate checked; the connection's
+    /// [`Connection::peer_fingerprint`] says which. Connections that fail
+    /// their handshake (anyone else on the network) are skipped, and run
+    /// side by side so none holds up the computer's. `None` once closed.
     pub async fn accept(&self) -> Option<Result<Connection, TransportError>> {
         let mut handshakes = tokio::task::JoinSet::new();
         loop {
@@ -493,7 +496,9 @@ impl TabletListener {
                     handshakes.spawn(async move { incoming.await });
                 }
                 Some(done) = handshakes.join_next() => match done {
-                    Ok(Ok(conn)) => return Some(Ok(Connection::quic(conn, self.host))),
+                    Ok(Ok(conn)) => {
+                        return Some(peer_fingerprint(&conn).map(|fp| Connection::quic(conn, fp)));
+                    }
                     Ok(Err(e)) => tracing::debug!("a connection to the tablet failed: {e}"),
                     Err(e) => tracing::debug!("a handshake stopped: {e}"),
                 },
@@ -505,27 +510,27 @@ impl TabletListener {
 /// Tablet side, USB through `usbmuxd` (an iPad): the computer can only
 /// open connections to the tablet there, so the tablet listens (on
 /// loopback, where `usbmuxd` delivers them) and the session runs over TLS
-/// over TCP with the usual roles. Accepts only the paired computer.
+/// over TCP with the usual roles. Accepts only the computers it listens
+/// for.
 #[derive(Debug)]
 pub struct UsbmuxListener {
     listener: tokio::net::TcpListener,
     config: Arc<rustls::ClientConfig>,
-    host: Fingerprint,
 }
 
 impl UsbmuxListener {
-    /// Listens on `addr`; call from within a Tokio runtime.
+    /// Listens on `addr` for any of the computers `hosts`; call from within
+    /// a Tokio runtime.
     pub fn bind(
         identity: &Identity,
         addr: SocketAddr,
-        host: Fingerprint,
+        hosts: impl IntoIterator<Item = Fingerprint>,
     ) -> Result<Self, TransportError> {
         let std = std::net::TcpListener::bind(addr)?;
         std.set_nonblocking(true)?;
         Ok(Self {
             listener: tokio::net::TcpListener::from_std(std)?,
-            config: Arc::new(tls_client_config(identity, vec![host])?),
-            host,
+            config: Arc::new(tls_client_config(identity, hosts.into_iter().collect())?),
         })
     }
 
@@ -533,12 +538,14 @@ impl UsbmuxListener {
         Ok(self.listener.local_addr()?)
     }
 
-    /// Waits for the computer to open a session.
+    /// Waits for a computer to open a session; the connection's
+    /// [`Connection::peer_fingerprint`] says which.
     pub async fn accept(&self) -> Result<Connection, TransportError> {
-        let session = crate::tcp::accept_from_host(&self.listener, self.config.clone()).await?;
+        let (session, peer) =
+            crate::tcp::accept_from_host(&self.listener, self.config.clone()).await?;
         Ok(Connection {
             inner: Inner::Tcp(session),
-            peer: self.host,
+            peer,
         })
     }
 }
@@ -779,7 +786,7 @@ mod tests {
         let listener = TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
-            computer.fingerprint(),
+            [computer.fingerprint()],
         )
         .unwrap();
         let at = listener.local_addr().unwrap();
@@ -828,7 +835,7 @@ mod tests {
         let listener = TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
-            computer.fingerprint(),
+            [computer.fingerprint()],
         )
         .unwrap()
         .only_at(|ip| !ip.is_loopback());
@@ -852,7 +859,7 @@ mod tests {
         let listener = TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
-            computer.fingerprint(),
+            [computer.fingerprint()],
         )
         .unwrap();
         let at = listener.local_addr().unwrap();
@@ -865,12 +872,12 @@ mod tests {
         held.close("done");
         within(held.closed()).await;
         drop(listener);
-        let while_held = TabletListener::bind(&tablet, at, computer.fingerprint());
+        let while_held = TabletListener::bind(&tablet, at, [computer.fingerprint()]);
         assert!(while_held.is_err(), "a held connection keeps the socket");
         drop(held);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let again = loop {
-            match TabletListener::bind(&tablet, at, computer.fingerprint()) {
+            match TabletListener::bind(&tablet, at, [computer.fingerprint()]) {
                 Ok(l) => break Ok(l),
                 Err(e) if tokio::time::Instant::now() >= deadline => break Err(e),
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -1108,7 +1115,7 @@ mod tests {
         let listener = TabletListener::bind(
             &tablet_id,
             "127.0.0.1:0".parse().unwrap(),
-            host_id.fingerprint(),
+            [host_id.fingerprint()],
         )
         .unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1139,7 +1146,7 @@ mod tests {
         let listener = TabletListener::bind(
             &tablet_id,
             "127.0.0.1:0".parse().unwrap(),
-            host_id.fingerprint(),
+            [host_id.fingerprint()],
         )
         .unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1156,7 +1163,7 @@ mod tests {
         let listener = TabletListener::bind(
             &tablet_id,
             "127.0.0.1:0".parse().unwrap(),
-            stranger.fingerprint(),
+            [stranger.fingerprint()],
         )
         .unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1271,7 +1278,7 @@ mod tests {
         let tablet = UsbmuxListener::bind(
             &client_id,
             "127.0.0.1:0".parse().unwrap(),
-            host_id.fingerprint(),
+            [host_id.fingerprint()],
         )
         .unwrap();
         let tablet_addr = tablet.local_addr().unwrap();
@@ -1320,6 +1327,36 @@ mod tests {
         assert_eq!(batch, sample_batch());
     }
 
+    /// An iPad listening on the cable for any of its paired computers takes
+    /// the one that dials, and its connection says which one it is.
+    #[tokio::test]
+    async fn a_tablet_listening_for_several_computers_takes_the_one_that_dials() {
+        let (host, host_id, _client, client_id) = pair();
+        let host_addr = host.tcp_addr().expect("TCP listening");
+        let other = Identity::generate().unwrap();
+        let tablet = UsbmuxListener::bind(
+            &client_id,
+            "127.0.0.1:0".parse().unwrap(),
+            [other.fingerprint(), host_id.fingerprint()],
+        )
+        .unwrap();
+        let tablet_addr = tablet.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            for _ in 0..3 {
+                let mut to_tablet = tokio::net::TcpStream::connect(tablet_addr).await.unwrap();
+                let mut to_host = tokio::net::TcpStream::connect(host_addr).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut to_tablet, &mut to_host).await;
+                });
+            }
+        });
+        let server = tokio::spawn(async move { host.accept().await.unwrap().unwrap() });
+        let conn = within(tablet.accept()).await.unwrap();
+        within(relay).await.unwrap();
+        assert_eq!(conn.peer_fingerprint(), host_id.fingerprint());
+        let _host_conn = within(server).await.unwrap();
+    }
+
     /// An iPad on the cable that waits for another computer refuses this
     /// host's certificate. The relay only sees its connection close; the
     /// host remembers why, for the relay's address, and tells it once.
@@ -1348,7 +1385,7 @@ mod tests {
         let tablet = UsbmuxListener::bind(
             &client_id,
             "127.0.0.1:0".parse().unwrap(),
-            other_computer.fingerprint(),
+            [other_computer.fingerprint()],
         )
         .unwrap();
         let tablet_addr = tablet.local_addr().unwrap();
@@ -1386,7 +1423,7 @@ mod tests {
         let tablet = UsbmuxListener::bind(
             &client_id,
             "127.0.0.1:0".parse().unwrap(),
-            host_id.fingerprint(),
+            [host_id.fingerprint()],
         )
         .unwrap();
         let tablet_addr = tablet.local_addr().unwrap();

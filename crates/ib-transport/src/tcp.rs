@@ -347,7 +347,7 @@ pub(crate) async fn connect(
 pub(crate) async fn accept_from_host(
     listener: &TcpListener,
     config: Arc<rustls::ClientConfig>,
-) -> Result<Arc<TcpSession>, TransportError> {
+) -> Result<(Arc<TcpSession>, Fingerprint), TransportError> {
     let token = new_token()?;
     let connector = TlsConnector::from(config);
     let accept = async |channel: Channel| {
@@ -361,6 +361,7 @@ pub(crate) async fn accept_from_host(
         Ok::<_, TransportError>((tls, remote))
     };
     let (control, remote) = accept(Channel::Control).await?;
+    let computer = peer(&control)?;
     // The rest follow at once, or the attempt is over.
     let rest = async {
         let (video, _) = accept(Channel::Video).await?;
@@ -370,7 +371,24 @@ pub(crate) async fn accept_from_host(
     let (video, pen) = tokio::time::timeout(HANDSHAKE_TIMEOUT, rest)
         .await
         .map_err(|_| tcp_error("the computer opened only part of a session"))??;
-    Ok(TcpSession::start(remote, control, video, pen))
+    // Listening for several computers, all three come from the one that
+    // opened the control channel.
+    if peer(&video)? != computer || peer(&pen)? != computer {
+        return Err(tcp_error("two computers dialled at once"));
+    }
+    Ok((TcpSession::start(remote, control, video, pen), computer))
+}
+
+/// The certificate's fingerprint at the other end of `tls`.
+fn peer(tls: &TlsStream<TcpStream>) -> Result<Fingerprint, TransportError> {
+    let certs = match tls {
+        TlsStream::Client(t) => t.get_ref().1.peer_certificates(),
+        TlsStream::Server(t) => t.get_ref().1.peer_certificates(),
+    };
+    certs
+        .and_then(<[_]>::first)
+        .map(|c| Fingerprint::of(c))
+        .ok_or(TransportError::NoPeerCertificate)
 }
 
 /// Connections of a session that isn't complete yet.

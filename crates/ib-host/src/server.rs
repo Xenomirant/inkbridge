@@ -2539,7 +2539,7 @@ mod tests {
         let tablet = ib_transport::UsbmuxListener::bind(
             &Identity::generate().unwrap(),
             "127.0.0.1:0".parse().unwrap(),
-            identity.fingerprint(),
+            [identity.fingerprint()],
         )
         .unwrap();
         let port = tablet.local_addr().unwrap().port();
@@ -2566,7 +2566,7 @@ mod tests {
         let tablet = ib_transport::UsbmuxListener::bind(
             &Identity::generate().unwrap(),
             "127.0.0.1:0".parse().unwrap(),
-            other_computer.fingerprint(),
+            [other_computer.fingerprint()],
         )
         .unwrap();
         let port = tablet.local_addr().unwrap().port();
@@ -2688,7 +2688,7 @@ mod tests {
         let cable = ib_transport::TabletListener::bind(
             &a,
             "127.0.0.1:0".parse().unwrap(),
-            identity.fingerprint(),
+            [identity.fingerprint()],
         )
         .unwrap();
         let cable_addr = cable.local_addr().unwrap();
@@ -2847,7 +2847,7 @@ mod tests {
         let listener = ib_transport::TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
-            identity.fingerprint(),
+            [identity.fingerprint()],
         )
         .unwrap();
         let usb_addr = listener.local_addr().unwrap();
@@ -5429,7 +5429,7 @@ mod tests {
         let listener = ib_transport::TabletListener::bind(
             &tablet,
             "127.0.0.1:0".parse().unwrap(),
-            identity.fingerprint(),
+            [identity.fingerprint()],
         )
         .unwrap();
         let at = listener.local_addr().unwrap();

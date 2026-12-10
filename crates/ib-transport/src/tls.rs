@@ -140,10 +140,11 @@ impl ClientCertVerifier for AnyClientCert {
     }
 }
 
-/// Tablet listening on USB: accept only the paired computer's certificate.
+/// Tablet listening on USB: accept only the certificates of the computers
+/// it listens for (those it is paired with).
 #[derive(Debug)]
 pub(crate) struct PinnedClient {
-    pub expected: Fingerprint,
+    pub expected: Vec<Fingerprint>,
     pub provider: Arc<CryptoProvider>,
 }
 
@@ -158,7 +159,7 @@ impl ClientCertVerifier for PinnedClient {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if Fingerprint::of(end_entity) == self.expected {
+        if self.expected.contains(&Fingerprint::of(end_entity)) {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(

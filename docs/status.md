@@ -829,10 +829,12 @@ while the iPad was in session, the iPad was back on the cable 1 s after the host
 first dial. Tests: `an_ipad_never_dials_its_own_cable_port`,
 `a_dropped_session_comes_back_over_the_cable_while_the_network_is_silent`.
 
-Follow-up: the home screen's cable wait (`Client::wait_usb`) listens for one paired computer at a
-time, taking turns every 2 s. With two computers paired, every other turn refuses the one on the
-cable ("The iPad … is waiting for another computer"), which delays a connection by up to 2 s per
-other computer. It could accept any paired computer on the cable.
+The home screen's cable wait (`Client::wait_usb`) listened for one paired computer at a time,
+taking turns every 2 s: with two computers paired, every other turn refused the one on the cable
+("The iPad … is waiting for another computer"), up to 2 s later per other computer. It now listens
+for every paired computer at once (`UsbmuxListener` and `TabletListener` take a list, and the
+connection says which computer dialled; over TCP all three channels must come from it). Test:
+`the_cable_waits_for_every_paired_computer_at_once`. Not yet checked on the iPad.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
