@@ -834,7 +834,9 @@ taking turns every 2 s: with two computers paired, every other turn refused the 
 ("The iPad … is waiting for another computer"), up to 2 s later per other computer. It now listens
 for every paired computer at once (`UsbmuxListener` and `TabletListener` take a list, and the
 connection says which computer dialled; over TCP all three channels must come from it). Test:
-`the_cable_waits_for_every_paired_computer_at_once`. Not yet checked on the iPad.
+`the_cable_waits_for_every_paired_computer_at_once`. Checked on the iPad the same day: from the
+home screen it connected over the cable 1 s after the host started, on the first dial, without a
+refusal.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
