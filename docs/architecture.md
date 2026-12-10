@@ -100,6 +100,13 @@ inkbridge/
 
 - Low-latency settings: no B-frames, CBR/VBR capped, short GOP + **intra-refresh**, encoder fed from GPU textures (zero-copy where possible), frame pacing on damage (static screen → no frames).
 - Software fallback: OpenH264 (Cisco binary, patent-licensed) loaded at runtime.
+- The tablet is told which encoder its picture comes from (protocol 0.9 `Encoder`, `EncoderInfo`):
+  the device's name, software or not, and whether it is the one the host meant to use (the device
+  chosen with `--encoder` or in Advanced, or else the backend list's first candidate; not one it fell
+  back to after a failure or a given-up backend). The pipeline reports the encoder whenever a
+  different one runs (start, fall back to software, a rebuild on another encoder), and the session
+  passes it on. The tablet's core shows it in the stats line only when it isn't the one meant, so a
+  smaller, slower picture has a reason.
 - Default: stream the display that the region maps to, scaled to the tablet's resolution and aspect; user can pick a region or a single window.
 - Displays per tablet (`ib-host/src/displays.rs`): each tablet, by its fingerprint, has its own shown
   display, extra-screen kind and size step, and extra-screen grace. It starts on the display it

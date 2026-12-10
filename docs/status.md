@@ -18,6 +18,13 @@ moves or an open issue is found or fixed.
   fallback, adaptive bitrate, per-stage latency telemetry on the tablet, front-buffered local ink with
   motion prediction, touchpad-style two-finger scrolling, native touch gestures, portrait/landscape,
   zoomable view (View toggle button).
+- **Encoder in the stats line (protocol 0.9, 2026-12-09):** the host tells the tablet which video
+  encoder its picture comes from (`Encoder`), and the tablet's stats line names it only when the
+  host fell back from the encoder it meant to use (the one chosen with `--encoder` or in Advanced,
+  or else the first it tries): "software encoder" or "encoder: <name>", so a smaller, slower picture
+  has a visible reason. A chosen CPU encoder shows nothing. Checked live on Android on 2026-12-09
+  (a combined test build with the fallback forced). The iPad change is built in CI but not yet run on
+  an iPad.
 - **M3 USB (Windows):** Android USB tethering (RNDIS); the computer dials the tablet over the USB link;
   optional `--fix-usb-routing` keeps internet traffic off the tablet.
 
