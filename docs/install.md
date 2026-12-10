@@ -36,6 +36,12 @@ expected.
    - **Screen Recording**, when the tablet connects: to show this screen on the tablet;
    - **Accessibility**, when you first use the pen: to move the pointer and draw.
 
+   macOS 15 and later also warn that Inkbridge "is requesting to bypass the system private window
+   picker and directly access your screen and audio", and ask again from time to time. That is
+   expected: Inkbridge captures a whole display so the tablet can switch displays and reconnect
+   with nobody at the Mac. It captures only the display shown on your tablet, no audio, sends it
+   encrypted only to your paired tablets and stores nothing (ADR-0020).
+
 Each alpha build counts as a new app for these permissions. If the pen or the picture stops working
 after an update, remove Inkbridge from both lists in **System Settings → Privacy & Security** and
 allow it again.
