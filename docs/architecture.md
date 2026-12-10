@@ -153,7 +153,7 @@ inkbridge/
 - Kotlin + Jetpack Compose UI; **SurfaceView** with `MediaCodec` low-latency decode (`KEY_LOW_LATENCY`), presented as soon as decoded.
 - Pen capture from `MotionEvent` (`TOOL_TYPE_STYLUS/ERASER`, `AXIS_PRESSURE`, `AXIS_TILT`, `AXIS_ORIENTATION`, hover events, `getHistorical*` for full sample rate); `requestUnbufferedDispatch` to avoid 60 Hz batching.
 - **Local ink prediction:** draw the stroke immediately on a transparent overlay (Android `androidx.input` motion prediction + front-buffered rendering), and fade it once the real desktop frame containing that ink arrives. This hides network + encode latency.
-- Palm rejection: only stylus pointers are forwarded in pen mode; finger gestures map to scroll/zoom of the view (configurable).
+- Fingers go to the shared core ([ADR-0018](adr/0018-one-finger-touch.md)). With no pen around and a computer that takes real touch, every finger touches it at once as on its own touchscreen (up to five contacts; the pen coming near cancels them, so nothing clicks). Near the pen one finger does nothing (palm rejection) and two fingers scroll or zoom, or move the tablet's own view in View mode. A palm the OS rejects is cancelled on its own, and every pen lift asks the core whether the pen left range, for pens that never hover.
 - Minimum Android 11 (API 30), so low-latency decode and front-buffered rendering are always available.
 - No root, no adb, distributed as a normal APK (store + direct download, as Google Play isn't available on China-market tablets).
 
@@ -190,6 +190,12 @@ A session of a tablet of protocol 0.7 or later watches the pen: after the input 
 is handled, the pen thread tells each watching session whether another session holds it, and the
 session sends the tablet `PenElsewhere` (`docs/protocol.md`). That happens only when it changes for
 that session, so the holder's samples cost nothing more.
+
+Touch frames reach the OS as touchscreen contacts that start and end at any time. On Windows the
+primary contact (the one apps take as the mouse) is the one that went down while no other was down,
+for its whole life; after it lifts no contact is primary until every finger is up
+(`ib-inject/src/primary.rs`, [ADR-0018](adr/0018-one-finger-touch.md) decision 9). The Linux
+backends lift a cancelled contact like an ended one.
 
 ### 5.6 Geometry (`ib-geometry`)
 Normalised tablet coordinates → streamed region → desktop global coordinates, handling multi-monitor layouts, DPI scaling, rotation and letterboxing. Pure functions, exhaustively unit/property tested.
