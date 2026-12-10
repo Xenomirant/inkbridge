@@ -202,6 +202,9 @@ pub struct FakeScreenSource {
     /// Capture can't start, for this reason (tests of what the host
     /// reports then).
     unavailable: Option<String>,
+    /// This many more starts fail before one works, as capture of a
+    /// display that is being reconfigured does for a moment.
+    failing_starts: u32,
     /// Frames are at most this large, in the region's shape.
     frames_within: Option<(u32, u32)>,
 }
@@ -221,6 +224,16 @@ impl FakeScreenSource {
     pub fn unavailable(reason: &str) -> Self {
         Self {
             unavailable: Some(reason.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// A screen whose capture fails to start `times` times, then works:
+    /// a display the OS is still reconfiguring (an extra screen was just
+    /// removed) refuses capture for a moment.
+    pub fn failing_starts(times: u32) -> Self {
+        Self {
+            failing_starts: times,
             ..Self::default()
         }
     }
@@ -281,6 +294,12 @@ impl ScreenSource for FakeScreenSource {
     fn start(&mut self, region: Region) -> Result<(), CaptureError> {
         if let Some(reason) = &self.unavailable {
             return Err(CaptureError::Unavailable(reason.clone()));
+        }
+        if self.failing_starts > 0 {
+            self.failing_starts -= 1;
+            return Err(CaptureError::Unavailable(
+                "the display is being reconfigured".into(),
+            ));
         }
         self.region = Some(region);
         Ok(())
