@@ -1306,8 +1306,10 @@ mod tests {
             assert_eq!(problems.status().borrow().problems, []);
         }
 
-        /// Capture that never starts is tried [`START_TRIES`] times, then
-        /// reported within about two seconds; the pipeline has stopped.
+        /// Capture that never starts is tried up to [`START_TRIES`] times,
+        /// then reported within about two seconds; the pipeline has
+        /// stopped. A slow machine that oversleeps the waits may reach
+        /// [`START_RETRY_FOR`] before the last try, so the count is a range.
         #[test]
         fn capture_that_keeps_failing_is_reported_after_a_bounded_time() {
             let problems = Problems::default();
@@ -1318,7 +1320,8 @@ mod tests {
             wait(|| !p.running());
             let took = began.elapsed();
             assert!(took <= Duration::from_secs(3), "{took:?}");
-            assert_eq!(starts.load(SeqCst), START_TRIES);
+            let n = starts.load(SeqCst);
+            assert!((2..=START_TRIES).contains(&n), "{n} starts");
             assert!(problems.has(ProblemKind::ScreenCapture));
         }
 
