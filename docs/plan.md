@@ -103,45 +103,44 @@ display choice and extra screen the other hosts have) → GitHub alpha builds fr
 other hardware (installers that need no admin rights, macOS permission guide, troubleshooting notes,
 a security review) → iPad (M4) → handwriting (M5) → the rest of M6.
 
-## Current plan (2026-12-09)
+## Current plan (2026-12-10)
 Where things stand is in `docs/status.md`. M0–M2 are done; M3 (USB, Linux) and M4 (macOS, iPad) are
-implemented and mostly checked on hardware; several tablets at once (ADR-0013/0014) and the desktop
-app are in; a v0.1.1 release is drafted on GitHub. The order from here:
+implemented and mostly checked on hardware; several tablets at once (ADR-0013/0014), headless setup
+(ADR-0016), encoder backends (ADR-0015), one-finger touch (ADR-0018) and the desktop app are in; a
+v0.1.1 release is drafted on GitHub. Done on 2026-12-10, on the Mac: two real tablets at once (the
+iPad on `usbmuxd`, the TB331FC on adb); the iPad back on USB after a dropped session, found with the
+client core's log on the tablets (ADR-0019); a pinch on macOS releasing Control; the cable waiting
+for every paired computer at once.
 
-1. **Device checks of what is built (Windows PC, TB331FC, iPad; now).** Android on the Windows host
-   after the shared core (done 2026-12-09: take-over, touch gestures, ink trail, Krita, moving onto
-   the cable); a tap after leaving the pad goes straight over the cable (fixed and confirmed
-   2026-12-09); the iPad app rebuilt on the Mac with the current core (gestures, trail, take-over);
-   two real tablets at once (done 2026-12-10 on the Mac: the iPad on `usbmuxd` and the TB331FC on
-   adb, each drawing with pressure); the iPad over USB on Windows (Apple Devices app, Advanced).
-2. **Encoder backends (ADR-0015).** The `EncoderBackend` list and the choice rule with fakes, the
-   three native backends and openh264 behind it without changes in behaviour (done 2026-12-09,
-   checked on Windows; the Mac and a Linux desktop at their next run); `--list-encoders`,
-   `--encoder` and the desktop app's Advanced choice, capture on the chosen adapter on Windows (done
-   2026-12-09, checked with the Intel iGPU; measured in `docs/latency.md`: the RTX 12–13 ms faster).
-   Hardware stays the default.
-3. **The app and the command line for agents (ADR-0016, asked 2026-12-09).** One host per user
-   with a local control endpoint; `inkbridge-host --background`, `--install-service` (start at
-   login without a window on all three OSes), `--status`/`--pair`/`--set`/`--stop` reaching the
-   running host, `--json` everywhere; shared settings; the Windows installer with the CLI beside
-   the app and on PATH; `docs/agents.md`. Then: check the LaunchAgent on the Mac and the systemd
-   unit on a Linux desktop; pasting a pairing code in the Android app (agents can relay text, not
-   only a QR code).
-4. **The computer dials the tablet on Wi-Fi too (ADR-0017, decided 2026-12-09).** No firewall
-   exception or admin rights on the default path: the tablet advertises with DNS-SD (an anonymous,
-   keyed tag), the computer browses through the OS and dials out; QR pairing unchanged. Found when
-   the installed app was blocked by the firewall on the campus network.
-5. **Windows open issues.** The cause of the occasional rejected pen events (several a minute in a
-   long session), the View-mode flicker, the Krita "Windows Ink" note in the troubleshooting guide (done
-   2026-12-09), and the latency table (`docs/latency.md`: Windows over Wi-Fi).
-6. **Linux (reboot into the installed distro).** Re-check the host after the shared core and backend
-   refactors: real touch through uinput and the portal, two sessions, the extra screen; the iPad over
-   `usbmuxd`; then NVENC on Linux (ADR-0015 step 3).
-7. **Desktop app.** The tablet's display choice and keyboard state in the window, a first-run guide,
-   the encoder/GPU view; macOS and Linux runs.
-8. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–7 have no blockers:
-   per-user installers, the macOS permission guide, troubleshooting notes, a security review.
-9. **Handwriting (M5)**, then the rest of M6.
+The remaining checks need particular machines, so the order follows them. Code that needs no device
+(4) fits between any two.
+
+1. **The Mac, with the iPad and the TB331FC (now).**
+   - The cable waiting for every paired computer: rebuild the iPad app; with the Mac and the Windows
+     PC paired, the iPad on the cable connects on the first wait.
+   - The host at login (`--install-service`: the LaunchAgent), and the desktop app taking over
+     from a background host (ADR-0016).
+   - The encoder backends (`--list-encoders`, `--encoder`, the app's Advanced choice) and the
+     desktop app on macOS (ADR-0015).
+   - The iPad's latency over `usbmuxd` and over Wi-Fi, for `docs/latency.md` (no iPad figures yet).
+   - A monitor plugged in while the host runs is offered without a restart (open issue: Core
+     Graphics reads the display modes once per process, ADR-0008).
+2. **Linux (the installed distro).** Re-check the host after the shared core and backend refactors:
+   real touch through uinput and the portal, now with one-finger touch, and a cancelled contact
+   lifting without a click (`MT_TOOL_PALM` on uinput, ADR-0018); two sessions; the extra screen;
+   the iPad over `usbmuxd`; the systemd user unit; the desktop app; latency on a Linux host. Then
+   NVENC on Linux (ADR-0015 step 3).
+3. **The Windows PC.** The iPad on USB (Apple Devices app, Advanced); one-finger touch and the
+   display switch with the iPad (the Mac host has no real touch); the cause of the occasional
+   rejected pen events; the View-mode flicker; latency over Wi-Fi and on the Intel iGPU; a VPN
+   adapter with a generic name taken for the local network.
+4. **The computer dials the tablet, the rest (ADR-0017).** Discovery (DNS-SD with a keyed tag) for a
+   tablet whose address changed on a flat network, the iPad, and the security review. Built on
+   any machine, checked on the campus network with each host.
+5. **Alpha release on GitHub (M6, part).** Publish the drafted release once 1–4 have no blockers:
+   per-user installers, the macOS permission guide, troubleshooting notes, a security review
+   (with ADR-0017's listeners and the tablet's cable listeners).
+6. **Handwriting (M5)**, then the rest of M6.
 
 Later, not scheduled: HEVC/AV1 (when a tablet and encoder pair benefits), V4L2 encoders for ARM
 Linux boards, `cargo-fuzz` and criterion benchmarks (from the engineering practices).
