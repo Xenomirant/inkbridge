@@ -54,6 +54,9 @@ struct TabletView {
     link: &'static str,
     protocol: &'static str,
     rtt_ms: Option<f64>,
+    /// The display it shows; `None` for the main display.
+    display: Option<String>,
+    keyboard: bool,
 }
 
 /// A paired tablet, for the window.
@@ -114,6 +117,8 @@ fn tablet_view(t: &TabletStatus, rtt: Option<Duration>) -> TabletView {
         link: if t.usb { "USB" } else { "Wi-Fi" },
         protocol: if t.tcp { "TCP" } else { "QUIC" },
         rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
+        display: t.display.clone(),
+        keyboard: t.keyboard,
     }
 }
 
@@ -889,6 +894,8 @@ mod tests {
             fingerprint: ib_transport::Fingerprint([n; 32]),
             usb,
             tcp: false,
+            display: None,
+            keyboard: false,
         }
     }
 

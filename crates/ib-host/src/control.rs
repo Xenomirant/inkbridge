@@ -147,6 +147,13 @@ pub struct TabletView {
     pub link: String,
     /// `quic` or `tcp`.
     pub transport: String,
+    /// The display it shows, by name; absent while it shows the one it
+    /// started on (the main display).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    /// Whether its keyboard reaches this computer.
+    #[serde(default)]
+    pub keyboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +224,8 @@ pub fn status_view(
                 fingerprint: t.fingerprint.to_hex(),
                 link: if t.usb { "usb" } else { "wifi" }.to_owned(),
                 transport: if t.tcp { "tcp" } else { "quic" }.to_owned(),
+                display: t.display.clone(),
+                keyboard: t.keyboard,
             })
             .collect(),
         problems: status
@@ -822,6 +831,8 @@ mod tests {
                 fingerprint: ib_transport::Fingerprint([1; 32]),
                 usb: true,
                 tcp: false,
+                display: None,
+                keyboard: false,
             }],
             pairing_open: false,
             problems: vec![],

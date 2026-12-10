@@ -446,6 +446,12 @@ pub struct TabletStatus {
     pub usb: bool,
     /// On the TCP fallback rather than QUIC.
     pub tcp: bool,
+    /// The display it shows, by name; `None` until the host moves it off
+    /// the one it started on (the main display, or the configured region).
+    pub display: Option<String>,
+    /// Whether its keyboard reaches this computer: the host can type here
+    /// and the tablet's app sends keys.
+    pub keyboard: bool,
 }
 
 /// A running host: endpoint, paired devices and the current pairing secret.
@@ -636,11 +642,14 @@ impl Host {
             .get_mut(&session.owner)
             .filter(|e| e.pen == session.pen)
         {
+            let display = entry.status.take().and_then(|s| s.display);
             entry.status = Some(TabletStatus {
                 name: name.to_owned(),
                 fingerprint: session.owner,
                 usb: transport == TransportKind::Usb,
                 tcp: conn.is_tcp(),
+                display,
+                keyboard: self.config.keyboard && session.minor >= ib_protocol::KEYBOARD_MINOR,
             });
         }
         self.publish_tablets();
@@ -1780,6 +1789,16 @@ impl Host {
             session.pen,
             Input::SetDisplay(display.id, display.bounds, route),
         );
+        // The window and `--status` name the display each tablet shows.
+        if let Some(entry) = self
+            .sessions()
+            .get_mut(&session.owner)
+            .filter(|e| e.pen == session.pen)
+            && let Some(status) = entry.status.as_mut()
+        {
+            status.display = Some(display.name.clone());
+        }
+        self.publish_tablets();
     }
 
     /// Tells the other sessions that `by`'s session changed the displays.
@@ -4073,6 +4092,9 @@ mod tests {
         let region = wait_for(&mut ctl, set_region_msg).await;
         assert!(region.width <= 1920 && region.height <= 1080, "{region:?}");
         assert_eq!(names(&host), ["Pad A"]);
+        let status = host.status().borrow().tablets[0].clone();
+        assert_eq!(status.display.as_deref(), Some(shown.name.as_str()));
+        assert!(!status.keyboard, "this host can't type");
     }
 
     /// A tablet's message that arrives in two parts, with the displays
@@ -5062,7 +5084,7 @@ mod tests {
         let host = Host::new(identity.clone(), config, PairingStore::in_memory(), pen).unwrap();
         let addr = host.local_addr().unwrap();
         let offer = host.open_pairing().await.unwrap();
-        tokio::spawn(host.run(|_| {}));
+        tokio::spawn(Arc::clone(&host).run(|_| {}));
         let endpoint = ib_transport::ClientEndpoint::new(Identity::generate().unwrap()).unwrap();
         let conn = endpoint
             .connect(addr, identity.fingerprint())
@@ -5096,6 +5118,10 @@ mod tests {
         })
         .await;
         assert!(available);
+        assert!(
+            host.status().borrow().tablets[0].keyboard,
+            "the window says the keyboard works"
+        );
         let meta = wait_for(&mut ctl, |m| match m {
             ControlMessage::KeyNames { meta, .. } => Some(meta),
             _ => None,
