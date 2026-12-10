@@ -223,7 +223,7 @@ mod tests {
                 first_choice: false,
             }),
             28,
-            "protocol 0.8 adds Encoder after Addresses"
+            "protocol 0.9 adds Encoder after Addresses"
         );
     }
 

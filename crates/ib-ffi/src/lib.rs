@@ -160,7 +160,7 @@ pub struct LatencyReport {
     pub bitrate_mbps: f32,
     /// The computer's video encoder, for the stats line, when it is a
     /// fallback: "software encoder" or "encoder: <name>". `None` for the
-    /// intended encoder and with computers before protocol 0.8.
+    /// intended encoder and with computers before protocol 0.9.
     pub encoder: Option<String>,
 }
 
@@ -234,7 +234,7 @@ impl Telemetry {
     }
 }
 
-/// The stats line's note on the computer's video encoder (protocol 0.8
+/// The stats line's note on the computer's video encoder (protocol 0.9
 /// `Encoder`): `None` for the intended encoder, including a CPU encoder
 /// the user chose; otherwise the fallback, which explains a smaller
 /// picture or a lower frame rate.
@@ -1546,7 +1546,7 @@ mod tests {
     }
 
     /// The report carries the last encoder the computer named: none at
-    /// first (and with computers before 0.8), then each change.
+    /// first (and with computers before 0.9), then each change.
     #[test]
     fn the_report_follows_the_computers_encoder() {
         let region = ib_protocol::Region {

@@ -234,14 +234,14 @@ pub enum ControlMessage {
     /// reach it (ADR-0017). At most [`MAX_ADDRESSES`]. Only sent to hosts of
     /// 0.8 or later.
     Addresses(Vec<std::net::SocketAddr>),
-    /// Host → client (protocol 0.8+): the video encoder this session's
+    /// Host → client (protocol 0.9+): the video encoder this session's
     /// picture comes from. `name` is the device the computer encodes on,
     /// as it lists them, `software` whether that is the CPU, and
     /// `first_choice` whether it is the host's intended encoder (the one
     /// its user chose, or else the first it tries) rather than a fallback.
     /// Sent when the session's first encoder starts and whenever another
     /// one takes over (a fallback to software, a rebuild on another
-    /// encoder). Only sent to clients of 0.8 or later.
+    /// encoder). Only sent to clients of 0.9 or later.
     Encoder {
         name: String,
         software: bool,

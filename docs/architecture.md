@@ -100,7 +100,7 @@ inkbridge/
 
 - Low-latency settings: no B-frames, CBR/VBR capped, short GOP + **intra-refresh**, encoder fed from GPU textures (zero-copy where possible), frame pacing on damage (static screen → no frames).
 - Software fallback: OpenH264 (Cisco binary, patent-licensed) loaded at runtime.
-- The tablet is told which encoder its picture comes from (protocol 0.8 `Encoder`, `EncoderInfo`):
+- The tablet is told which encoder its picture comes from (protocol 0.9 `Encoder`, `EncoderInfo`):
   the device's name, software or not, and whether it is the one the host meant to use (the device
   chosen with `--encoder` or in Advanced, or else the backend list's first candidate; not one it fell
   back to after a failure or a given-up backend). The pipeline reports the encoder whenever a

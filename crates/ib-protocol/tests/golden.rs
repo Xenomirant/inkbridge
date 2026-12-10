@@ -17,7 +17,7 @@ use ib_protocol::{
 /// The protocol version these bytes were checked against. A version bump
 /// fails [`goldens_were_checked_at_this_protocol_version`] until the list
 /// below has been looked over for it.
-const CHECKED_AT: ProtocolVersion = ProtocolVersion { major: 0, minor: 8 };
+const CHECKED_AT: ProtocolVersion = ProtocolVersion { major: 0, minor: 9 };
 
 /// The version carried in the hellos and `Reject` below: fixed, so their
 /// bytes stay when [`CHECKED_AT`] moves on.

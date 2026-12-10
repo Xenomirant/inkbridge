@@ -49,7 +49,7 @@ Either side can open the connection; the roles above stay the same (the tablet o
 - In every session with a host of 0.8 or later, the tablet sends `Addresses(Vec<SocketAddr>)`: its local-network IPv4 addresses with port 27841 (not the USB link's, tunnels' or mobile data's), at most `MAX_ADDRESSES` (4). The host keeps them with the pairing and dials each paired tablet not in session there, each address at most every 3 s, accepting only paired tablets.
 - **Tablet code.** When a connection the user asked for gets no answer for 3 s, the tablet shows its address as a code and waits up to 3 minutes. The code is Crockford base32 (digits and capitals without I, L, O, U; typed I and L read as 1, O as 0; case, spaces and dashes ignored), in groups of four: 8 characters for an IPv4 address and port 27841 (32 address bits, then a CRC-8 of the 6 address and port bytes, polynomial 0x07), or 12 for another port (address, 16-bit port, CRC-12, polynomial 0x80F). The computer's user types it there (`ib_protocol::tablet_code`); the host dials that address. While pairing is open it accepts any tablet certificate on that connection, and the tablet is then admitted by the pairing secret, as if it had connected in; otherwise only paired tablets.
 
-## The video encoder (0.8)
+## The video encoder (0.9)
 A session with video tells the tablet which encoder its picture comes from:
 `Encoder { name, software, first_choice }`. `name` is the device the computer encodes on, as
 `--list-encoders` and the desktop app's Advanced section name it, `software` says that is the CPU,
@@ -62,7 +62,7 @@ on another encoder, or a new picture (another display) whose encoder differs; a 
 encoder sends nothing. The tablet keeps the last one and, when it is not the first choice, says so
 in its stats line ("software encoder", or "encoder: <name>"), which explains a smaller picture or a
 lower frame rate. A session on the first choice shows nothing more. `Encoder` comes after `Addresses` (tag 28) and
-is only sent to clients of 0.8 or later; older ones never learn the encoder, and a client of a host
+is only sent to clients of 0.9 or later; older ones never learn the encoder, and a client of a host
 that doesn't send it shows nothing.
 
 ## Running session
@@ -90,7 +90,7 @@ that doesn't send it shows nothing.
 - **End:** `Goodbye`, then close; a host whose session another tablet takes over sends `TakenOver` instead (0.6). Hosts release the pen (`PenSink::release`) on any disconnect.
 
 ## Versioning
-`PROTOCOL_VERSION` (currently 0.8). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
+`PROTOCOL_VERSION` (currently 0.9). A bump of `minor` adds optional fields or messages that old peers can ignore through capability negotiation; a bump of `major` is breaking. Until 1.0, any minor bump may also be breaking.
 
 ### Golden bytes
 `crates/ib-protocol/tests/golden.rs` holds the encoded bytes of one message of each kind (every

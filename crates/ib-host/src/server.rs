@@ -312,7 +312,7 @@ struct SessionState {
     /// it rests and another tablet's pen is in use ([`crate::idle`]).
     activity: Arc<crate::idle::TabletActivity>,
     /// Its video pipelines report their encoder here (tablets of protocol
-    /// 0.8 or later), and the control loop tells the tablet.
+    /// 0.9 or later), and the control loop tells the tablet.
     encoders: tokio::sync::mpsc::UnboundedSender<ib_encode::EncoderInfo>,
     encoder_news: tokio::sync::mpsc::UnboundedReceiver<ib_encode::EncoderInfo>,
     /// The encoder the tablet was last told of: a new picture on the same
@@ -2035,7 +2035,7 @@ impl Host {
         Ok(None)
     }
 
-    /// Tells the tablet (protocol 0.8 `Encoder`) which encoder its picture
+    /// Tells the tablet (protocol 0.9 `Encoder`) which encoder its picture
     /// comes from, unless it was told of this one last.
     async fn tell_encoder(
         ctl: &mut ib_transport::Control,
@@ -4535,7 +4535,7 @@ mod tests {
         assert_eq!(told, 0, "the same encoder again");
     }
 
-    /// An app before 0.8 can't read `Encoder`, so it is never sent one.
+    /// An app before 0.9 can't read `Encoder`, so it is never sent one.
     /// The session is short: a software encoder held long would make
     /// another test's software encoder run shared, at a lower rate.
     #[tokio::test(flavor = "multi_thread")]
