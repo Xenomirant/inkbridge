@@ -13,7 +13,9 @@
 //! `InjectSyntheticPointerInput`; Sunshine's GPL implementation was used as a
 //! cross-check of the conventions, no code was copied.
 
-use ib_geometry::DesktopPoint;
+use std::time::{Duration, Instant};
+
+use ib_geometry::{DesktopPoint, Region};
 use ib_protocol::{Buttons, PenFeatures, PenSample, Tool};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -22,6 +24,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
     POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows::Win32::UI::HiDpi::{
+    GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -40,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::tracker::{PenTracker, Step};
+use crate::tracker::{PenTracker, Step, inject_steps};
 use crate::{InjectError, KeySink, PenSink, PointerSink, TouchPoint};
 use ib_protocol::TouchPhase;
 
@@ -52,6 +57,17 @@ const MAX_PRESSURE: f32 = 1024.0;
 /// modern apps honour sub-notch (high-resolution) amounts.
 const WHEEL_PER_PX: f64 = 1.2;
 
+/// Rejected pen moves in a row that are dropped before the pen is resynced.
+/// A move the OS rejects leaves its pen where it was, so it only loses that
+/// sample; resyncing at once would lift the pen and break the stroke.
+const MAX_DROPPED_MOVES: u32 = 3;
+
+/// Whether a rejected event, the `in_row`th rejected in a row, needs a
+/// resync: a transition always does, a move only after [`MAX_DROPPED_MOVES`].
+fn resync_after_rejection(moves_only: bool, in_row: u32) -> bool {
+    !moves_only || in_row >= MAX_DROPPED_MOVES
+}
+
 /// Maximum simultaneous fingers on the synthetic touch device.
 const MAX_TOUCHES: u32 = ib_protocol::TouchContact::MAX as u32;
 
@@ -59,6 +75,7 @@ const MAX_TOUCHES: u32 = ib_protocol::TouchContact::MAX as u32;
 pub struct WindowsPenSink {
     device: HSYNTHETICPOINTERDEVICE,
     tracker: PenTracker,
+    /// The last point the OS accepted; where the pen lifts on a resync.
     last_point: POINT,
     /// Synthetic touch device, created on first use.
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
@@ -68,28 +85,28 @@ pub struct WindowsPenSink {
     /// Desktop position of the display being drawn on: positions from the
     /// host are relative to it.
     origin: (f64, f64),
+    /// When the last pen sample arrived; a rejection logs the gap since it.
+    last_emit: Option<Instant>,
+    /// Pen moves rejected in a row, see [`MAX_DROPPED_MOVES`].
+    rejected_moves: u32,
 }
 
 // SAFETY: a synthetic pointer device handle is a process-wide user32 object,
 // not tied to the creating thread. The host uses each sink from one pen thread.
 unsafe impl Send for WindowsPenSink {}
 
-/// Desktop position (physical pixels) of the monitor Windows numbers `id`
-/// (`\\.\DISPLAY{id}`), the id the capture backend lists displays by.
-fn monitor_origin(id: u64) -> Option<(i32, i32)> {
-    struct Search {
-        device: String,
-        found: Option<(i32, i32)>,
-    }
+/// The monitors on the desktop: their device names (`\\.\DISPLAY{n}`)
+/// and desktop rectangles in physical pixels.
+fn monitor_rects() -> Vec<(String, Region)> {
     unsafe extern "system" fn visit(
         monitor: HMONITOR,
         _dc: HDC,
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        // SAFETY: `data` is the `Search` passed below, alive for the whole
+        // SAFETY: `data` is the list passed below, alive for the whole
         // enumeration and used by this thread only.
-        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let found = unsafe { &mut *(data.0 as *mut Vec<(String, Region)>) };
         let mut info = MONITORINFOEXW {
             monitorInfo: MONITORINFO {
                 cbSize: size_of::<MONITORINFOEXW>() as u32,
@@ -104,23 +121,52 @@ fn monitor_origin(id: u64) -> Option<(i32, i32)> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(info.szDevice.len());
-            if String::from_utf16_lossy(&info.szDevice[..len]) == search.device {
-                let r = info.monitorInfo.rcMonitor;
-                search.found = Some((r.left, r.top));
-                return false.into();
-            }
+            let r = info.monitorInfo.rcMonitor;
+            found.push((
+                String::from_utf16_lossy(&info.szDevice[..len]),
+                Region {
+                    x: r.left,
+                    y: r.top,
+                    width: (r.right - r.left).max(0).cast_unsigned(),
+                    height: (r.bottom - r.top).max(0).cast_unsigned(),
+                },
+            ));
         }
         true.into()
     }
-    let mut search = Search {
-        device: format!("\\\\.\\DISPLAY{id}"),
-        found: None,
-    };
-    // SAFETY: the callback only touches `search`, which outlives the call.
-    // The result is ignored: stopping early reports failure.
+    let mut found: Vec<(String, Region)> = Vec::new();
+    // SAFETY: the callback only touches `found`, which outlives the call.
+    // A failure leaves the list short: callers treat a monitor not listed
+    // as not on the desktop, which only affects the log and the fallback.
     let _ =
-        unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut search as isize)) };
-    search.found
+        unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut found as isize)) };
+    found
+}
+
+/// The calling thread's DPI awareness, for the log: monitor rectangles and
+/// pen points are physical pixels only when it is per-monitor aware (2);
+/// 1 is system aware, 0 unaware (Windows then scales coordinates), -1
+/// invalid.
+fn dpi_awareness() -> i32 {
+    // SAFETY: plain FFI calls without pointers on the thread's own context.
+    unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) }.0
+}
+
+/// The desktop rectangle of the monitor Windows numbers `id`
+/// (`\\.\DISPLAY{id}`), the id the capture backend lists displays by.
+fn monitor_rect(id: u64) -> Option<Region> {
+    let device = format!("\\\\.\\DISPLAY{id}");
+    monitor_rects()
+        .into_iter()
+        .find_map(|(name, r)| (name == device).then_some(r))
+}
+
+/// The monitor among `monitors` that contains desktop pixel `(x, y)`.
+fn containing(monitors: &[Region], x: i32, y: i32) -> Option<Region> {
+    monitors.iter().copied().find(|r| {
+        let (dx, dy) = (i64::from(x) - i64::from(r.x), i64::from(y) - i64::from(r.y));
+        (0..i64::from(r.width)).contains(&dx) && (0..i64::from(r.height)).contains(&dy)
+    })
 }
 
 impl WindowsPenSink {
@@ -130,6 +176,25 @@ impl WindowsPenSink {
             x: (at.x + self.origin.0).round() as i32,
             y: (at.y + self.origin.1).round() as i32,
         }
+    }
+
+    /// Adds diagnostics to a rejection: whether the point is on a monitor,
+    /// and how soon after the previous sample it came. Enumerates the
+    /// monitors, so it is used only for rejected events.
+    fn explain(e: InjectError, point: POINT, gap: Option<Duration>) -> InjectError {
+        let InjectError::Rejected(message) = e else {
+            return e;
+        };
+        let all: Vec<Region> = monitor_rects().into_iter().map(|(_, r)| r).collect();
+        let on = containing(&all, point.x, point.y).map_or_else(
+            || format!("on no monitor (monitors {all:?})"),
+            |r| format!("on monitor {r:?}"),
+        );
+        let gap = gap.map_or_else(
+            || "first sample".to_owned(),
+            |g| format!("{} us after the previous sample", g.as_micros()),
+        );
+        InjectError::Rejected(format!("{message} [point {on}; {gap}]"))
     }
 
     pub fn new() -> Result<Self, InjectError> {
@@ -147,6 +212,8 @@ impl WindowsPenSink {
             touch_device: None,
             wheel_rest: (0.0, 0.0),
             origin: (0.0, 0.0),
+            last_emit: None,
+            rejected_moves: 0,
         })
     }
 
@@ -226,16 +293,18 @@ impl WindowsPenSink {
 
     /// Puts Windows' pen back into a known state (not touching, out of
     /// range) after a rejected event, so the pen can never stay "pressed"
-    /// and turn hover into drags. Errors are ignored: this is best effort.
-    fn resync(&mut self) {
+    /// and turn hover into drags. `touching` is whether Windows' pen is
+    /// down after the events it accepted (the tracker is already past
+    /// them); it lifts at `last_point`. Errors are ignored: this is best
+    /// effort.
+    fn resync(&mut self, touching: bool) {
         let leave = PenSample {
             state: ib_protocol::PenState::OutOfRange,
             ..PenSample::default()
         };
         let point = self.last_point;
-        let was_down = self.tracker.in_contact();
         self.tracker = PenTracker::new();
-        if was_down {
+        if touching {
             let _ = self.inject(
                 Step {
                     in_range: true,
@@ -267,21 +336,63 @@ impl PenSink for WindowsPenSink {
     }
 
     fn emit(&mut self, sample: &PenSample, at: DesktopPoint) -> Result<(), InjectError> {
+        let now = Instant::now();
+        let gap = self.last_emit.map(|t| now.duration_since(t));
+        self.last_emit = Some(now);
         let point = self.pixel(at);
-        self.last_point = point;
-        for step in self.tracker.step(sample.state) {
-            if let Err(e) = self.inject(step, sample, point) {
-                self.resync();
-                return Err(e);
-            }
+        let (was_in_range, was_touching) = (self.tracker.in_range(), self.tracker.in_contact());
+        let steps = self.tracker.step(sample.state);
+        let moves_only = matches!(steps.as_slice(), [step] if step.moves_only(was_in_range));
+        let done = inject_steps(was_touching, &steps, |step| {
+            self.inject(step, sample, point)
+        });
+        if done.accepted > 0 {
+            self.last_point = point;
         }
-        Ok(())
+        let Some(e) = done.error else {
+            self.rejected_moves = 0;
+            return Ok(());
+        };
+        let e = Self::explain(e, point, gap);
+        self.rejected_moves += 1;
+        // A rejected move leaves Windows' pen in the tracked state: drop
+        // the sample. Transitions, and repeatedly rejected moves, resync.
+        if resync_after_rejection(moves_only, self.rejected_moves) {
+            self.rejected_moves = 0;
+            self.resync(done.touching);
+        }
+        Err(e)
     }
 
-    fn set_display(&mut self, id: u64, _bounds: ib_geometry::Region) {
+    fn set_display(&mut self, id: u64, bounds: Region) {
+        self.rejected_moves = 0;
         // A display that is gone leaves the pen on the main one, where
         // the host's capture falls back too.
-        self.origin = monitor_origin(id).map_or((0.0, 0.0), |(x, y)| (f64::from(x), f64::from(y)));
+        let dpi_awareness = dpi_awareness();
+        let monitor = monitor_rect(id);
+        self.origin = monitor.map_or((0.0, 0.0), |r| (f64::from(r.x), f64::from(r.y)));
+        match monitor {
+            Some(monitor) if (monitor.width, monitor.height) == (bounds.width, bounds.height) => {
+                tracing::info!(
+                    display = id,
+                    ?monitor,
+                    dpi_awareness,
+                    "the pen draws on this monitor"
+                );
+            }
+            Some(monitor) => tracing::warn!(
+                display = id,
+                ?monitor,
+                shown = ?bounds,
+                dpi_awareness,
+                "the pen draws on a monitor of another size than the display shown"
+            ),
+            None => tracing::warn!(
+                display = id,
+                dpi_awareness,
+                "the display is not on the desktop; the pen draws on the main display"
+            ),
+        }
     }
 
     fn release(&mut self) -> Result<(), InjectError> {
@@ -289,10 +400,19 @@ impl PenSink for WindowsPenSink {
             state: ib_protocol::PenState::OutOfRange,
             ..PenSample::default()
         };
-        for step in self.tracker.step(leave.state) {
-            self.inject(step, &leave, self.last_point)?;
+        let was_touching = self.tracker.in_contact();
+        let steps = self.tracker.step(leave.state);
+        let point = self.last_point;
+        let done = inject_steps(was_touching, &steps, |step| {
+            self.inject(step, &leave, point)
+        });
+        match done.error {
+            None => Ok(()),
+            Some(e) => {
+                self.resync(done.touching);
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     fn pointer(&mut self) -> Option<&mut dyn PointerSink> {
@@ -480,5 +600,63 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), InjectError> {
         Err(InjectError::Rejected(
             "SendInput dropped input events".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(x: i32, y: i32, width: u32, height: u32) -> Region {
+        Region {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_point_is_found_on_its_monitor_and_not_past_its_edges() {
+        let main = region(0, 0, 2560, 1600);
+        let extra = region(2560, 0, 1600, 2560);
+        let all = [main, extra];
+        assert_eq!(containing(&all, 1352, 676), Some(main));
+        assert_eq!(containing(&all, 2560, 2559), Some(extra));
+        assert_eq!(containing(&all, 4160, 100), None, "right of the extra one");
+        assert_eq!(containing(&all, 100, 1600), None, "below the main one");
+        assert_eq!(containing(&all, -1, 0), None);
+    }
+
+    #[test]
+    fn a_rejected_move_is_dropped_and_a_rejected_transition_resyncs() {
+        assert!(!resync_after_rejection(true, 1));
+        assert!(!resync_after_rejection(true, MAX_DROPPED_MOVES - 1));
+        assert!(
+            resync_after_rejection(true, MAX_DROPPED_MOVES),
+            "stuck moves"
+        );
+        assert!(resync_after_rejection(false, 1));
+    }
+
+    /// Reads the real monitor layout and changes nothing (no input, no
+    /// display change); ignored as it depends on the machine's monitors.
+    /// On Windows, with `--nocapture` to print the layout:
+    /// `cargo test -p ib-inject -- --ignored --nocapture monitors_are_found`.
+    #[test]
+    #[ignore = "reads the real monitors"]
+    fn monitors_are_found_by_their_number() {
+        let listed = monitor_rects();
+        for (name, rect) in &listed {
+            println!("{name}: {rect:?}");
+            let number: u64 = name
+                .rsplit("DISPLAY")
+                .next()
+                .and_then(|n| n.parse().ok())
+                .expect("a display device name");
+            assert_eq!(monitor_rect(number), Some(*rect));
+        }
+        let all: Vec<Region> = listed.iter().map(|(_, r)| *r).collect();
+        assert!(containing(&all, 0, 0).is_some(), "no main monitor: {all:?}");
     }
 }

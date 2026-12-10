@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::control::{self, Endpoint, PairView, PairedView, Reply, Request, SendError, StatusView};
+use crate::leftovers::LeftoverScreens;
 use crate::service::{Service, ServiceOptions};
 use crate::settings::{self, Settings};
 use crate::{HostStatus, Runner, autostart, platform};
@@ -549,7 +550,12 @@ async fn run_host(args: Args, runner: Runner) -> anyhow::Result<u8> {
     let mut pending: Option<control::Incoming> = None;
     let mut first = true;
     loop {
-        let service = match Service::start(&args.options(&settings::load(), runner)) {
+        let options = ServiceOptions {
+            // The only host: it may clean up after a crashed one.
+            leftover_screens: LeftoverScreens::serving(server.is_some()),
+            ..args.options(&settings::load(), runner)
+        };
+        let service = match Service::start(&options) {
             Ok(service) => service,
             Err(e) => {
                 if let Some(incoming) = pending.take() {
@@ -803,10 +809,16 @@ fn status_text(s: &StatusView, login: Option<&autostart::Installed>) -> String {
     for t in &s.tablets {
         let _ = writeln!(
             out,
-            "Connected: {} over {} ({}).",
+            "Connected: {} over {} ({}), showing {}; its keyboard {}.",
             t.name,
             if t.link == "usb" { "USB" } else { "Wi-Fi" },
-            t.transport.to_uppercase()
+            t.transport.to_uppercase(),
+            t.display.as_deref().unwrap_or("the main display"),
+            if t.keyboard {
+                "types here"
+            } else {
+                "doesn't reach this computer"
+            }
         );
     }
     let _ = writeln!(
@@ -1252,6 +1264,46 @@ mod tests {
         assert!(text.contains("No tablet connected."), "{text}");
         assert!(text.contains("Fix: Allow inkbridge-host"), "{text}");
         assert!(text.contains("--install-service"), "{text}");
+    }
+
+    /// Each connected tablet's line says what it shows and whether its
+    /// keyboard types here.
+    #[test]
+    fn the_status_text_says_what_each_tablet_shows() {
+        let tablet = |name: &str, display: Option<&str>, keyboard| crate::TabletStatus {
+            name: name.into(),
+            fingerprint: ib_transport::Fingerprint([1; 32]),
+            usb: true,
+            tcp: false,
+            display: display.map(Into::into),
+            keyboard,
+        };
+        let status = HostStatus {
+            tablets: vec![
+                tablet("Pad", None, true),
+                tablet("iPad", Some("Extra screen"), false),
+            ],
+            ..HostStatus::default()
+        };
+        let view = control::status_view(
+            &status,
+            Runner::Cli,
+            "pc",
+            47_000,
+            std::path::Path::new("/c"),
+            2,
+        );
+        let text = status_text(&view, None);
+        assert!(
+            text.contains(
+                "Connected: Pad over USB (QUIC), showing the main display; its keyboard types here."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("showing Extra screen; its keyboard doesn't reach this computer."),
+            "{text}"
+        );
     }
 
     /// Each problem is printed once, when it appears, with its fix.

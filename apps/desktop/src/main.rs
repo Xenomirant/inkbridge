@@ -12,8 +12,10 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use ib_host::control::{self, Endpoint, Reply, Request};
+use ib_host::leftovers::LeftoverScreens;
 use ib_host::settings;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ib_host::service::{Service, ServiceOptions};
@@ -52,6 +54,9 @@ struct TabletView {
     link: &'static str,
     protocol: &'static str,
     rtt_ms: Option<f64>,
+    /// The display it shows; `None` for the main display.
+    display: Option<String>,
+    keyboard: bool,
 }
 
 /// A paired tablet, for the window.
@@ -112,6 +117,8 @@ fn tablet_view(t: &TabletStatus, rtt: Option<Duration>) -> TabletView {
         link: if t.usb { "USB" } else { "Wi-Fi" },
         protocol: if t.tcp { "TCP" } else { "QUIC" },
         rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
+        display: t.display.clone(),
+        keyboard: t.keyboard,
     }
 }
 
@@ -394,8 +401,15 @@ async fn fix_usb_routing() -> Result<(), String> {
     admin_task(|| ib_host::platform::set_usb_routing(true)).await
 }
 
+/// Whether this app serves the control endpoint, so its host is the only
+/// one (ADR-0016) and may clean up after a crashed one.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
 fn options() -> ServiceOptions {
-    options_from(&settings::load())
+    ServiceOptions {
+        leftover_screens: LeftoverScreens::serving(SERVING.load(Ordering::Relaxed)),
+        ..options_from(&settings::load())
+    }
 }
 
 /// What the host starts with, given the app's settings.
@@ -810,6 +824,7 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let server = tauri::async_runtime::block_on(claim_endpoint())
                 .inspect_err(|e| tracing::error!("Inkbridge couldn't start: {e:#}"))?;
+            SERVING.store(server.is_some(), Ordering::Relaxed);
             let service = start_service()
                 .inspect_err(|e| tracing::error!("Inkbridge couldn't start: {e:#}"))?;
             if let Some(server) = server {
@@ -879,6 +894,8 @@ mod tests {
             fingerprint: ib_transport::Fingerprint([n; 32]),
             usb,
             tcp: false,
+            display: None,
+            keyboard: false,
         }
     }
 

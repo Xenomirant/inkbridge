@@ -19,6 +19,56 @@ pub struct Step {
     pub up: bool,
 }
 
+impl Step {
+    /// Whether this step only updates the pen, its state unchanged (an
+    /// `UPDATE` while it stays in range, touching or not: new position and
+    /// readings), given whether the pen was in range before it. If the OS
+    /// rejects such a step, its pen keeps the tracked state with the
+    /// previous readings: nothing needs undoing.
+    #[must_use]
+    pub fn moves_only(self, was_in_range: bool) -> bool {
+        was_in_range && self.in_range && !self.down && !self.up
+    }
+}
+
+/// Result of injecting steps one by one, see [`inject_steps`].
+#[cfg(any(windows, test))] // only the Windows sink injects step by step
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Injected<E> {
+    /// Steps the OS accepted, from the first.
+    pub accepted: usize,
+    /// Whether the OS's pen is touching after the accepted steps: what a
+    /// resync after a rejection must undo. The tracker, already at the
+    /// state the steps lead to, does not know it.
+    pub touching: bool,
+    /// The rejection that stopped the steps, if one did.
+    pub error: Option<E>,
+}
+
+/// Injects `steps` with `inject`, stopping at the first one the OS
+/// rejects. `was_touching` is whether the OS's pen touched before them.
+#[cfg(any(windows, test))]
+pub fn inject_steps<E>(
+    was_touching: bool,
+    steps: &[Step],
+    mut inject: impl FnMut(Step) -> Result<(), E>,
+) -> Injected<E> {
+    let mut done = Injected {
+        accepted: 0,
+        touching: was_touching,
+        error: None,
+    };
+    for &step in steps {
+        if let Err(e) = inject(step) {
+            done.error = Some(e);
+            break;
+        }
+        done.accepted += 1;
+        done.touching = step.in_contact;
+    }
+    done
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PenTracker {
     in_range: bool,
@@ -32,6 +82,10 @@ impl PenTracker {
 
     pub fn in_contact(&self) -> bool {
         self.in_contact
+    }
+
+    pub fn in_range(&self) -> bool {
+        self.in_range
     }
 
     /// Steps needed to reach `state` (0–2 events).
@@ -107,6 +161,88 @@ mod tests {
     fn redundant_out_of_range_emits_nothing() {
         assert_eq!(run(&[OutOfRange, OutOfRange]), vec![]);
         assert_eq!(run(&[Hover, OutOfRange, OutOfRange]).len(), 2);
+    }
+
+    /// Each step of `states` with whether it only moved the pen.
+    fn moves(states: &[PenState]) -> Vec<bool> {
+        let mut t = PenTracker::new();
+        let mut out = Vec::new();
+        for s in states {
+            let was_in_range = t.in_range();
+            out.extend(t.step(*s).iter().map(|step| step.moves_only(was_in_range)));
+        }
+        out
+    }
+
+    #[test]
+    fn moving_in_contact_or_hovering_only_moves() {
+        // enter range, hover, down, contact, contact
+        assert_eq!(
+            moves(&[Hover, Hover, Contact, Contact, Contact]),
+            vec![false, true, false, true, true]
+        );
+    }
+
+    #[test]
+    fn transitions_are_not_mere_moves() {
+        // down at once; lift; lift and leave in two steps
+        assert_eq!(moves(&[Contact, Hover]), vec![false, false]);
+        assert_eq!(moves(&[Contact, OutOfRange]), vec![false, false, false]);
+        assert_eq!(moves(&[Hover, OutOfRange]), vec![false, false]);
+    }
+
+    const UP: Step = Step {
+        in_range: true,
+        in_contact: false,
+        down: false,
+        up: true,
+    };
+    const DOWN: Step = Step {
+        in_range: true,
+        in_contact: true,
+        down: true,
+        up: false,
+    };
+    const LEAVE: Step = Step {
+        in_range: false,
+        in_contact: false,
+        down: false,
+        up: false,
+    };
+
+    /// Injects `steps`, the OS rejecting the one at `reject`.
+    fn inject_rejecting(was_touching: bool, steps: &[Step], reject: usize) -> Injected<usize> {
+        let mut at = 0;
+        inject_steps(was_touching, steps, |_| {
+            at += 1;
+            if at - 1 == reject {
+                Err(at - 1)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    #[test]
+    fn a_rejected_lift_leaves_the_os_pen_touching() {
+        let r = inject_rejecting(true, &[UP], 0);
+        assert_eq!((r.accepted, r.touching, r.error), (0, true, Some(0)));
+        let r = inject_rejecting(true, &[UP, LEAVE], 0);
+        assert_eq!((r.accepted, r.touching, r.error), (0, true, Some(0)));
+    }
+
+    #[test]
+    fn a_rejected_down_leaves_the_os_pen_lifted() {
+        let r = inject_rejecting(false, &[DOWN], 0);
+        assert_eq!((r.accepted, r.touching, r.error), (0, false, Some(0)));
+    }
+
+    #[test]
+    fn the_os_pen_follows_the_steps_it_took() {
+        let r = inject_rejecting(true, &[UP, LEAVE], 1);
+        assert_eq!((r.accepted, r.touching, r.error), (1, false, Some(1)));
+        let r = inject_rejecting(false, &[DOWN], 9);
+        assert_eq!((r.accepted, r.touching, r.error), (1, true, None));
     }
 
     #[test]
