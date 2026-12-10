@@ -858,8 +858,8 @@ pub(crate) async fn listen_network(
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let started = tokio::time::Instant::now();
     let any = std::net::Ipv4Addr::UNSPECIFIED;
-    let listener = TabletListener::bind(identity, (any, ib_protocol::TABLET_PORT).into(), host)
-        .or_else(|_| TabletListener::bind(identity, (any, 0).into(), host))
+    let listener = TabletListener::bind(identity, (any, ib_protocol::TABLET_PORT).into(), [host])
+        .or_else(|_| TabletListener::bind(identity, (any, 0).into(), [host]))
         .map_err(InkbridgeError::connection)?
         // Bound to every interface, it takes the computer only on the local
         // network: not on mobile data or a VPN (ADR-0017, security).
@@ -911,12 +911,16 @@ pub(crate) async fn listen_network(
 pub(crate) async fn listen_tether(
     identity: &Identity,
     ip: std::net::IpAddr,
-    host: ib_transport::Fingerprint,
+    hosts: &[ib_transport::Fingerprint],
     wait: Duration,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::new(ip, ib_protocol::DEFAULT_PORT);
     let deadline = tokio::time::Instant::now() + wait;
-    let listener = bind_by(|| TabletListener::bind(identity, addr, host), deadline).await?;
+    let listener = bind_by(
+        || TabletListener::bind(identity, addr, hosts.iter().copied()),
+        deadline,
+    )
+    .await?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Some(Ok(c))) => Ok((KeepAlive::Usb(listener), c)),
         Ok(Some(Err(e))) => Err(InkbridgeError::connection(e)),
@@ -924,18 +928,22 @@ pub(crate) async fn listen_tether(
     }
 }
 
-/// USB through `usbmuxd` (iPad): waits up to `wait` for the computer to
-/// dial loopback port 27840, where `usbmuxd` delivers its connections.
+/// USB through `usbmuxd` (iPad): waits up to `wait` for one of the
+/// computers `hosts` to dial loopback port 27840, where `usbmuxd` delivers
+/// its connections.
 pub(crate) async fn listen_usbmux(
     identity: &Identity,
-    host: ib_transport::Fingerprint,
+    hosts: &[ib_transport::Fingerprint],
     wait: Duration,
 ) -> Result<(KeepAlive, Connection), InkbridgeError> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ib_protocol::DEFAULT_PORT));
     let deadline = tokio::time::Instant::now() + wait;
-    let listener = bind_by(|| UsbmuxListener::bind(identity, addr, host), deadline)
-        .await
-        .inspect_err(|e| tracing::debug!("the cable's port stayed taken: {e}"))?;
+    let listener = bind_by(
+        || UsbmuxListener::bind(identity, addr, hosts.iter().copied()),
+        deadline,
+    )
+    .await
+    .inspect_err(|e| tracing::debug!("the cable's port stayed taken: {e}"))?;
     match tokio::time::timeout_at(deadline, listener.accept()).await {
         Ok(Ok(c)) => Ok((KeepAlive::Usbmux(listener), c)),
         Ok(Err(e)) => {
@@ -1485,14 +1493,15 @@ mod tests {
     async fn the_usb_wait_takes_the_port_once_it_is_free() {
         let identity = Identity::generate().unwrap();
         let host = Identity::generate().unwrap().fingerprint();
-        let first = UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), host).unwrap();
+        let first =
+            UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), [host]).unwrap();
         let addr = first.local_addr().unwrap();
         let freed = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             drop(first);
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let second = bind_by(|| UsbmuxListener::bind(&identity, addr, host), deadline).await;
+        let second = bind_by(|| UsbmuxListener::bind(&identity, addr, [host]), deadline).await;
         assert!(second.is_ok(), "{second:?}");
         freed.await.unwrap();
     }
@@ -1502,11 +1511,11 @@ mod tests {
     async fn a_taken_port_fails_at_the_deadline() {
         let identity = Identity::generate().unwrap();
         let host = Identity::generate().unwrap().fingerprint();
-        let held = UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), host).unwrap();
+        let held = UsbmuxListener::bind(&identity, "127.0.0.1:0".parse().unwrap(), [host]).unwrap();
         let addr = held.local_addr().unwrap();
         let started = tokio::time::Instant::now();
         let result = bind_by(
-            || UsbmuxListener::bind(&identity, addr, host),
+            || UsbmuxListener::bind(&identity, addr, [host]),
             started + Duration::from_millis(300),
         )
         .await;
