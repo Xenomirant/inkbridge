@@ -727,8 +727,8 @@ showed a black pad for 10 minutes before the host dialled it again, and later it
 all while the host held three relays to it with no session. The host dials an iPad only once the
 relays of its last dial have closed, and two things kept them open:
 - A relay waited for both sides to close. A suspended iPad keeps its side open, so the relay
-  outlived the host's side. Now the host's side ends it (`usbmux::relay`); the host always closes in
-  the end, also after the iPad has.
+  outlived the host's side. Now the host's side ends it (`usbmux::Stream::relay`, over owned halves of
+  each socket, without a lock); the host always closes in the end, also after the iPad has.
 - The host's TCP listener kept the connections of a session that arrived only in part until another
   connection came in. Now the first one lets them go after the handshake time (5 s) and records "the
   tablet opened only part of a session" for the relay (`tcp::accept_loop`).

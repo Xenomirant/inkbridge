@@ -17,8 +17,10 @@
 //! byte order) turns the socket into a raw stream to that port.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use plist::{Dictionary, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -52,9 +54,58 @@ impl MuxAddress {
     }
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-type Stream = Box<dyn Io>;
+/// A connection to `usbmuxd`: its messages, then, after `Connect`, the
+/// raw stream to the device. Concrete, so a relay splits it into owned
+/// halves without a lock ([`Stream::relay`]).
+enum Stream {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    Tcp(tokio::net::TcpStream),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MuxError {
@@ -72,7 +123,7 @@ pub enum MuxError {
 async fn open(address: &MuxAddress) -> Result<Stream, MuxError> {
     match address {
         #[cfg(unix)]
-        MuxAddress::Unix(path) => Ok(Box::new(
+        MuxAddress::Unix(path) => Ok(Stream::Unix(
             tokio::net::UnixStream::connect(path)
                 .await
                 .map_err(MuxError::Unavailable)?,
@@ -82,7 +133,7 @@ async fn open(address: &MuxAddress) -> Result<Stream, MuxError> {
             "no Unix sockets here ({})",
             path.display()
         )))),
-        MuxAddress::Tcp(addr) => Ok(Box::new(
+        MuxAddress::Tcp(addr) => Ok(Stream::Tcp(
             tokio::net::TcpStream::connect(addr)
                 .await
                 .map_err(MuxError::Unavailable)?,
@@ -223,19 +274,42 @@ pub(crate) async fn dial(
     for (to_device, to_host) in pairs {
         let live = live.clone();
         tokio::spawn(async move {
-            relay(to_device, to_host).await;
+            to_device.relay(to_host).await;
             live.fetch_sub(1, Ordering::AcqRel);
         });
     }
     Ok(Relays { live, from })
 }
 
-/// Relays one connection until the host's side closes. The host always
-/// closes in the end (a session ends, a handshake times out), including
-/// once the device has closed; a suspended iPad may never close its side.
-async fn relay(device: Stream, mut host: tokio::net::TcpStream) {
-    let (mut from_device, mut to_device) = tokio::io::split(device);
-    let (mut from_host, mut to_host) = host.split();
+impl Stream {
+    /// Relays the device's stream to and from `host` until the host's side
+    /// closes. The host always closes in the end (a session ends, a
+    /// handshake times out), including once the device has closed; a
+    /// suspended iPad may never close its side. Each side splits into owned
+    /// halves: no lock on the way of the video.
+    async fn relay(self, host: tokio::net::TcpStream) {
+        let (from_host, to_host) = host.into_split();
+        match self {
+            #[cfg(unix)]
+            Self::Unix(device) => {
+                let (from_device, to_device) = device.into_split();
+                relay(from_device, to_device, from_host, to_host).await;
+            }
+            Self::Tcp(device) => {
+                let (from_device, to_device) = device.into_split();
+                relay(from_device, to_device, from_host, to_host).await;
+            }
+        }
+    }
+}
+
+/// See [`Stream::relay`]: copies both ways, done once the host's side is.
+async fn relay(
+    mut from_device: impl AsyncRead + Unpin,
+    mut to_device: impl AsyncWrite + Unpin,
+    mut from_host: impl AsyncRead + Unpin,
+    mut to_host: impl AsyncWrite + Unpin,
+) {
     let down = async {
         let _ = tokio::io::copy(&mut from_host, &mut to_device).await;
         let _ = to_device.shutdown().await;
@@ -276,7 +350,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut socket: Stream = Box::new(socket);
+                    let mut socket = Stream::Unix(socket);
                     let Ok(m) = read_reply(&mut socket).await else {
                         return;
                     };
