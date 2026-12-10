@@ -284,10 +284,13 @@ Tested with an iPad Air 11-inch (M3), free Apple ID provisioning, macOS host:
   session.
 - Apple Pencil: coalesced touches, pressure, tilt from altitude/azimuth (`pencilTilt`), Pencil
   Pro roll, hover. Two-finger scroll, pinch frames, the display menu, keyboard with the key row.
-- USB: the host dials the app through `usbmuxd` (`ib-host/src/usbmux.rs`); not yet tried with
-  the app.
-- To check: the pen on the Mac, USB, first-connection delay (iPadOS asks for local-network access
-  on the first connection), rotation.
+- USB: the host dials the app through `usbmuxd` (`ib-host/src/usbmux.rs`). Checked with the Mac
+  host on 2026-12-10, also through a USB-C hub that drives a monitor: the session started 1 s after
+  the host did, and the Pencil drew with pressure, beside the TB331FC on adb (two real tablets at
+  once). Reconnecting after a dropped session stalled; see "The iPad on USB after a dropped
+  session" below.
+- To check: first-connection delay (iPadOS asks for local-network access on the first
+  connection), rotation.
 - Unit tests: `apps/ios/InkbridgeTests` (an XcodeGen target) cover the app's pure parts (the home
   and pad texts, pressure, ink width, what typed text becomes). `apps/ios/test.sh` runs them in an
   iPad simulator, locally and in CI.
@@ -717,6 +720,25 @@ to the tray app streaming the extra screen, and the screen stayed. Not yet tried
 Follow-up: a running host doesn't notice when its extra screen is taken off the desktop by anything
 else (the capture stops delivering frames without an error). It should recover the screen or tell
 the tablet.
+
+## The iPad on USB after a dropped session (Mac, 2026-12-10)
+Seen with the iPad and the TB331FC on one Mac host: after the iPad's session dropped, the iPad
+showed a black pad for 10 minutes before the host dialled it again, and later it didn't connect at
+all while the host held three relays to it with no session. The host dials an iPad only once the
+relays of its last dial have closed, and two things kept them open:
+- A relay waited for both sides to close. A suspended iPad keeps its side open, so the relay
+  outlived the host's side. Now the host's side ends it (`usbmux::relay`); the host always closes in
+  the end, also after the iPad has.
+- The host's TCP listener kept the connections of a session that arrived only in part until another
+  connection came in. Now the first one lets them go after the handshake time (5 s) and records "the
+  tablet opened only part of a session" for the relay (`tcp::accept_loop`).
+
+Also, the reason for a failed handshake was never found on macOS and Linux: the listener on `[::]`
+recorded it under the relay's IPv4-mapped address, and the relay asked with plain IPv4, so "The
+iPad … on USB is waiting for another computer" never appeared. One key now (`Failures::key`).
+Tests: `a_relay_ends_when_the_host_closes_its_side`, `the_host_lets_go_of_part_of_a_session`,
+`the_host_says_why_on_a_dual_stack_listener_too`; each failed before its fix. Not yet checked live
+with the fix.
 
 ## Open issues
 - Windows: a VPN adapter is put last in the pairing code only when its name says so ("OpenVPN
