@@ -49,6 +49,14 @@ pub enum EncodeError {
     /// intact: send the frame again later, don't rebuild the encoder.
     #[error("the encoder skipped the frame to hold the bitrate")]
     Dropped,
+    /// The encoder stalled: the frame's output did not come within its
+    /// stall limit (far longer than a slow frame takes). The output is
+    /// thrown away if it comes, so the caller sends this frame again later
+    /// and makes the next frame a keyframe, as the decoder will not have
+    /// the frame the stalled one would have referred to. One stall need not
+    /// mean a broken encoder; repeated ones do.
+    #[error("the encoder stalled: no output within its stall limit; the frame was skipped")]
+    Late,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
