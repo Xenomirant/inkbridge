@@ -734,7 +734,9 @@ never sent a choice of the display already shown. A new session worked.
 - A session whose pipeline stopped this way tries again when the displays change, as one without
   a picture did.
 - Both apps send the choice of the display already shown too (the ink is cleared only for another
-  display). The host restarts the picture for it, so choosing the display again retries capture.
+  display). Without a picture the host restarts capture for it, so choosing the display again
+  retries. With a picture running it only sends the menu and a keyframe, so a mis-tap doesn't
+  freeze the picture.
 - Tried live 2026-12-09 (HP OMEN Slim 16, Samsung SM-X610): six display switches, the picture back
   each time in 0.5-0.7 s.
 
