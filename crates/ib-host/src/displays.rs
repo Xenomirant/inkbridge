@@ -386,6 +386,10 @@ struct State {
     tablets: HashMap<Owner, Tablet>,
     /// The extra screens, at most one per tablet.
     extras: Vec<Extra>,
+    /// Extra screens removed that the OS may still list for a moment
+    /// (macOS does): kept out of the menus until it no longer does, so a
+    /// tablet can't choose a display that is going.
+    going: Vec<u64>,
     memory: Memory,
 }
 
@@ -505,6 +509,7 @@ impl State {
     fn remove_slot(&mut self, slot: usize) -> Option<Extra> {
         let at = self.extras.iter().position(|e| e.slot == slot)?;
         let gone = self.extras.remove(at);
+        self.going.push(gone.id);
         if let Some(t) = self.tablets.get_mut(&gone.owner)
             && t.choice.chosen == Some(gone.id)
         {
@@ -618,6 +623,7 @@ impl Displays {
                 session_limit: 1,
                 tablets: HashMap::new(),
                 extras: Vec::new(),
+                going: Vec::new(),
                 memory: Memory::default(),
             }),
             places: Arc::default(),
@@ -669,8 +675,11 @@ impl Displays {
 
     fn listing(&self, owner: Option<Owner>) -> Vec<Display> {
         let mut all = self.backend.list();
-        let state = self.state();
-        for extra in &state.extras {
+        let mut state = self.state();
+        let State { extras, going, .. } = &mut *state;
+        going.retain(|id| all.iter().any(|d| d.id == *id));
+        all.retain(|d| !going.contains(&d.id) || extras.iter().any(|e| e.id == d.id));
+        for extra in extras.iter() {
             let id = extra.id;
             let listed = owner.is_none_or(|o| o == extra.owner);
             match extra.listing {
@@ -1177,6 +1186,7 @@ impl Displays {
     pub fn stop_all(&self) {
         let mut state = self.state();
         let gone: Vec<Extra> = std::mem::take(&mut state.extras);
+        state.going.extend(gone.iter().map(|e| e.id));
         for e in &gone {
             if let Some(t) = state.tablets.get_mut(&e.owner)
                 && t.choice.chosen == Some(e.id)
@@ -1918,6 +1928,32 @@ pub(crate) mod tests {
             ))),
             switches,
         )
+    }
+
+    /// The tablet leaves its extra screen for the second display, and the
+    /// OS lists the removed screen a moment longer (macOS does): the menu
+    /// sent then leaves it out, so it can't be chosen. Once the OS no
+    /// longer lists it, a display that gets that id again is offered.
+    #[test]
+    fn a_removed_extra_screen_the_os_still_lists_is_not_offered() {
+        let (d, os) = fake(&[(SECOND, (1920, 1080))]);
+        let (_, _session) = d.session_started(A);
+        let index = d.extend(A, wanted((1920, 1200), false), &|| {}).unwrap();
+        let extra = d.switch(A, index).unwrap().id;
+        let second = d.for_tablet(A).iter().position(|x| x.id == SECOND).unwrap();
+        d.switch(A, second).unwrap();
+        d.stop_extending(A);
+        os.plugged.lock().unwrap().push((extra, (1920, 1200)));
+
+        let ids = |d: &Displays| d.for_tablet(A).iter().map(|x| x.id).collect::<Vec<_>>();
+        assert_eq!(ids(d), [1, SECOND]);
+        assert!(d.switch_to(A, extra).is_err());
+        assert!(!d.connected(extra));
+
+        os.plugged.lock().unwrap().retain(|x| x.0 != extra);
+        assert_eq!(ids(d), [1, SECOND]);
+        os.plugged.lock().unwrap().push((extra, (1920, 1200)));
+        assert_eq!(ids(d), [1, SECOND, extra], "a display plugged in later");
     }
 
     /// The display model over a fake OS with a second display, how many
