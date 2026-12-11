@@ -98,6 +98,11 @@ picture and lower latency, and a running session moves onto the cable when you p
 - **iPad:** plug it in; Inkbridge finds it by itself. On Windows this needs Apple's device support
   (the Apple Devices app or iTunes).
 
+Plug the tablet into the computer itself, not into a USB-C adapter or dock that also drives a
+monitor. When the display layout changes (an extra screen added or removed, a display chosen),
+such an adapter can reset its USB ports. The tablet then drops off the cable for a moment and the
+picture flickers while Inkbridge moves to Wi-Fi and back.
+
 ## When something doesn't work
 
 | What you see | What to try |
@@ -107,6 +112,7 @@ picture and lower latency, and a running session moves onto the cable when you p
 | The pen draws on Windows, but without pressure (Krita and other apps that use WinTab) | Inkbridge makes a Windows pen, which WinTab doesn't see. In Krita: Settings → Configure Krita → Tablet settings → **Windows 8+ Pointer Input (Windows Ink)**, then restart Krita, and use a brush whose size or opacity follows pressure. Other apps have a similar "Windows Ink" switch. |
 | The tablet shows a black screen | macOS: the Screen Recording permission. Linux on Wayland: allow screen sharing when asked. |
 | The picture stutters or lags | Wi-Fi interference: try the USB cable, or a 5 GHz network. The status at the top of the pad shows the latency; tap it for details. |
+| The picture flickers on the cable when the displays change | The tablet is plugged into an adapter or dock that also drives a monitor: plug it into the computer itself (see "Wi-Fi or USB cable"). |
 | Two fingers don't zoom on macOS | Pinching works in apps that zoom with Ctrl + scroll (Krita, Inkscape, Rnote, GIMP, browsers), not in Preview, Safari or Maps. |
 
 ## Reporting a problem

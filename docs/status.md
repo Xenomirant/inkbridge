@@ -795,6 +795,17 @@ never sent a choice of the display already shown. A new session worked.
 - Tried live 2026-12-09 (HP OMEN Slim 16, Samsung SM-X610): six display switches, the picture back
   each time in 0.5-0.7 s.
 
+## The display menu after leaving an extra screen (Mac, 2026-12-11)
+The iPad left its extra screen for the external display, and a later choice in its display menu
+failed with "that display is no longer there". macOS lists a removed virtual display for a moment
+longer. The menu sent right after the switch showed it as one more external display, and choosing
+it failed. The host now keeps a removed extra screen out of the menus until macOS no longer lists
+it. Found in the same test: the iPad's cable went through a USB-C adapter that also drove the
+monitor, and the adapter reset its USB ports on most display changes. The iPad dropped off the
+cable each time and the picture flickered while it moved to Wi-Fi and back. Plugged into the Mac
+itself, the flicker was gone (one drop in about ten display changes remained, below Inkbridge).
+`docs/install.md` now says to plug the tablet into the computer.
+
 ## The pen on its display after another tablet's extra screen (Mac, 2026-12-10)
 With two tablets, the iPad mirroring the external display and the TB331FC switching to the extra
 screen, the iPad's first strokes moved the pointer on the extra screen. The macOS pen sink read its
