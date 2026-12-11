@@ -124,9 +124,6 @@ The remaining checks need particular machines, so the order follows them. Code t
      desktop app on macOS (ADR-0015).
    - The iPad's latency to the glass: its figure stops when the frame goes to the video layer
      (`docs/latency.md`, 2026-12-11), so decode and display are missing.
-   - The cable plugged in during a Wi-Fi session (2026-12-11): the host lost the Wi-Fi session,
-     the iPad noticed only 45 s later, the cable's handshakes failed meanwhile, and the picture
-     was gone for 35 s. The cable should take over with no gap.
    - Removing an extra screen made the external monitor drop out briefly (2026-12-11): the iPad
      on it lost its USB link at the same moment and came back on the main display. Also reported:
      an iPad extra screen failing after a reconnect until the external monitor was plugged in
