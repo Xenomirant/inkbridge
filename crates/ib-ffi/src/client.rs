@@ -1547,13 +1547,32 @@ mod tests {
         assert_eq!(*answers.lock().unwrap(), [true, false], "never dialled");
     }
 
+    /// TCP and UDP sockets on one free loopback port that nobody answers.
+    /// A port free for TCP may still be refused for UDP: taken, or (Windows)
+    /// in a range the system reserves, refused as access denied. Another
+    /// port is tried then.
+    fn silent_sockets() -> (std::net::TcpListener, std::net::UdpSocket) {
+        for _ in 0..50 {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+                Ok(udp) => return (tcp, udp),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(e) => panic!("binding UDP: {e}"),
+            }
+        }
+        panic!("no loopback port free for both TCP and UDP");
+    }
+
     /// A computer that takes connections and never answers them (TCP
     /// accepted by the kernel, UDP read by nobody): connecting hangs until
     /// it times out. Keep the sockets for as long as it should hang.
     fn silent_code() -> (String, std::net::TcpListener, std::net::UdpSocket) {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tcp, udp) = silent_sockets();
         let addr = tcp.local_addr().unwrap();
-        let udp = std::net::UdpSocket::bind(addr).unwrap();
         let code = PairingOffer {
             addrs: vec![addr],
             fingerprint: Identity::generate().unwrap().fingerprint(),
@@ -1673,11 +1692,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let identity = Identity::generate().unwrap();
         let secret = PairingSecret::random();
-        let (silent_tcp, silent_udp) = {
-            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let udp = std::net::UdpSocket::bind(tcp.local_addr().unwrap()).unwrap();
-            (tcp, udp)
-        };
+        let (silent_tcp, silent_udp) = silent_sockets();
         let code = PairingOffer {
             addrs: vec![silent_tcp.local_addr().unwrap()],
             fingerprint: identity.fingerprint(),
@@ -2354,8 +2369,7 @@ mod tests {
     #[test]
     fn a_dropped_session_comes_back_over_the_cable_while_the_network_is_silent() {
         let (code, cable, _host, started) = two_link_host();
-        let silent_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let _silent_udp = std::net::UdpSocket::bind(silent_tcp.local_addr().unwrap()).unwrap();
+        let (silent_tcp, _silent_udp) = silent_sockets();
         let mut offer = PairingOffer::parse(&code).unwrap();
         offer.addrs = vec![silent_tcp.local_addr().unwrap()];
         let client = cable_client(
