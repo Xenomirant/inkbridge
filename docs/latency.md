@@ -20,8 +20,18 @@ Median with p95 in brackets. Add a row whenever something changes the path.
 | 2026-11-20 | Linux, same | VA-API (`iHD`) | Wi-Fi (campus, QUIC) | 2560x1440 → 1920x1080 | 36–37 ms (46–47) | 13–14 ms | 5 ms | |
 | 2026-12-09 | Windows 11, RTX 5060 (`auto`) | Media Foundation (NVENC) | USB tethering (QUIC) | 2560x1440 → 1920x1080 | 26 ms (42–55) | 5 ms | 2 ms | cursor moved by script, 36–55 fps |
 | 2026-12-09 | Windows 11, Intel iGPU (`--encoder pci-8086-7d67`) | Media Foundation (Quick Sync) | USB tethering (QUIC) | 2560x1440 → 1920x1080 | 38–39 ms (43–44) | 11 ms | 8 ms | display on the RTX 5060: Windows copies each frame to the iGPU |
+| 2026-12-11 | MacBook Air (Apple silicon), iPad Air 11" (M3) | VideoToolbox | USB, `usbmuxd` (TCP) | 3420x2214 → 2360x1526 | 17.5 ms (20, up to 42) \* | 15 ms incl. capture wait | 1 ms | 16 periods of 10 s drawing, 35–58 fps |
+| 2026-12-11 | MacBook Air, iPad Air 11" (M3) | VideoToolbox | Wi-Fi (campus, QUIC) | 3420x2214 → 2360x1526 | 21 ms (56, 29–205) \* | 15 ms incl. capture wait | 5 ms (4–8) | 38 periods of 10 s drawing, 35–58 fps |
 
 Still to measure: Windows over Wi-Fi (QUIC).
+
+\* **The iPad's "Screen" ends earlier than Android's.** The iPad counts a frame as shown when it hands
+it to the system's video layer (`VideoRenderer.swift`), before decoding and display. Android counts
+it after decoding. So the iPad rows leave out decode and display, and they aren't comparable with the
+TB331FC's 33–35 ms yet. The iPad rows come from the client core's "picture latency" lines (medians of
+the 10 s summaries while drawing, the p95 as their median and range). Encode and network are the
+same measure on both tablets. The cable's network time is a fifth of Wi-Fi's, and Wi-Fi's p95 follows
+its stalls, as on the TB331FC.
 
 **Choosing the GPU (2026-12-09, ADR-0015):** on this desktop the RTX 5060 (which drives the monitor)
 is 12–13 ms faster than the Intel iGPU: encoding takes 5 ms instead of 11, and "net" grows from 2 to
@@ -83,6 +93,10 @@ decode-order output), see `docs/status.md`.
 ## How to measure
 
 - Tablet overlay: tap the status in the pad; `adb logcat -s Inkbridge:D` prints the figures.
+- Tablet log: the client core logs "picture latency" every 10 s while frames are shown (medians,
+  the screen's p95 and the frame rate over those 10 s). iPad on a Mac:
+  `idevicesyslog --no-colors -p Inkbridge | grep "picture latency"`; Android:
+  `adb logcat -s InkbridgeCore | grep "picture latency"`.
 - Host: `RUST_LOG=info,ib_host::server=debug` logs the video link every 2 s;
   `RUST_LOG=ib_host::pen_samples=trace` logs every injected pen sample.
 - Raw pen events on the tablet: `adb shell getevent -lt -c 4000 /dev/input/event3`

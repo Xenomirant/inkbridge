@@ -4,7 +4,9 @@
 //!
 //! The core and the crates it uses log through `tracing`; [`set_log_sink`]
 //! installs a subscriber that hands each event to the app's [`LogSink`].
-//! Only connection setup and teardown log, never the pen or video paths.
+//! Connection setup and teardown log, and a summary of the picture's
+//! latency every 10 s while frames are shown; never the pen or video paths
+//! per sample or frame.
 
 use std::fmt::Write as _;
 use std::sync::Arc;

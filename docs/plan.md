@@ -122,7 +122,13 @@ The remaining checks need particular machines, so the order follows them. Code t
      from a background host (ADR-0016).
    - The encoder backends (`--list-encoders`, `--encoder`, the app's Advanced choice) and the
      desktop app on macOS (ADR-0015).
-   - The iPad's latency over `usbmuxd` and over Wi-Fi, for `docs/latency.md` (no iPad figures yet).
+   - The iPad's latency to the glass: its figure stops when the frame goes to the video layer
+     (`docs/latency.md`, 2026-12-11), so decode and display are missing.
+   - Display changes and the cable (2026-12-11): the iPad's cable went through a USB-C adapter
+     that also drove the monitor, and the adapter reset its USB ports on most display changes
+     (the flicker reported, now in `docs/install.md`). Plugged into the Mac, one USB drop in about
+     ten display changes remained. Left: whether a short cable drop can be ridden out without
+     the visible move to Wi-Fi and back.
    - A monitor plugged in while the host runs is offered without a restart (open issue: Core
      Graphics reads the display modes once per process, ADR-0008).
 2. **Linux (the installed distro).** Re-check the host after the shared core and backend refactors:

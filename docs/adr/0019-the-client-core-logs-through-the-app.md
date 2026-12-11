@@ -22,9 +22,11 @@ for the computer.
    `org.inkbridge.ipad`, category `core`, at notice level so the lines are kept and reach a
    computer's `idevicesyslog` or Console.app. The Android app: logcat, tag `InkbridgeCore`. Debug
    builds log the core's debug lines, release builds from info up.
-3. **What is logged:** connection setup and teardown only: which link answered, why connecting or
-   listening failed, a session closing and letting its link go. Never the pen or video paths, never
-   pairing codes or keys. Lines may hold computer names, addresses and fingerprints, so the iPad
+3. **What is logged:** connection setup and teardown: which link answered, why connecting or
+   listening failed, a session closing and letting its link go. Since 2026-12-11 also one summary
+   of the picture's latency every 10 s while frames are shown (the overlay's figures over the
+   period), so measuring needs only the tablet's log. Never the pen or video paths per sample or
+   frame, never pairing codes or keys. Lines may hold computer names, addresses and fingerprints, so the iPad
    logs them as public: they say which computer and which address failed.
 
 ## Consequences
