@@ -122,7 +122,16 @@ The remaining checks need particular machines, so the order follows them. Code t
      from a background host (ADR-0016).
    - The encoder backends (`--list-encoders`, `--encoder`, the app's Advanced choice) and the
      desktop app on macOS (ADR-0015).
-   - The iPad's latency over `usbmuxd` and over Wi-Fi, for `docs/latency.md` (no iPad figures yet).
+   - The iPad's latency to the glass: its figure stops when the frame goes to the video layer
+     (`docs/latency.md`, 2026-12-11), so decode and display are missing.
+   - The cable plugged in during a Wi-Fi session (2026-12-11): the host lost the Wi-Fi session,
+     the iPad noticed only 45 s later, the cable's handshakes failed meanwhile, and the picture
+     was gone for 35 s. The cable should take over with no gap.
+   - Removing an extra screen made the external monitor drop out briefly (2026-12-11): the iPad
+     on it lost its USB link at the same moment and came back on the main display. Also reported:
+     an iPad extra screen failing after a reconnect until the external monitor was plugged in
+     again (not in a log yet). Both look like the display reconfiguration that Core Graphics
+     does on adding or removing a virtual display (ADR-0008).
    - A monitor plugged in while the host runs is offered without a restart (open issue: Core
      Graphics reads the display modes once per process, ADR-0008).
 2. **Linux (the installed distro).** Re-check the host after the shared core and backend refactors:
