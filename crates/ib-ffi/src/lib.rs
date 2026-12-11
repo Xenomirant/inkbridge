@@ -177,6 +177,78 @@ struct Telemetry {
     presented: std::collections::VecDeque<u64>,
     /// What [`LatencyReport::encoder`] says ([`encoder_note`]).
     encoder: Option<String>,
+    /// The figures since the last summary in the log.
+    period: Period,
+}
+
+/// How often the core logs a summary of the picture's latency, while frames
+/// are shown: a measurement needs only the tablet's log (`docs/latency.md`).
+const SUMMARY_EVERY_US: u64 = 10_000_000;
+
+/// Latency figures over one summary period (all of its frames, not only the
+/// overlay's recent window).
+#[derive(Debug)]
+struct Period {
+    /// When it began (tablet clock); `None` before the first frame shown.
+    since_us: Option<u64>,
+    frames: u32,
+    encode: ib_clock::LatencyStats,
+    network: ib_clock::LatencyStats,
+    total: ib_clock::LatencyStats,
+}
+
+impl Default for Period {
+    fn default() -> Self {
+        // 60 fps for 10 s fits.
+        let stats = || ib_clock::LatencyStats::new(1024);
+        Self {
+            since_us: None,
+            frames: 0,
+            encode: stats(),
+            network: stats(),
+            total: stats(),
+        }
+    }
+}
+
+/// A latency summary for the log: medians, the screen's p95 and the frame
+/// rate over `seconds`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Summary {
+    seconds: f32,
+    fps: f32,
+    screen_ms: f32,
+    screen_p95_ms: f32,
+    encode_ms: f32,
+    net_ms: f32,
+}
+
+impl Period {
+    /// The summary once the period is over at `now_us`, starting the next.
+    fn summary_at(&mut self, now_us: u64) -> Option<Summary> {
+        let since = *self.since_us.get_or_insert(now_us);
+        let elapsed = now_us.saturating_sub(since);
+        if elapsed < SUMMARY_EVERY_US {
+            return None;
+        }
+        let ms = |s: &ib_clock::LatencyStats, p: f64| {
+            s.percentile_us(p).map_or(0.0, |us| us as f32 / 1000.0)
+        };
+        let seconds = elapsed as f32 / 1e6;
+        let summary = Summary {
+            seconds,
+            fps: self.frames as f32 / seconds,
+            screen_ms: ms(&self.total, 50.0),
+            screen_p95_ms: ms(&self.total, 95.0),
+            encode_ms: ms(&self.encode, 50.0),
+            net_ms: ms(&self.network, 50.0),
+        };
+        *self = Self {
+            since_us: Some(now_us),
+            ..Self::default()
+        };
+        Some(summary)
+    }
 }
 
 impl Default for Telemetry {
@@ -189,6 +261,7 @@ impl Default for Telemetry {
             total: ib_clock::LatencyStats::default(),
             presented: std::collections::VecDeque::new(),
             encoder: None,
+            period: Period::default(),
         }
     }
 }
@@ -197,17 +270,35 @@ impl Telemetry {
     /// Records a received frame; returns a new bitrate target if the
     /// adaptive controller changed it.
     fn on_video(&mut self, chunk: &VideoChunk, received_local_us: u64) -> Option<u32> {
-        self.encode
-            .record_us(chunk.encode_done_t_us.saturating_sub(chunk.capture_t_us));
+        let encode = chunk.encode_done_t_us.saturating_sub(chunk.capture_t_us);
+        self.encode.record_us(encode);
+        self.period.encode.record_us(encode);
         let sent = self.sync.remote_to_local(chunk.encode_done_t_us)?;
         let delay = received_local_us.saturating_sub(sent);
         self.network.record_us(delay);
+        self.period.network.record_us(delay);
         self.rate.on_delay(received_local_us, delay)
     }
 
     fn on_presented(&mut self, capture_host_us: u64, now_local_us: u64) {
         if let Some(captured) = self.sync.remote_to_local(capture_host_us) {
-            self.total.record_us(now_local_us.saturating_sub(captured));
+            let total = now_local_us.saturating_sub(captured);
+            self.total.record_us(total);
+            self.period.total.record_us(total);
+        }
+        self.period.frames += 1;
+        if let Some(s) = self.period.summary_at(now_local_us) {
+            // Every 10 s at most, never per frame (ADR-0019).
+            tracing::info!(
+                target: "ib_ffi::latency",
+                screen_ms = s.screen_ms,
+                screen_p95_ms = s.screen_p95_ms,
+                encode_ms = s.encode_ms,
+                net_ms = s.net_ms,
+                fps = s.fps,
+                seconds = s.seconds,
+                "picture latency"
+            );
         }
         self.presented.push_back(now_local_us);
         while self
@@ -1486,6 +1577,34 @@ fn spawn_video_receiver(
 
 #[cfg(test)]
 mod tests {
+
+    /// The log's latency summary covers every frame of its 10 s, once per
+    /// period, and the next period starts afresh.
+    #[test]
+    fn the_latency_summary_comes_every_ten_seconds() {
+        let mut p = super::Period::default();
+        let mut summaries = Vec::new();
+        // 30 fps for 25 s: frames 33 ms apart, the screen 40 ms behind,
+        // except every tenth frame at 90 ms.
+        for i in 0..750u64 {
+            let now = 1_000_000 + i * 33_333;
+            p.total.record_us(if i % 10 == 9 { 90_000 } else { 40_000 });
+            p.frames += 1;
+            if let Some(s) = p.summary_at(now) {
+                summaries.push(s);
+            }
+        }
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        let first = summaries[0];
+        assert!((first.seconds - 10.0).abs() < 0.1, "{first:?}");
+        assert!((first.fps - 30.0).abs() < 0.5, "{first:?}");
+        assert!((first.screen_ms - 40.0).abs() < f32::EPSILON, "{first:?}");
+        assert!(
+            (first.screen_p95_ms - 90.0).abs() < f32::EPSILON,
+            "{first:?}"
+        );
+        assert!((summaries[1].fps - 30.0).abs() < 0.5, "{:?}", summaries[1]);
+    }
 
     /// The home screen's cancelled USB wait still holds the port for a
     /// moment: a tap's USB wait gets it once it is free.

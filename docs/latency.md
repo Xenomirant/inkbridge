@@ -83,6 +83,10 @@ decode-order output), see `docs/status.md`.
 ## How to measure
 
 - Tablet overlay: tap the status in the pad; `adb logcat -s Inkbridge:D` prints the figures.
+- Tablet log: the client core logs "picture latency" every 10 s while frames are shown (medians,
+  the screen's p95 and the frame rate over those 10 s). iPad on a Mac:
+  `idevicesyslog --no-colors -p Inkbridge | grep "picture latency"`; Android:
+  `adb logcat -s InkbridgeCore | grep "picture latency"`.
 - Host: `RUST_LOG=info,ib_host::server=debug` logs the video link every 2 s;
   `RUST_LOG=ib_host::pen_samples=trace` logs every injected pen sample.
 - Raw pen events on the tablet: `adb shell getevent -lt -c 4000 /dev/input/event3`
