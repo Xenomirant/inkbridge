@@ -795,6 +795,14 @@ never sent a choice of the display already shown. A new session worked.
 - Tried live 2026-12-09 (HP OMEN Slim 16, Samsung SM-X610): six display switches, the picture back
   each time in 0.5-0.7 s.
 
+## The pen on its display after another tablet's extra screen (Mac, 2026-12-10)
+With two tablets, the iPad mirroring the external display and the TB331FC switching to the extra
+screen, the iPad's first strokes moved the pointer on the extra screen. The macOS pen sink read its
+display's corner on the desktop only when the pen moved to that display, and macOS moved the
+displays when the extra screen was added. The corner is now looked up again whenever the pen comes
+into range and when a scroll places the pointer: once per stroke or gesture (a lookup takes about
+15 µs, so never per sample). Checked live with the same two tablets.
+
 ## The iPad on USB after a dropped session (Mac, 2026-12-10)
 Seen with the iPad and the TB331FC on one Mac host: after the iPad's session dropped, the iPad
 showed a black pad for 10 minutes before the host dialled it again, and later it didn't connect at
